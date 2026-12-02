@@ -1,7 +1,7 @@
 //! Canonical path-derived entity identity for boris-content-audit.
 //!
 //! Mirrors the Boris identity-and-paths contract pinned in README.md for the
-//! Markdown pages this audit discovers: canonicalize the content-root-relative
+//! Markdown/MDX pages this audit discovers: canonicalize the content-root-relative
 //! source path, strip exactly one selected page extension, preserve case, and
 //! validate the resulting entity id shape.
 
@@ -106,16 +106,22 @@ pub fn canonicalize(allocator: std.mem.Allocator, raw: []const u8) PathError![]u
     return try buf.toOwnedSlice(allocator);
 }
 
+pub fn pageExtensionLen(source_path: []const u8) ?usize {
+    if (std.mem.endsWith(u8, source_path, ".mdx")) return ".mdx".len;
+    if (std.mem.endsWith(u8, source_path, ".md")) return ".md".len;
+    return null;
+}
+
 fn stemFromSourcePath(source_path: []const u8) PathError![]const u8 {
-    if (!std.mem.endsWith(u8, source_path, ".md")) return error.UnsupportedExtension;
-    const stem = source_path[0 .. source_path.len - ".md".len];
+    const ext_len = pageExtensionLen(source_path) orelse return error.UnsupportedExtension;
+    const stem = source_path[0 .. source_path.len - ext_len];
     if (stem.len == 0) return error.EmptyId;
     if (stem[stem.len - 1] == '/' or stem[stem.len - 1] == '\\') return error.EmptyId;
     return stem;
 }
 
 /// Derive the canonical entity id from a content-root-relative source path.
-/// Exactly one trailing lowercase `.md` extension is stripped.
+/// Exactly one trailing lowercase `.md` or `.mdx` extension is stripped.
 pub fn canonicalEntityId(allocator: std.mem.Allocator, source_path: []const u8) PathError![]u8 {
     const canon = try canonicalize(allocator, source_path);
     defer allocator.free(canon);
@@ -132,7 +138,9 @@ test "canonical entity id strips one page extension and preserves case" {
     const a = arena.allocator();
 
     try std.testing.expectEqualStrings("Guides/Intro", try canonicalEntityId(a, "Guides/Intro.md"));
+    try std.testing.expectEqualStrings("Guides/Intro", try canonicalEntityId(a, "Guides/Intro.mdx"));
     try std.testing.expectEqualStrings("my.notes", try canonicalEntityId(a, "my.notes.md"));
+    try std.testing.expectError(error.UnsupportedExtension, canonicalEntityId(a, "Guides/Intro.MDX"));
 }
 
 test "canonical entity id normalizes separators after validating segments" {

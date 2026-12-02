@@ -250,7 +250,7 @@ pub const DeltaChange = struct {
 
 pub const Audit = struct {
     records: []Record,
-    /// canonical id -> record indexes (records without id are not indexed)
+    /// canonical id -> record indexes (malformed records and records without id are not indexed)
     index: std.StringHashMapUnmanaged([]usize) = .{},
     policy: policy_mod.Policy,
     policy_digest: []const u8,
@@ -314,7 +314,7 @@ fn walkDir(ctx: *const walk_ctx, dir: std.Io.Dir, rel: []const u8, out: *std.Arr
         // required on Linux: without it, iterating the child later fails with
         // EBADF (macOS tolerates the missing flag; the CI lane caught this).
         var child = dir.openDir(ctx.io, name, .{ .iterate = true }) catch {
-            if (std.mem.endsWith(u8, name, ".md")) {
+            if (identity.pageExtensionLen(name) != null) {
                 try out.append(ctx.gpa, child_rel);
             }
             continue;
@@ -324,7 +324,7 @@ fn walkDir(ctx: *const walk_ctx, dir: std.Io.Dir, rel: []const u8, out: *std.Arr
     }
 }
 
-/// Discover `.md` files under the content root. Sorted, symlinks skipped,
+/// Discover `.md` and `.mdx` files under the content root. Sorted, symlinks skipped,
 /// generated/cache dirs skipped, and the explicit output dir skipped when it
 /// would otherwise fall inside the walked tree (defense in depth; overlap is
 /// refused earlier at the CLI layer).
@@ -428,6 +428,7 @@ fn buildIndex(gpa: std.mem.Allocator, records: []Record) !std.StringHashMapUnman
     var index: std.StringHashMapUnmanaged([]usize) = .{};
     errdefer index.deinit(gpa);
     for (records, 0..) |rec, i| {
+        if (rec.malformed_reason != null) continue;
         const id = rec.id orelse continue;
         const list = index.get(id) orelse &.{};
         const new_list = try gpa.alloc(usize, list.len + 1);
@@ -510,7 +511,7 @@ fn appendRecord(
         .source_path = rel,
     };
 
-    rec.id = identity.canonicalEntityId(gpa, rel) catch |err| blk: {
+    const derived_id = identity.canonicalEntityId(gpa, rel) catch |err| blk: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         rec.malformed_reason = .invalid_path;
         break :blk null;
@@ -529,7 +530,7 @@ fn appendRecord(
             rec.tags = p.tags;
             rec.relations = p.relations;
             rec.unknown_keys = p.unknown_keys;
-            if (p.id) |explicit_id| rec.id = explicit_id;
+            rec.id = if (p.id) |explicit_id| explicit_id else derived_id;
             // Verse analysis for poetry-collection records.
             if (audit.policy.poetryTypeOfCollection(collection)) |ptype| {
                 rec.kind = .poetry;
@@ -613,6 +614,7 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
     var first_indexes: std.StringHashMapUnmanaged(usize) = .{};
     defer first_indexes.deinit(gpa);
     for (audit.records, 0..) |rec, i| {
+        if (rec.malformed_reason != null) continue;
         const id = rec.id orelse continue;
         if (seen.contains(id)) {
             try addException(audit, gpa, .{
@@ -661,6 +663,7 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
     // Sorted canonical ids.
     var ids: std.ArrayList([]const u8) = .empty;
     for (audit.records) |rec| {
+        if (rec.malformed_reason != null) continue;
         if (rec.id) |id| try ids.append(gpa, id);
     }
     util.sortStrings(gpa, ids.items);
@@ -766,6 +769,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
     for (audit.records, 0..) |*rec, i| {
         if (rec.kind != .source) continue;
         if (rec.excluded) continue;
+        if (rec.malformed_reason != null) continue;
         for (rec.relations) |rel| {
             if (!audit.policy.relationKindCounts(rel.kind)) continue;
             const list = rel_claims.get(rel.target) orelse &.{};
@@ -1392,16 +1396,32 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         else => return error.MalformedPreviousReport,
     } else return error.MalformedPreviousReport;
 
+    var prev_counts: std.StringHashMapUnmanaged(usize) = .{};
+    defer prev_counts.deinit(gpa);
+    for (prev_records) |rv| {
+        const id = jsonGetString(rv, "id") orelse continue;
+        try prev_counts.put(gpa, id, (prev_counts.get(id) orelse 0) + 1);
+    }
+
     var prev_map: std.StringHashMapUnmanaged(struct { coverage: []const u8, verse: usize, alignment: []const u8, placeholder: usize, substantive: usize }) = .{};
     defer prev_map.deinit(gpa);
     for (prev_records) |rv| {
         const id = jsonGetString(rv, "id") orelse continue;
+        if ((prev_counts.get(id) orelse 0) != 1) continue;
         const cov = jsonGetString(rv, "coverage") orelse "";
         const align_status = jsonGetString(rv, "alignment") orelse "";
         const verse_n = jsonGetInteger(rv, "verse_units") orelse 0;
         const ph = jsonGetInteger(rv, "placeholder_units") orelse 0;
         const sub = jsonGetInteger(rv, "substantive_units") orelse 0;
         try prev_map.put(gpa, id, .{ .coverage = cov, .verse = verse_n, .alignment = align_status, .placeholder = ph, .substantive = sub });
+    }
+
+    var cur_counts: std.StringHashMapUnmanaged(usize) = .{};
+    defer cur_counts.deinit(gpa);
+    for (audit.records) |rec| {
+        if (!recordInScope(audit, &rec, current_filter)) continue;
+        const id = rec.id orelse continue;
+        try cur_counts.put(gpa, id, (cur_counts.get(id) orelse 0) + 1);
     }
 
     var changes: std.ArrayList(DeltaChange) = .empty;
@@ -1414,6 +1434,10 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
     for (audit.records) |rec| {
         if (!recordInScope(audit, &rec, current_filter)) continue;
         const id = rec.id orelse continue;
+        if ((cur_counts.get(id) orelse 0) != 1 or (prev_counts.get(id) orelse 0) > 1) {
+            if (prev_map.contains(id)) try prev_seen.put(gpa, id, {});
+            continue;
+        }
         if (prev_map.get(id)) |p| {
             try prev_seen.put(gpa, id, {});
             // coverage changed (source records: any expected type class changed)

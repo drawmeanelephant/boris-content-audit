@@ -1065,7 +1065,8 @@ test "invalid explicit ids and invalid source paths remain malformed" {
     const root = try tmpPath(a, tmp, "invalid-identity-root");
     const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
     try makeTree(io, a, content, &.{
-        .{ .path = "lorelog/bad-explicit.md", .data = "---\nid: lorelog/bad id\n---\n# Bad explicit\n" },
+        .{ .path = "lorelog/invalid.md", .data = "---\nid: bad id\n---\n# Bad explicit\n" },
+        .{ .path = "lorelog/valid.md", .data = "---\nid: lorelog/invalid\n---\n# Valid collider\n" },
         .{ .path = "lorelog/bad path.md", .data = "# Bad path\n" },
     });
 
@@ -1084,9 +1085,9 @@ test "invalid explicit ids and invalid source paths remain malformed" {
     var saw_bad_explicit = false;
     var saw_bad_path = false;
     for (audit.records) |rec| {
-        if (util.eql(rec.source_path, "lorelog/bad-explicit.md")) {
+        if (util.eql(rec.source_path, "lorelog/invalid.md")) {
             saw_bad_explicit = true;
-            try std.testing.expectEqualStrings("lorelog/bad-explicit", rec.id.?);
+            try std.testing.expect(rec.id == null);
             try std.testing.expect(rec.malformed_reason.? == .malformed_field);
         } else if (util.eql(rec.source_path, "lorelog/bad path.md")) {
             saw_bad_path = true;
@@ -1107,6 +1108,141 @@ test "invalid explicit ids and invalid source paths remain malformed" {
     }
     try std.testing.expect(saw_invalid_path);
     try std.testing.expect(saw_malformed_field);
+    for (audit.exceptions) |e| {
+        try std.testing.expect(!util.eql(e.kind, "duplicate_id"));
+    }
+}
+
+test "invalid paths are excluded from canonical indexing and mapping evidence" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "invalid-path-mapping-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/bad path.md", .data = "---\nrelations: [relates_to=haikus/hai-100]\n---\n# Bad path\n" },
+        .{ .path = "lorelog/bad override path.md", .data = "---\nid: lorelog/override\nrelations: [relates_to=haikus/hai-100]\n---\n# Bad override\n" },
+        .{ .path = "haikus/hai-100.md", .data = "# Poem\n\none\ntwo\nthree\n" },
+    });
+
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    const policy = try policy_mod.parse(a, bare_policy);
+    const audit = try audit_mod.run(io, a, root_dir, .{
+        .root_dir = root,
+        .content_root = "content",
+        .out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root}),
+        .content_root_abs = content,
+        .policy = policy,
+        .policy_digest = try util.sha256Hex(a, bare_policy),
+    });
+
+    try std.testing.expect(audit.index.get("lorelog/override") == null);
+    var saw_poem = false;
+    var invalid_path_records: usize = 0;
+    for (audit.records) |rec| {
+        if (util.eql(rec.source_path, "haikus/hai-100.md")) {
+            saw_poem = true;
+            try std.testing.expectEqual(@as(usize, 0), rec.claims.len);
+            try std.testing.expect(rec.alignment.? == .orphan);
+        }
+        if (rec.malformed_reason != null and rec.malformed_reason.? == .invalid_path) invalid_path_records += 1;
+    }
+    try std.testing.expect(saw_poem);
+    try std.testing.expectEqual(@as(usize, 2), invalid_path_records);
+
+    var malformed_invalid_path: usize = 0;
+    for (audit.exceptions) |e| {
+        if (util.eql(e.kind, "malformed_record") and std.mem.indexOf(u8, e.detail, "invalid_path") != null) malformed_invalid_path += 1;
+        try std.testing.expect(!util.eql(e.kind, "dead_reference"));
+    }
+    try std.testing.expectEqual(@as(usize, 2), malformed_invalid_path);
+}
+
+test "lowercase md and mdx pages collide on one derived identity" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "mdx-collision-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "guides/Guide.md", .data = "# Markdown\n" },
+        .{ .path = "guides/Guide.mdx", .data = "# MDX\n" },
+        .{ .path = "guides/Ignored.MDX", .data = "# ignored\n" },
+    });
+
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    const policy = try policy_mod.parse(a, bare_policy);
+    const audit = try audit_mod.run(io, a, root_dir, .{
+        .root_dir = root,
+        .content_root = "content",
+        .out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root}),
+        .content_root_abs = content,
+        .policy = policy,
+        .policy_digest = try util.sha256Hex(a, bare_policy),
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), audit.records.len);
+    const hits = audit.index.get("guides/Guide") orelse &.{};
+    try std.testing.expectEqual(@as(usize, 2), hits.len);
+    var saw_duplicate = false;
+    for (audit.exceptions) |e| {
+        if (util.eql(e.kind, "duplicate_id") and util.eql(e.record_id, "guides/Guide")) saw_duplicate = true;
+    }
+    try std.testing.expect(saw_duplicate);
+}
+
+test "unchanged duplicate ids do not produce delta comparisons" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "duplicate-delta-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/poem.md", .data = "# Derived\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/override.md", .data = "---\nid: haikus/poem\n---\n# Empty override\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out1 = try std.fmt.allocPrint(a, "{s}/out1", .{root});
+    const out2 = try std.fmt.allocPrint(a, "{s}/out2", .{root});
+
+    const code1 = try runAudit(io, a, root, policy_path, out1, null, &.{"--fail-on=none"});
+    try std.testing.expectEqual(@as(u8, 0), code1);
+    const prev_report = try std.fmt.allocPrint(a, "{s}/report.json", .{out1});
+    const code2 = try runAudit(io, a, root, policy_path, out2, prev_report, &.{"--fail-on=none"});
+    try std.testing.expectEqual(@as(u8, 0), code2);
+
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out2}), a);
+    try std.testing.expect(std.mem.indexOf(u8, json_bytes, "duplicate_id") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    const delta = parsed.value.object.get("delta").?;
+    const changes = delta.object.get("changes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 0), changes.len);
 }
 
 test "oversized source file is classified oversized and not analyzed" {
