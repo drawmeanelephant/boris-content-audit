@@ -151,6 +151,7 @@ pub const Exception = struct {
     severity: Severity,
     record_id: []const u8,
     detail: []const u8,
+    scope_target: ?[]const u8 = null,
 };
 
 pub const Record = struct {
@@ -699,6 +700,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = "policy exact_mappings key names a poetry id that does not exist in the canonical index",
+                .scope_target = owner,
             });
         } else {
             var is_poetry = false;
@@ -711,6 +713,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = "policy exact_mappings key does not resolve to a poetry record",
+                    .scope_target = owner,
                 });
             }
         }
@@ -721,6 +724,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' does not exist in the canonical index", .{owner}),
+                .scope_target = owner,
             });
         } else {
             var source_hits: usize = 0;
@@ -737,6 +741,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' exists but is not a source record", .{owner}),
+                    .scope_target = owner,
                 });
             } else if (!audit.policy.isEligibleSourceCollection(audit.records[first_source.?].collection)) {
                 try addException(audit, gpa, .{
@@ -744,6 +749,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' is a source record but its collection is not an eligible source collection", .{owner}),
+                    .scope_target = owner,
                 });
             }
         }
@@ -1309,14 +1315,36 @@ pub fn recordInScope(audit: *const Audit, rec: *const Record, filter: []const []
     return physicalInScope(rec.collection, filter);
 }
 
+fn exactMappingTargetInScope(audit: *const Audit, target: []const u8, filter: []const []const u8) bool {
+    if (audit.index.get(target)) |hits| {
+        for (hits) |i| {
+            if (physicalInScope(audit.records[i].collection, filter)) return true;
+        }
+        return false;
+    }
+    return physicalInScope(collectionOfPath(target), filter);
+}
+
 /// Map an exception's `record_id` (a canonical id or a content-root-relative
 /// path) back to its record so exceptions can be scoped by the same rule.
-pub fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []const []const u8) bool {
+fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []const []const u8) bool {
     if (filter.len == 0) return true;
     if (audit.index.get(record_id)) |hits| {
         if (hits.len > 0 and recordInScope(audit, &audit.records[hits[0]], filter)) return true;
     }
     return physicalInScope(collectionOfPath(record_id), filter);
+}
+
+/// True when an exception belongs to the selected scope. Exact-mapping policy
+/// exceptions also belong to the scope of their target: a stale key has no
+/// record to map back to, but the policy still declares which source
+/// collection owns the mapping.
+pub fn exceptionInScope(audit: *const Audit, e: *const Exception, filter: []const []const u8) bool {
+    if (recordIdInScope(audit, e.record_id, filter)) return true;
+    if (e.scope_target) |target| {
+        if (exactMappingTargetInScope(audit, target, filter)) return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

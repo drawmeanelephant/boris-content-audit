@@ -413,7 +413,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try buf.appendSlice(gpa, ",\n  \"exceptions\": [");
     var e_first = true;
     for (audit.exceptions) |e| {
-        if (!audit_mod.recordIdInScope(audit, e.record_id, opts.collections)) continue;
+        if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
         if (!e_first) try buf.appendSlice(gpa, ",");
         e_first = false;
         try buf.appendSlice(gpa, "\n    {\"kind\": ");

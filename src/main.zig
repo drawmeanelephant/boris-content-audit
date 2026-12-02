@@ -418,7 +418,7 @@ fn countFindings(audit: *const audit_mod.Audit, collections: []const []const u8)
     // selected source collections plus their mapped poetry (never a physical
     // poetry-collection filter).
     for (audit.exceptions) |e| {
-        if (!audit_mod.recordIdInScope(audit, e.record_id, collections)) continue;
+        if (!audit_mod.exceptionInScope(audit, &e, collections)) continue;
         f.exceptions += 1;
         if (e.severity != .structural) continue;
         f.structural += 1;
@@ -1071,6 +1071,40 @@ test "stale mapping key and non-source mapping target are structural" {
         if (util.eql(id, "haikus/HAI-100")) hai100_alignment = rv.object.get("alignment").?.string;
     }
     try std.testing.expectEqualStrings("mapped", hai100_alignment);
+}
+
+test "filtered report retains stale exact mapping key for in-scope owner" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "stale-filter-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"], "mascots": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/HAI-GHOST": "lorelog/LLG-100"}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=none", "--format=json" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=none", "--format=json", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "stale_exact_mapping_key"));
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=none", "--format=json", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "stale_exact_mapping_key"));
 }
 
 test "valid evidence plus one dead evidence target resolves owner and fails the structural gate" {

@@ -267,7 +267,10 @@ list is compared (delta compatibility) or rendered (`collection_filter`,
 its physical collection is selected; a poetry record is in scope when any of
 its resolved owner claims point to a source record in a selected collection
 (this is what keeps a mapped poem visible in its source's report). Unmapped
-poetry falls back to physical-collection membership. Every section of a
+poetry falls back to physical-collection membership. Exceptions keyed by a
+policy exact mapping are also in scope when the mapping target belongs to a
+selected source collection, so a stale exact-mapping key stays visible in the
+filtered report for the collection that owns the mapping. Every section of a
 filtered report uses exactly this rule, so totals, verse totals, coverage,
 density, alignment counts and records, exceptions, deltas, per-record output,
 and exit-code findings always describe the same population — including the
