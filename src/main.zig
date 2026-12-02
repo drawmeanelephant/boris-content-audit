@@ -1134,7 +1134,7 @@ test "unresolved exact mapping target does not scope by path prefix" {
         .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
     });
     const policy =
-        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/HAI-GHOST": "lorelog/MISSING"}}
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/HAI-[GHOST](notes)": "lorelog/[MISSING](notes)"}}
     ;
     const policy_path = try writePolicyJson(io, a, root, policy);
 
@@ -1142,6 +1142,9 @@ test "unresolved exact mapping target does not scope by path prefix" {
     try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
     try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
     try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "missing_policy_target"));
+    const md_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_all}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "haikus/HAI-\\[GHOST\\](notes)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "lorelog/\\[MISSING\\](notes)") != null);
 
     const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
     try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));

@@ -128,20 +128,38 @@ pub fn appendHtmlEscaped(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []c
 }
 
 /// Escape untrusted text for Markdown table cells and plain prose.
-/// Neutralizes `|` (column breakout), `` ` `` (code-span breakout),
-/// `\` (escape prefix), line breaks (row breakout), and HTML (`<`, `>`,
-/// `&`) which GitHub renders inside Markdown (including tables).
+/// Neutralizes `|` (column breakout), inline code, links/images, emphasis,
+/// strikethrough, `\` (escape prefix), line breaks (row breakout), and HTML
+/// (`<`, `>`, `&`) which GitHub renders inside Markdown (including tables).
 pub fn appendMarkdownEscaped(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
-    for (s) |c| switch (c) {
-        '|' => try buf.appendSlice(gpa, "\\|"),
-        '`' => try buf.appendSlice(gpa, "\\`"),
-        '\\' => try buf.appendSlice(gpa, "\\\\"),
+    for (s, 0..) |c, i| switch (c) {
+        '|', '`', '\\', '[', ']', '*', '~', '!' => {
+            try buf.append(gpa, '\\');
+            try buf.append(gpa, c);
+        },
+        '_' => {
+            const prev_alnum = i > 0 and ((s[i - 1] >= 'a' and s[i - 1] <= 'z') or (s[i - 1] >= 'A' and s[i - 1] <= 'Z') or (s[i - 1] >= '0' and s[i - 1] <= '9'));
+            const next_alnum = i + 1 < s.len and ((s[i + 1] >= 'a' and s[i + 1] <= 'z') or (s[i + 1] >= 'A' and s[i + 1] <= 'Z') or (s[i + 1] >= '0' and s[i + 1] <= '9'));
+            if (!(prev_alnum and next_alnum)) try buf.append(gpa, '\\');
+            try buf.append(gpa, c);
+        },
         '&' => try buf.appendSlice(gpa, "&amp;"),
         '<' => try buf.appendSlice(gpa, "&lt;"),
         '>' => try buf.appendSlice(gpa, "&gt;"),
         '\n', '\r' => try buf.append(gpa, ' '),
         else => try buf.append(gpa, c),
     };
+}
+
+test "markdown escaping neutralizes inline syntax" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+
+    try appendMarkdownEscaped(&buf, a, "haikus/HAI-[GHOST](notes) *em* _em_ `code` ~strike~ ![img](x) stale_exact_mapping_key");
+    try std.testing.expectEqualStrings("haikus/HAI-\\[GHOST\\](notes) \\*em\\* \\_em\\_ \\`code\\` \\~strike\\~ \\!\\[img\\](x) stale_exact_mapping_key", buf.items);
 }
 
 /// Append `s` as a Markdown inline-code span with a fence that cannot be
