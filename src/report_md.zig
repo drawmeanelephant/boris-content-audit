@@ -282,7 +282,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     var exceptions_found = false;
     for (audit.exceptions) |e| {
         if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
-        if (!exceptions_found) try b.appendSlice(gpa, "Record IDs and details are ASCII-only JSON string literals so whitespace, Unicode, and control characters remain reversible.\n\n");
+        if (!exceptions_found) try b.appendSlice(gpa, "Record IDs and details are ASCII-only JSON string literals so whitespace, Unicode, and control characters remain reversible. Invalid UTF-8 bytes use surrogateescape code points `\\udc80` through `\\udcff`.\n\n");
         exceptions_found = true;
         try b.appendSlice(gpa, "### ");
         try util.appendMarkdownInlineCode(&b, gpa, e.kind);

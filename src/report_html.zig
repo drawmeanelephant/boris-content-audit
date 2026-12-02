@@ -330,6 +330,7 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
     errdefer b.deinit(gpa);
     try pageHeader(&b, gpa, "exceptions.html", "Exceptions");
 
+    try b.appendSlice(gpa, "<p>Record and detail evidence are JSON string literals. Invalid UTF-8 bytes use surrogateescape code points <code>\\udc80</code> through <code>\\udcff</code>.</p>");
     try b.appendSlice(gpa, "<section><table><caption>Exceptions</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Severity</th><th scope=\"col\">Record (JSON string)</th><th scope=\"col\">Detail (JSON string)</th></tr></thead><tbody>");
     for (audit.exceptions) |e| {
         if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
@@ -337,9 +338,9 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
         try util.appendHtmlEscaped(&b, gpa, e.kind);
         try b.appendSlice(gpa, "</code></td><td>");
         try util.appendHtmlEscaped(&b, gpa, e.severity.jsonName());
-        try b.appendSlice(gpa, "</td><td><code>");
+        try b.appendSlice(gpa, "</td><td class=\"evidence\"><code>");
         try appendHtmlJsonEvidence(&b, gpa, e.record_id);
-        try b.appendSlice(gpa, "</code></td><td>");
+        try b.appendSlice(gpa, "</code></td><td class=\"evidence\">");
         try appendHtmlJsonEvidence(&b, gpa, e.detail);
         try b.appendSlice(gpa, "</td></tr>");
     }
@@ -399,6 +400,7 @@ const css =
     \\thead th { background: #eef2f6; }
     \\tbody tr:nth-child(even) { background: #f8fafc; }
     \\code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; background: #eef1f4; padding: 0 .2rem; border-radius: 3px; }
+    \\td.evidence { white-space: pre-wrap; overflow-wrap: anywhere; }
     \\footer { max-width: 72rem; margin: 2rem auto 0; padding: 1rem 1.5rem; border-top: 1px solid #d5dee6; color: #5a6b7a; font-size: .85rem; }
     \\a { color: #155e8a; }
     \\

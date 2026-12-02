@@ -235,7 +235,10 @@ root label (never an absolute host path), policy digest, totals by source
 collection and poetry type, structural/substantive/placeholder-only/missing
 coverage, verse-unit totals, density statistics, every mapping with its
 evidence, every exception, deterministic per-record results, and optional
-comparison with a previous report.
+comparison with a previous report. JSON string fields preserve valid UTF-8
+byte-for-byte. On filesystems that permit non-UTF-8 path bytes, each invalid
+byte is represented with the surrogateescape escape `\udc80` through
+`\udcff` so the original byte string remains recoverable.
 
 Never emitted: absolute filesystem paths (the `REPORT.md` reproduction
 command renders `--root=<project-root>`, `--policy=<policy-file>`, and

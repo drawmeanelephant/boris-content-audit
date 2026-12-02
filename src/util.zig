@@ -45,23 +45,58 @@ pub fn asciiCaseEqual(a: []const u8, b: []const u8) bool {
     return true;
 }
 
-/// Append a JSON string (UTF-8 preserved byte-for-byte, control bytes escaped).
+/// Append a JSON string. Valid UTF-8 is preserved byte-for-byte, control
+/// bytes are escaped, and invalid UTF-8 bytes use surrogateescape escapes.
 pub fn appendJsonString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
     try buf.append(gpa, '"');
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
         switch (c) {
-            '"' => try buf.appendSlice(gpa, "\\\""),
-            '\\' => try buf.appendSlice(gpa, "\\\\"),
-            '\n' => try buf.appendSlice(gpa, "\\n"),
-            '\r' => try buf.appendSlice(gpa, "\\r"),
-            '\t' => try buf.appendSlice(gpa, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    try buf.print(gpa, "\\u{x:0>4}", .{c});
-                } else {
-                    try buf.append(gpa, c);
-                }
+            '"' => {
+                try buf.appendSlice(gpa, "\\\"");
+                i += 1;
+                continue;
             },
+            '\\' => {
+                try buf.appendSlice(gpa, "\\\\");
+                i += 1;
+                continue;
+            },
+            '\n' => {
+                try buf.appendSlice(gpa, "\\n");
+                i += 1;
+                continue;
+            },
+            '\r' => {
+                try buf.appendSlice(gpa, "\\r");
+                i += 1;
+                continue;
+            },
+            '\t' => {
+                try buf.appendSlice(gpa, "\\t");
+                i += 1;
+                continue;
+            },
+            else => {},
+        }
+        if (c < 0x20) {
+            try buf.print(gpa, "\\u{x:0>4}", .{c});
+            i += 1;
+        } else if (c < 0x80) {
+            try buf.append(gpa, c);
+            i += 1;
+        } else {
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            if (len > 1 and i + len <= s.len) {
+                if (std.unicode.utf8Decode(s[i .. i + len])) |_| {
+                    try buf.appendSlice(gpa, s[i .. i + len]);
+                    i += len;
+                    continue;
+                } else |_| {}
+            }
+            try buf.print(gpa, "\\u{x:0>4}", .{@as(u21, 0xdc00) + c});
+            i += 1;
         }
     }
     try buf.append(gpa, '"');
