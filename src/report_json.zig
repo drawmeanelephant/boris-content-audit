@@ -186,6 +186,17 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         }
         try buf.appendSlice(gpa, "]");
     }
+    var duplicate_ids: std.ArrayList([]const u8) = .empty;
+    defer duplicate_ids.deinit(gpa);
+    var duplicate_it = audit.index.iterator();
+    while (duplicate_it.next()) |entry| {
+        const hits = entry.value_ptr.*;
+        if (hits.len > 1) try duplicate_ids.append(gpa, entry.key_ptr.*);
+    }
+    util.sortStrings(gpa, duplicate_ids.items);
+    try buf.appendSlice(gpa, ",\n  \"identity\": {\"completeness\": \"global\", \"duplicate_canonical_ids\": ");
+    try appendIdArray(&buf, gpa, duplicate_ids.items);
+    try buf.appendSlice(gpa, "}");
     // Explicit scope labeling: a filtered report never mixes filtered rows
     // beside global totals. Every section below is scoped to the selected
     // physical collections.
@@ -413,7 +424,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try buf.appendSlice(gpa, ",\n  \"exceptions\": [");
     var e_first = true;
     for (audit.exceptions) |e| {
-        if (!audit_mod.recordIdInScope(audit, e.record_id, opts.collections)) continue;
+        if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
         if (!e_first) try buf.appendSlice(gpa, ",");
         e_first = false;
         try buf.appendSlice(gpa, "\n    {\"kind\": ");
