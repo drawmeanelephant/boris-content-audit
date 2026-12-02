@@ -78,7 +78,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     }
     var scoped_exceptions: usize = 0;
     for (audit.exceptions) |e| {
-        if (audit_mod.recordIdInScope(audit, e.record_id, opts.collections)) scoped_exceptions += 1;
+        if (audit_mod.exceptionInScope(audit, &e, opts.collections)) scoped_exceptions += 1;
     }
     try b.appendSlice(gpa, "## 1. Executive summary\n\n");
     try b.print(gpa, "| Metric | Value |\n|---|---:|\n", .{});

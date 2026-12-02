@@ -166,10 +166,14 @@ Field semantics:
 
 ## Identity and mapping
 
-One canonical index is built keyed by exact frontmatter `id`. Never used:
-substring filename matching, punctuation-stripped fuzzy matching,
-case-insensitive path aliasing, title similarity, numeric-prefix guessing, or
-reverse relationships invented by the audit.
+One canonical index is built keyed by canonical entity id. An explicit
+frontmatter `id` is an override; when it is absent, the id is derived from the
+content-root-relative source path using the pinned Boris rule (exactly one
+selected page extension removed, case preserved). Invalid explicit ids,
+invalid source paths, and duplicate canonical ids produce structural identity
+diagnostics. Never used: substring filename matching, punctuation-stripped fuzzy
+matching, case-insensitive path aliasing, title similarity, numeric-prefix
+guessing, or reverse relationships invented by the audit.
 
 Poetry ownership is resolved only from explicit current-Boris graph evidence,
 in this precedence order:
@@ -181,9 +185,14 @@ in this precedence order:
    a poetry record when direction and type are unambiguous.
 3. A policy-supplied exact mapping (`exact_mappings`) keyed by canonical IDs.
 
-When two evidence sources disagree, the record is classified as
-`mapping_disagreement` — the audit does not pick a winner. One poetry record
-must never silently map to multiple source records (`duplicate_mapping`).
+Evidence sources disagree only when their resolved owner candidate sets
+differ; two references to the same ambiguous owner population are the same
+unresolved answer, not a conflict. When candidate sets differ, the record is
+classified as `mapping_disagreement` — the audit does not pick a winner. One
+poetry record must never silently map to multiple source records
+(`duplicate_mapping`). Reverse source relations are ownership evidence only
+when their target population contains poetry; duplicating an arbitrary
+non-poetry relation target does not create a poetry-mapping ambiguity.
 
 ### Alignment statuses
 
@@ -242,11 +251,17 @@ policy digest, totals by source collection and poetry type,
 structural/substantive/placeholder-only/missing coverage, verse-unit totals,
 density statistics, every mapping with its evidence, every exception,
 deterministic per-record results, and optional comparison with a previous
-report.
+report. To preserve that byte compatibility, schema v1 does not acquire new
+always-present fields. When canonical duplicates exist, it carries the optional
+`identity.duplicate_canonical_ids` list needed by duplicate-aware delta
+consumers; the list is global canonical-identity metadata even in a filtered
+report, is not an exception, is not counted in scoped totals, and does not
+affect the exit-code gate.
 
 `report.v2.json` is the schema-v2 machine-readable contract. It is emitted
 side-by-side whenever JSON output is selected and is deterministic in the same
-way. Its deliberate breaking changes are:
+way. Schema v2 always carries global `identity.duplicate_canonical_ids`
+metadata. Its deliberate breaking changes are:
 
 - top-level `tool` provenance replaces `tool_version` with explicit `id`,
   audit implementation `version`, compatibility `release_id`, and
@@ -347,6 +362,25 @@ Markdown and HTML change tables consume the schema-v2 delta. They include the
 attributing source path and render coverage changes from the structured
 `from_coverage`/`to_coverage` arrays as JSON arrays rather than the lossy
 legacy comma-encoded strings retained for schema-v1 compatibility.
+
+A canonical id is delta-comparable on the schema-v1 surface only when it is
+unique in the current global index and was unique in the previous report.
+Current global duplicates suppress legacy add/remove/compare rows even when
+every participant is outside the collection filter; reports containing
+duplicates supply previous-side knowledge through
+`identity.duplicate_canonical_ids`. Schema v2 instead compares physical rows:
+duplicated canonical ids can be attributed by their distinct `source_path`
+values, and ID-less malformed rows use `record_id: null` plus `source_path`.
+Unfiltered schema-v1 reports serialize the complete non-malformed population,
+so their row counts decide whether a `duplicate_id` diagnostic described a real
+duplicated population. This also prevents Boris-v0.8.2's overloaded
+`duplicate_id` ambiguous-parent diagnostic from suppressing a verse change on
+a unique poem. Legacy filtered schema-v1 reports cannot represent duplicates
+whose participants were all outside the filter; for those reports,
+non-overloaded `duplicate_id` diagnostics remain a conservative fallback, the
+known v0.8.2 ambiguous-parent diagnostic is not treated as population
+duplication, and exact out-of-scope duplicate knowledge requires a baseline
+whose report carries `identity` metadata.
 
 ## Safety and output ownership
 

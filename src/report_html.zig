@@ -154,7 +154,7 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
         if (rec.verse) |v| verse_units += v.complete_count;
     }
     for (audit.exceptions) |e| {
-        if (audit_mod.recordIdInScope(audit, e.record_id, opts.collections)) scoped_exceptions += 1;
+        if (audit_mod.exceptionInScope(audit, &e, opts.collections)) scoped_exceptions += 1;
     }
     try b.appendSlice(gpa, "<section><table><caption>Totals</caption><thead><tr><th scope=\"col\">Metric</th><th scope=\"col\">Value</th></tr></thead><tbody>");
     try b.print(gpa, "<tr><th scope=\"row\">Records discovered</th><td>{d}</td></tr>", .{scoped_records});
@@ -325,7 +325,7 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
 
     try b.appendSlice(gpa, "<section><table><caption>Exceptions</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Severity</th><th scope=\"col\">Record</th><th scope=\"col\">Participants</th><th scope=\"col\">Detail</th></tr></thead><tbody>");
     for (audit.exceptions) |e| {
-        if (!audit_mod.recordIdInScope(audit, e.record_id, opts.collections)) continue;
+        if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
         try b.appendSlice(gpa, "<tr><td><code>");
         try util.appendHtmlEscaped(&b, gpa, e.kind);
         try b.appendSlice(gpa, "</code></td><td>");
