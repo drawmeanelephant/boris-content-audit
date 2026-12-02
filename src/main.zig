@@ -1253,6 +1253,70 @@ test "exception scope uses the originating record before path fallback" {
     try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "legacy_field"));
 }
 
+test "canonical id matching another path does not capture exception scope" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "shadow-path-scope-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/shadow.md", .data = "---\nid: lorelog/L\nparent: lorelog\nstatus: published\n---\n# L\n" },
+        .{ .path = "haikus/trigger.md", .data = "---\nid: lorelog/shadow.md\nparent: lorelog/MISSING\ntitle: Trigger\n---\n# Trigger\n\none\ntwo\nthree\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_haikus = try std.fmt.allocPrint(a, "{s}/out-haikus", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_haikus, null, &.{ "--fail-on=structural", "--format=all", "--collection=haikus" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_haikus, "missing_target"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_target"));
+}
+
+test "record-specific findings do not leak through duplicate ids" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "duplicate-origin-scope-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/source.md", .data = "---\nid: shared/ID\nparent: lorelog\nstatus: published\nrelations: [relates_to=missing/ID]\n---\n# L\n" },
+        .{ .path = "mascots/source.md", .data = "---\nid: shared/ID\nparent: mascots\nstatus: published\n---\n# M\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"], "mascots": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--format=all", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_mascots, "duplicate_id"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "dead_reference"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "duplicate_id"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "dead_reference"));
+}
+
 test "absent exact mapping keys do not scope by key path prefix" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

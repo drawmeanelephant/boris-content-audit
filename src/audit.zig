@@ -152,6 +152,7 @@ pub const Exception = struct {
     record_id: []const u8,
     detail: []const u8,
     scope_target: ?[]const u8 = null,
+    origin_path: ?[]const u8 = null,
 };
 
 pub const Record = struct {
@@ -482,6 +483,7 @@ pub fn run(
                 .kind = "unreadable_file",
                 .severity = .structural,
                 .record_id = rel,
+                .origin_path = rel,
                 .detail = "could not read file",
             });
             continue;
@@ -543,6 +545,7 @@ fn appendRecord(
                             .kind = "unregistered_poetry_shape",
                             .severity = .structural,
                             .record_id = rel,
+                            .origin_path = rel,
                             .detail = try std.fmt.allocPrint(gpa, "poetry type '{s}' has no registered shape; its verse is not analyzed and it is classified as an unsupported shape", .{ptype}),
                         });
                     } else {
@@ -559,6 +562,7 @@ fn appendRecord(
                     .kind = "legacy_field",
                     .severity = .info,
                     .record_id = rel,
+                    .origin_path = rel,
                     .detail = try std.fmt.allocPrint(gpa, "unknown/legacy frontmatter key '{s}' reported, not used as truth", .{k}),
                 });
             }
@@ -631,6 +635,7 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .kind = "malformed_record",
                 .severity = .structural,
                 .record_id = rec.id orelse rec.source_path,
+                .origin_path = rec.source_path,
                 .detail = try std.fmt.allocPrint(gpa, "malformed record: {s}", .{reason.jsonName()}),
             });
         }
@@ -781,6 +786,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .kind = "dead_reference",
                     .severity = .structural,
                     .record_id = rec.id orelse rec.source_path,
+                    .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' targets a record not present in the canonical index", .{ rel.kind, rel.target }),
                 });
             }
@@ -819,6 +825,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                         .kind = "missing_target",
                         .severity = .structural,
                         .record_id = id,
+                        .origin_path = rec.source_path,
                         .detail = try std.fmt.allocPrint(gpa, "parent '{s}' does not exist in the canonical index", .{parent_id}),
                     });
                 } else {
@@ -838,6 +845,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                             .kind = "duplicate_id",
                             .severity = .structural,
                             .record_id = id,
+                            .origin_path = rec.source_path,
                             .detail = "parent resolves to multiple source records with the same canonical id",
                         });
                     } else {
@@ -848,6 +856,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                             .kind = "mapping_target_not_source",
                             .severity = .structural,
                             .record_id = id,
+                            .origin_path = rec.source_path,
                             .detail = try std.fmt.allocPrint(gpa, "parent '{s}' exists but is not a source record", .{parent_id}),
                         });
                     }
@@ -865,6 +874,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .kind = "missing_target",
                     .severity = .structural,
                     .record_id = id,
+                    .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' targets a record not present in the canonical index", .{ rel.kind, rel.target }),
                 });
                 continue;
@@ -882,6 +892,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .kind = "mapping_target_not_source",
                     .severity = .structural,
                     .record_id = id,
+                    .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' target exists but is not a source record", .{ rel.kind, rel.target }),
                 });
             }
@@ -990,6 +1001,7 @@ fn resolveOwner(audit: *Audit, gpa: std.mem.Allocator, rec: *Record, claims: []c
         .kind = flavor.jsonName(),
         .severity = .structural,
         .record_id = rec.id.?,
+        .origin_path = rec.source_path,
         .detail = try std.fmt.allocPrint(gpa, "poetry record is claimed by multiple source records: {s}", .{try detail.toOwnedSlice(gpa)}),
     });
 }
@@ -1060,6 +1072,7 @@ fn computeCoverage(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .kind = "duplicate_coverage",
                     .severity = .structural,
                     .record_id = id,
+                    .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "multiple {s} poetry records are mapped to this source record", .{t}),
                 });
                 try classes.append(gpa, .ambiguous_mapping);
@@ -1327,14 +1340,14 @@ fn exactMappingTargetInScope(audit: *const Audit, target: []const u8, filter: []
 /// path) back to its record so exceptions can be scoped by the same rule.
 fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []const []const u8) bool {
     if (filter.len == 0) return true;
-    for (audit.records) |*rec| {
-        if (util.eql(rec.source_path, record_id)) return recordInScope(audit, rec, filter);
-    }
     if (audit.index.get(record_id)) |hits| {
         for (hits) |i| {
             if (recordInScope(audit, &audit.records[i], filter)) return true;
         }
         return false;
+    }
+    for (audit.records) |*rec| {
+        if (util.eql(rec.source_path, record_id)) return recordInScope(audit, rec, filter);
     }
     return physicalInScope(collectionOfPath(record_id), filter);
 }
@@ -1352,6 +1365,12 @@ pub fn exceptionInScope(audit: *const Audit, e: *const Exception, filter: []cons
             }
         }
         return exactMappingTargetInScope(audit, target, filter);
+    }
+    if (e.origin_path) |path| {
+        for (audit.records) |*rec| {
+            if (util.eql(rec.source_path, path)) return recordInScope(audit, rec, filter);
+        }
+        return physicalInScope(collectionOfPath(path), filter);
     }
     return recordIdInScope(audit, e.record_id, filter);
 }
