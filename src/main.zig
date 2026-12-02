@@ -1245,6 +1245,280 @@ test "unchanged duplicate ids do not produce delta comparisons" {
     try std.testing.expectEqual(@as(usize, 0), changes.len);
 }
 
+fn countAuditExceptions(audit: *const audit_mod.Audit, kind: []const u8) usize {
+    var count: usize = 0;
+    for (audit.exceptions) |e| {
+        if (util.eql(e.kind, kind)) count += 1;
+    }
+    return count;
+}
+
+fn coverageForPath(audit: *const audit_mod.Audit, source_path: []const u8) ?audit_mod.CoverageClass {
+    for (audit.records) |rec| {
+        if (!util.eql(rec.source_path, source_path)) continue;
+        if (rec.coverage_classes.len == 0) return null;
+        return rec.coverage_classes[0];
+    }
+    return null;
+}
+
+test "collection filters retain malformed and duplicate structural scope" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"], "other": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+
+    // A malformed physical record is scoped by the file that actually failed,
+    // never by an explicit id it claims. The lorelog filter must therefore
+    // keep the invalid-path structural failure visible.
+    const malformed_root = try tmpPath(a, tmp, "scoped-malformed-root");
+    const malformed_content = try std.fmt.allocPrint(a, "{s}/content", .{malformed_root});
+    try makeTree(io, a, malformed_content, &.{
+        .{ .path = "lorelog/bad path.md", .data = "---\nid: other/name\n---\n# Bad path\n" },
+    });
+    const malformed_policy = try writePolicyJson(io, a, malformed_root, policy);
+    const malformed_full = try std.fmt.allocPrint(a, "{s}/out-full", .{malformed_root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, malformed_root, malformed_policy, malformed_full, null, &.{}));
+    const malformed_scoped = try std.fmt.allocPrint(a, "{s}/out-scoped", .{malformed_root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, malformed_root, malformed_policy, malformed_scoped, null, &.{"--collection=lorelog"}));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, malformed_scoped, "malformed_record"));
+
+    // A duplicate canonical id is a property of the whole duplicate set: the
+    // participant physically in `other` keeps the structural failure visible
+    // even when the first indexed participant is in `lorelog`.
+    const duplicate_root = try tmpPath(a, tmp, "scoped-duplicate-root");
+    const duplicate_content = try std.fmt.allocPrint(a, "{s}/content", .{duplicate_root});
+    try makeTree(io, a, duplicate_content, &.{
+        .{ .path = "lorelog/Target.md", .data = "# Target\n" },
+        .{ .path = "other/Duplicate.md", .data = "---\nid: lorelog/Target\n---\n# Duplicate\n" },
+    });
+    const duplicate_policy = try writePolicyJson(io, a, duplicate_root, policy);
+    const duplicate_full = try std.fmt.allocPrint(a, "{s}/out-full", .{duplicate_root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, duplicate_root, duplicate_policy, duplicate_full, null, &.{}));
+    const duplicate_scoped = try std.fmt.allocPrint(a, "{s}/out-scoped", .{duplicate_root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, duplicate_root, duplicate_policy, duplicate_scoped, null, &.{"--collection=other"}));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, duplicate_scoped, "duplicate_id"));
+}
+
+fn expectOneToTwoVerseDelta(io: std.Io, a: std.mem.Allocator, report_path: []const u8) !void {
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), report_path, a);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    const changes = parsed.value.object.get("delta").?.object.get("changes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), changes.len);
+    try std.testing.expectEqualStrings("verse_changed", changes[0].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("haikus/Poem", changes[0].object.get("record_id").?.string);
+    try std.testing.expectEqualStrings("1", changes[0].object.get("from").?.string);
+    try std.testing.expectEqualStrings("2", changes[0].object.get("to").?.string);
+}
+
+test "malformed explicit ids do not suppress canonical verse deltas" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    const one_haiku = "# Poem\n\none\ntwo\nthree\n";
+    const two_haiku = "# Poem\n\none\ntwo\nthree\n\nfour\nfive\nsix\n";
+    const malformed_collision = "---\nid: haikus/Poem\n---\n# malformed collision\n";
+
+    // Forward: the malformed explicit id appears only in the current tree.
+    const fwd_root = try tmpPath(a, tmp, "malformed-delta-forward-root");
+    const fwd_content = try std.fmt.allocPrint(a, "{s}/content", .{fwd_root});
+    try makeTree(io, a, fwd_content, &.{
+        .{ .path = "haikus/Poem.md", .data = one_haiku },
+    });
+    const fwd_policy = try writePolicyJson(io, a, fwd_root, bare_policy);
+    const fwd_base = try std.fmt.allocPrint(a, "{s}/out-base", .{fwd_root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, fwd_root, fwd_policy, fwd_base, null, &.{"--fail-on=none"}));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/Poem.md", .{fwd_content}), .data = two_haiku });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/bad path.md", .{fwd_content}), .data = malformed_collision });
+    const fwd_cur = try std.fmt.allocPrint(a, "{s}/out-current", .{fwd_root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, fwd_root, fwd_policy, fwd_cur, try std.fmt.allocPrint(a, "{s}/report.json", .{fwd_base}), &.{"--fail-on=none"}));
+    try expectOneToTwoVerseDelta(io, a, try std.fmt.allocPrint(a, "{s}/report.json", .{fwd_cur}));
+
+    // Reverse: the malformed explicit id appears only in the baseline tree.
+    const rev_root = try tmpPath(a, tmp, "malformed-delta-reverse-root");
+    const rev_content = try std.fmt.allocPrint(a, "{s}/content", .{rev_root});
+    try makeTree(io, a, rev_content, &.{
+        .{ .path = "haikus/Poem.md", .data = one_haiku },
+        .{ .path = "haikus/bad path.md", .data = malformed_collision },
+    });
+    const rev_policy = try writePolicyJson(io, a, rev_root, bare_policy);
+    const rev_base = try std.fmt.allocPrint(a, "{s}/out-base", .{rev_root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, rev_root, rev_policy, rev_base, null, &.{"--fail-on=none"}));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/Poem.md", .{rev_content}), .data = two_haiku });
+    try std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/haikus/bad path.md", .{rev_content}));
+    const rev_cur = try std.fmt.allocPrint(a, "{s}/out-current", .{rev_root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, rev_root, rev_policy, rev_cur, try std.fmt.allocPrint(a, "{s}/report.json", .{rev_base}), &.{"--fail-on=none"}));
+    try expectOneToTwoVerseDelta(io, a, try std.fmt.allocPrint(a, "{s}/report.json", .{rev_cur}));
+}
+
+const DuplicateClaimVariant = enum {
+    source_relation,
+    poem_relation,
+    exact_mapping,
+    parent,
+};
+
+fn runDuplicateClaimScenario(io: std.Io, a: std.mem.Allocator, root: []const u8, variant: DuplicateClaimVariant) !audit_mod.Audit {
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    const source_md = if (variant == .source_relation)
+        "---\nrelations: [relates_to=haikus/Poem]\n---\n# One\n"
+    else
+        "# One\n";
+    const poem = switch (variant) {
+        .poem_relation => "---\nrelations: [relates_to=lorelog/Source]\n---\n# Poem\n\none\ntwo\nthree\n",
+        .parent => "---\nparent: lorelog/Source\n---\n# Poem\n\none\ntwo\nthree\n",
+        else => "# Poem\n\none\ntwo\nthree\n",
+    };
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/Source.md", .data = source_md },
+        .{ .path = "lorelog/Source.mdx", .data = "# Two\n" },
+        .{ .path = "haikus/Poem.md", .data = poem },
+    });
+    const policy_json = if (variant == .exact_mapping)
+        "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"]}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {\"haikus/Poem\": \"lorelog/Source\"}}"
+    else
+        "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"]}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {}}";
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    const policy = try policy_mod.parse(a, policy_json);
+    return audit_mod.run(io, a, root_dir, .{
+        .root_dir = root,
+        .content_root = "content",
+        .out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root}),
+        .content_root_abs = content,
+        .policy = policy,
+        .policy_digest = try util.sha256Hex(a, policy_json),
+    });
+}
+
+fn poemAlignment(audit: *const audit_mod.Audit) audit_mod.AlignmentStatus {
+    for (audit.records) |rec| {
+        if (util.eql(rec.source_path, "haikus/Poem.md")) return rec.alignment.?;
+    }
+    unreachable;
+}
+
+test "duplicate source ids do not validate multiple coverage owners" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    // A reverse relation is physical evidence authored by exactly one file.
+    // It may cover that claimant, but must never also cover the distinct
+    // duplicate that merely shares the same canonical id string.
+    const rel_root = try tmpPath(a, tmp, "dup-reverse-relation-root");
+    var rel_audit = try runDuplicateClaimScenario(io, a, rel_root, .source_relation);
+    try std.testing.expectEqual(@as(usize, 1), countAuditExceptions(&rel_audit, "duplicate_id"));
+    try std.testing.expect(poemAlignment(&rel_audit) == .mapped);
+    try std.testing.expect(coverageForPath(&rel_audit, "lorelog/Source.md").? == .present_substantive);
+    try std.testing.expect(coverageForPath(&rel_audit, "lorelog/Source.mdx").? == .missing);
+
+    // References that name the duplicated id are ambiguous. They resolve to
+    // two distinct physical owners, so the poem is duplicate_mapping and no
+    // source receives substantive coverage from the ambiguous claim.
+    const variants = [_]DuplicateClaimVariant{ .poem_relation, .exact_mapping, .parent };
+    for (variants, 0..) |variant, i| {
+        const root = try tmpPath(a, tmp, try std.fmt.allocPrint(a, "dup-ambiguous-{d}-root", .{i}));
+        var audit = try runDuplicateClaimScenario(io, a, root, variant);
+        try std.testing.expectEqual(@as(usize, 1), countAuditExceptions(&audit, "duplicate_id"));
+        try std.testing.expect(poemAlignment(&audit) == .duplicate_mapping);
+        try std.testing.expect(coverageForPath(&audit, "lorelog/Source.md").? == .ambiguous_mapping);
+        try std.testing.expect(coverageForPath(&audit, "lorelog/Source.mdx").? == .ambiguous_mapping);
+        for (audit.records) |rec| {
+            if (rec.kind == .source) {
+                for (rec.coverage_classes) |cls| try std.testing.expect(cls != .present_substantive);
+            }
+        }
+    }
+}
+
+test "discovery skips reserved trees and non-regular files" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "discovery-contract-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "includes/bad path.mdx", .data = "# include fragment, never a page\n" },
+        .{ .path = "lorelog/Source.assets/snippet.mdx", .data = "# asset tree, never a page\n" },
+        .{ .path = "lorelog/Visible.md", .data = "# Visible\n" },
+        .{ .path = "guides/includes/Allowed.md", .data = "# nested includes are ordinary pages\n" },
+    });
+
+    // A FIFO with a page suffix is not a regular file. Discovery must ignore
+    // it by type rather than opening it (opening it for reading would block).
+    const have_fifo = @import("builtin").os.tag != .windows and std.process.can_spawn;
+    if (have_fifo) {
+        const fifo_path = try std.fmt.allocPrint(a, "{s}/guides/pipe.mdx", .{content});
+        const result = try std.process.run(a, io, .{ .argv = &.{ "mkfifo", fifo_path } });
+        switch (result.term) {
+            .exited => |status| try std.testing.expectEqual(@as(u8, 0), status),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    const policy = try policy_mod.parse(a, bare_policy);
+    const audit = try audit_mod.run(io, a, root_dir, .{
+        .root_dir = root,
+        .content_root = "content",
+        .out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root}),
+        .content_root_abs = content,
+        .policy = policy,
+        .policy_digest = try util.sha256Hex(a, bare_policy),
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), audit.records.len);
+    var saw_visible = false;
+    var saw_nested_include = false;
+    for (audit.records) |rec| {
+        if (util.eql(rec.source_path, "lorelog/Visible.md")) saw_visible = true;
+        if (util.eql(rec.source_path, "guides/includes/Allowed.md")) saw_nested_include = true;
+        try std.testing.expect(std.mem.indexOf(u8, rec.source_path, ".assets/") == null);
+        try std.testing.expect(!util.eql(rec.source_path, "includes/bad path.mdx"));
+        try std.testing.expect(!util.eql(rec.source_path, "guides/pipe.mdx"));
+    }
+    try std.testing.expect(saw_visible);
+    try std.testing.expect(saw_nested_include);
+    try std.testing.expectEqual(@as(usize, 0), audit.exceptions.len);
+}
+
 test "oversized source file is classified oversized and not analyzed" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
