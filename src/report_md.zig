@@ -55,7 +55,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             if (i > 0) try b.appendSlice(gpa, ", ");
             try util.appendMarkdownEscaped(&b, gpa, c);
         }
-        try b.appendSlice(gpa, "\n- **Scope:** every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to the selected source collections and their mapped poetry. Policy exact-mapping findings are included when their mapping target belongs to a selected source collection. No global figure appears beside filtered rows.\n");
+        try b.appendSlice(gpa, "\n- **Scope:** every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections. Policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope. No global figure appears beside filtered rows.\n");
     } else {
         try b.appendSlice(gpa, "- Scope: `all` (whole tree; no collection filter).\n");
     }
@@ -380,7 +380,7 @@ fn appendAsciiJsonString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []c
             },
             else => {},
         }
-        if (c < 0x20) {
+        if (c < 0x20 or c == 0x7f) {
             try buf.print(gpa, "\\u{x:0>4}", .{c});
             i += 1;
         } else if (c < 0x80) {

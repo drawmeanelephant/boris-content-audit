@@ -268,16 +268,16 @@ its physical collection is selected; a poetry record is in scope when any of
 its resolved owner claims point to a source record in a selected collection
 (this is what keeps a mapped poem visible in its source's report). Unmapped
 poetry falls back to physical-collection membership. Exceptions keyed by a
-policy exact mapping are also in scope when the mapping target belongs to a
-selected source collection, so a stale exact-mapping key stays visible in the
-filtered report for the collection that owns the mapping. Every section of a
+policy exact mapping are also in scope when the resolved mapping key or target
+belongs to the selected scope, so a stale exact-mapping key stays visible in
+the filtered report for the collection that owns the mapping. Every section of a
 filtered report uses exactly this rule, so totals, verse totals, coverage,
 density, alignment counts and records, exceptions, deltas, per-record output,
 and exit-code findings always describe the same population — including the
 terminal summary line, which prints the same scoped source/poetry counts and
 scoped exception count as `report.json`. The report's
 `scope` field labels the selection explicitly (`all`/global or
-`source_collection_and_mapped_poetry` + the selected names), and a filtered
+`collection_membership_and_mapped_poetry` + the selected names), and a filtered
 report is never presented beside unscoped global totals without that label. Comparing a
 filtered report against an unfiltered previous report is rejected as an
 incompatible population (see Delta mode).

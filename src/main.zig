@@ -1138,6 +1138,11 @@ test "filtered report retains stale exact mapping key for in-scope owner" {
     const html_lorelog = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/exceptions.html", .{out_lorelog}), a);
     try std.testing.expect(std.mem.indexOf(u8, html_lorelog, "stale_exact_mapping_key") != null);
     try std.testing.expect(std.mem.indexOf(u8, html_lorelog, "haikus/HAI-GHOST") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_lorelog, "records physically located in the selected collections") != null);
+    const index_lorelog = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/index.html", .{out_lorelog}), a);
+    try std.testing.expect(std.mem.indexOf(u8, index_lorelog, "records physically located in the selected collections") != null);
+    const json_lorelog = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_lorelog}), a);
+    try std.testing.expect(std.mem.indexOf(u8, json_lorelog, "records physically located in the selected collections") != null);
 
     const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
     try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--format=all", "--collection=mascots" }));
@@ -1200,16 +1205,18 @@ test "markdown exception evidence ascii escapes unicode" {
         .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
     });
     const policy =
-        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/cafe\u0301": "lorelog/LLG-100", "haikus/caf\u00e9": "lorelog/LLG-100"}}
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/cafe\u0301": "lorelog/LLG-100", "haikus/caf\u00e9": "lorelog/LLG-100", "haikus/a\u007fb": "lorelog/LLG-100", "haikus/ab": "lorelog/LLG-100"}}
     ;
     const policy_path = try writePolicyJson(io, a, root, policy);
 
     const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
     try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
-    try std.testing.expectEqual(@as(usize, 2), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 4), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
     const md_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_all}), a);
     try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/cafe\\u0301\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/caf\\u00e9\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/a\\u007fb\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/ab\"") != null);
 }
 
 test "absent exact mapping keys do not scope by key path prefix" {
@@ -1488,7 +1495,7 @@ test "mixed collection filtering is scoped consistently" {
     try std.testing.expectEqual(@as(usize, 3), records.len);
     // Scope is labeled explicitly.
     const scope = parsed.value.object.get("scope").?.object;
-    try std.testing.expectEqualStrings("source_collection_and_mapped_poetry", scope.get("type").?.string);
+    try std.testing.expectEqualStrings("collection_membership_and_mapped_poetry", scope.get("type").?.string);
     try std.testing.expectEqualStrings("scoped", scope.get("totals").?.string);
 
     // A delta against an unfiltered previous report must be rejected: the two
@@ -1854,7 +1861,7 @@ test "filtered terminal summary counts match report.json scoped totals" {
         // poetry population).
         .{ .path = "notes/nte-100.md", .data = "---\nid: notes/NTE-100\nparent: notes\nstatus: published\n---\n# N\n" },
         // Poetry physically in haikus but mapped to a lorelog source: with
-        // source_collection_and_mapped_poetry scoping it must be counted in
+        // collection_membership_and_mapped_poetry scoping it must be counted in
         // the lorelog filter (never physically excluded).
         .{ .path = "haikus/hai-100.md", .data = "---\nid: haikus/HAI-100\nparent: lorelog/LLG-100\ntitle: A\n---\n# A\n\none\ntwo\nthree\n" },
         .{ .path = "haikus/hai-200.md", .data = "---\nid: haikus/HAI-200\nparent: mascots/MSC-100\ntitle: B\n---\n# B\n\na\nb\nc\n" },

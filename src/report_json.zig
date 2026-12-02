@@ -195,12 +195,12 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         try buf.appendSlice(gpa, "{\"type\": \"all\", \"totals\": \"global\"}");
     } else {
         try buf.append(gpa, '{');
-        try buf.appendSlice(gpa, "\"type\": \"source_collection_and_mapped_poetry\", \"collections\": [");
+        try buf.appendSlice(gpa, "\"type\": \"collection_membership_and_mapped_poetry\", \"collections\": [");
         for (opts.collections, 0..) |c, i| {
             if (i > 0) try buf.appendSlice(gpa, ", ");
             try util.appendJsonString(&buf, gpa, c);
         }
-        try buf.appendSlice(gpa, "], \"totals\": \"scoped\", \"note\": \"every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to the selected source collections and their mapped poetry; policy exact-mapping findings are included when their mapping target belongs to a selected source collection\"}");
+        try buf.appendSlice(gpa, "], \"totals\": \"scoped\", \"note\": \"every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections; policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope\"}");
     }
 
     // Totals (every counter is scoped to the collection filter)

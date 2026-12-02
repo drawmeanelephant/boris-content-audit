@@ -129,7 +129,7 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
             if (i > 0) try b.appendSlice(gpa, ", ");
             try util.appendHtmlEscaped(&b, gpa, c);
         }
-        try b.appendSlice(gpa, " — every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row on this site is restricted to the selected source collections and their mapped poetry. Policy exact-mapping findings are included when their mapping target belongs to a selected source collection</td></tr>");
+        try b.appendSlice(gpa, " — every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row on this site is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections. Policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope</td></tr>");
     } else {
         try b.appendSlice(gpa, "<tr><th scope=\"row\">Scope</th><td>all (whole tree)</td></tr>");
     }
