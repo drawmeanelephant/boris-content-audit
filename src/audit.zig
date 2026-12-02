@@ -282,6 +282,7 @@ pub const Audit = struct {
     type_densities: []TypeDensity = &.{},
     excluded_count: usize = 0,
     delta: ?[]DeltaChange = null,
+    delta_v2: ?[]DeltaChange = null,
     previous_policy_digest: ?[]const u8 = null,
     previous_report_schema: ?u32 = null,
 };
@@ -1207,6 +1208,15 @@ fn coverageStatesForRecord(gpa: std.mem.Allocator, rec: *const Record) ![]const 
     return try states.toOwnedSlice(gpa);
 }
 
+fn coverageStatesEqual(a: []const CoverageState, b: []const CoverageState) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!util.eql(left.type_name, right.type_name)) return false;
+        if (left.state != right.state) return false;
+    }
+    return true;
+}
+
 /// Parse the legacy summary using the ordered type list from the identical
 /// policy. Matching full type names makes the parse unambiguous even when a
 /// type itself contains a comma or colon.
@@ -1426,6 +1436,35 @@ pub const DeltaError = error{
     OutOfMemory,
 };
 
+const PreviousDeltaRecord = struct {
+    coverage: []const u8,
+    coverage_states: []const CoverageState,
+    verse: usize,
+    alignment: []const u8,
+    placeholder: usize,
+    substantive: usize,
+};
+
+fn appendBothDeltaChanges(
+    changes_v1: *std.ArrayList(DeltaChange),
+    changes_v2: *std.ArrayList(DeltaChange),
+    gpa: std.mem.Allocator,
+    change: DeltaChange,
+) !void {
+    try changes_v1.append(gpa, change);
+    try changes_v2.append(gpa, change);
+}
+
+fn sortDeltaChanges(changes: []DeltaChange) void {
+    std.mem.sort(DeltaChange, changes, {}, struct {
+        fn less(_: void, a: DeltaChange, b: DeltaChange) bool {
+            const ko = std.mem.order(u8, a.kind, b.kind);
+            if (ko != .eq) return ko == .lt;
+            return std.mem.order(u8, a.record_id, b.record_id) == .lt;
+        }
+    }.less);
+}
+
 /// Strict delta compatibility: a previous report is only comparable when it
 /// carries the exact format id, the exact supported schema version, the same
 /// mode, the same source-root label, an identical policy digest, and the same
@@ -1478,20 +1517,29 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         else => return error.MalformedPreviousReport,
     } else return error.MalformedPreviousReport;
 
-    var prev_map: std.StringHashMapUnmanaged(struct { coverage: []const u8, collection: []const u8, verse: usize, alignment: []const u8, placeholder: usize, substantive: usize }) = .{};
+    var prev_map: std.StringHashMapUnmanaged(PreviousDeltaRecord) = .{};
     defer prev_map.deinit(gpa);
     for (prev_records) |rv| {
         const id = jsonGetString(rv, "id") orelse continue;
-        const cov = jsonGetString(rv, "coverage") orelse "";
         const collection = jsonGetString(rv, "collection") orelse "";
         const align_status = jsonGetString(rv, "alignment") orelse "";
         const verse_n = jsonGetInteger(rv, "verse_units") orelse 0;
         const ph = jsonGetInteger(rv, "placeholder_units") orelse 0;
         const sub = jsonGetInteger(rv, "substantive_units") orelse 0;
-        try prev_map.put(gpa, id, .{ .coverage = cov, .collection = collection, .verse = verse_n, .alignment = align_status, .placeholder = ph, .substantive = sub });
+        var cov: []const u8 = "";
+        var coverage_states: []const CoverageState = &.{};
+        if (util.eql(jsonGetString(rv, "kind") orelse "", "source")) {
+            const cov_field = rv.object.get("coverage") orelse return error.MalformedPreviousReport;
+            if (cov_field != .string) return error.MalformedPreviousReport;
+            cov = cov_field.string;
+            const prior_types = audit.policy.expectedTypesForCollection(collection) orelse &.{};
+            coverage_states = (try parseCoverageSummaryForTypes(gpa, cov, prior_types)) orelse return error.MalformedPreviousReport;
+        }
+        try prev_map.put(gpa, id, .{ .coverage = cov, .coverage_states = coverage_states, .verse = verse_n, .alignment = align_status, .placeholder = ph, .substantive = sub });
     }
 
-    var changes: std.ArrayList(DeltaChange) = .empty;
+    var changes_v1: std.ArrayList(DeltaChange) = .empty;
+    var changes_v2: std.ArrayList(DeltaChange) = .empty;
     var prev_seen: std.StringHashMapUnmanaged(void) = .{};
     defer prev_seen.deinit(gpa);
 
@@ -1503,59 +1551,58 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         const id = rec.id orelse continue;
         if (prev_map.get(id)) |p| {
             try prev_seen.put(gpa, id, {});
-            // coverage changed (source records: any expected type class changed)
             if (rec.kind == .source) {
                 const cur = try coverageSummary(gpa, &rec);
-                if (!util.eql(p.coverage, cur)) {
-                    const prior_types = audit.policy.expectedTypesForCollection(p.collection) orelse &.{};
-                    try changes.append(gpa, .{
+                const cur_states = try coverageStatesForRecord(gpa, &rec);
+                const legacy_changed = !util.eql(p.coverage, cur);
+                const structured_changed = !coverageStatesEqual(p.coverage_states, cur_states);
+                if (legacy_changed or structured_changed) {
+                    const change: DeltaChange = .{
                         .kind = "coverage_changed",
                         .record_id = id,
                         .from = p.coverage,
                         .to = cur,
-                        .coverage_from = try parseCoverageSummaryForTypes(gpa, p.coverage, prior_types),
-                        .coverage_to = try coverageStatesForRecord(gpa, &rec),
-                    });
+                        .coverage_from = p.coverage_states,
+                        .coverage_to = cur_states,
+                    };
+                    if (legacy_changed) try changes_v1.append(gpa, change);
+                    if (structured_changed) try changes_v2.append(gpa, change);
                 }
             } else if (rec.kind == .poetry) {
                 if (p.alignment.len > 0 and rec.alignment != null and !util.eql(p.alignment, rec.alignment.?.jsonName())) {
                     const from = p.alignment;
                     const to = rec.alignment.?.jsonName();
                     if (util.eql(from, "orphan")) {
-                        try changes.append(gpa, .{ .kind = "newly_resolved", .record_id = id, .from = from, .to = to });
+                        try appendBothDeltaChanges(&changes_v1, &changes_v2, gpa, .{ .kind = "newly_resolved", .record_id = id, .from = from, .to = to });
                     } else if (util.eql(to, "orphan")) {
-                        try changes.append(gpa, .{ .kind = "newly_orphaned", .record_id = id, .from = from, .to = to });
+                        try appendBothDeltaChanges(&changes_v1, &changes_v2, gpa, .{ .kind = "newly_orphaned", .record_id = id, .from = from, .to = to });
                     } else {
-                        try changes.append(gpa, .{ .kind = "mapping_changed", .record_id = id, .from = from, .to = to });
+                        try appendBothDeltaChanges(&changes_v1, &changes_v2, gpa, .{ .kind = "mapping_changed", .record_id = id, .from = from, .to = to });
                     }
                 }
                 const cur_verse = if (rec.verse) |v| v.complete_count else 0;
                 if (p.verse != cur_verse) {
-                    try changes.append(gpa, .{ .kind = "verse_changed", .record_id = id, .from = try std.fmt.allocPrint(gpa, "{d}", .{p.verse}), .to = try std.fmt.allocPrint(gpa, "{d}", .{cur_verse}) });
+                    try appendBothDeltaChanges(&changes_v1, &changes_v2, gpa, .{ .kind = "verse_changed", .record_id = id, .from = try std.fmt.allocPrint(gpa, "{d}", .{p.verse}), .to = try std.fmt.allocPrint(gpa, "{d}", .{cur_verse}) });
                 }
                 const cur_sub = if (rec.verse) |v| v.substantive_count else 0;
                 if (p.placeholder > 0 and p.substantive == 0 and cur_sub > 0) {
-                    try changes.append(gpa, .{ .kind = "placeholder_to_substantive", .record_id = id });
+                    try appendBothDeltaChanges(&changes_v1, &changes_v2, gpa, .{ .kind = "placeholder_to_substantive", .record_id = id });
                 }
             }
         } else {
-            try changes.append(gpa, .{ .kind = "added_record", .record_id = id });
+            try appendBothDeltaChanges(&changes_v1, &changes_v2, gpa, .{ .kind = "added_record", .record_id = id });
         }
     }
     var pit = prev_map.iterator();
     while (pit.next()) |e| {
         if (!prev_seen.contains(e.key_ptr.*)) {
-            try changes.append(gpa, .{ .kind = "removed_record", .record_id = e.key_ptr.* });
+            try appendBothDeltaChanges(&changes_v1, &changes_v2, gpa, .{ .kind = "removed_record", .record_id = e.key_ptr.* });
         }
     }
-    std.mem.sort(DeltaChange, changes.items, {}, struct {
-        fn less(_: void, a: DeltaChange, b: DeltaChange) bool {
-            const ko = std.mem.order(u8, a.kind, b.kind);
-            if (ko != .eq) return ko == .lt;
-            return std.mem.order(u8, a.record_id, b.record_id) == .lt;
-        }
-    }.less);
-    audit.delta = try changes.toOwnedSlice(gpa);
+    sortDeltaChanges(changes_v1.items);
+    sortDeltaChanges(changes_v2.items);
+    audit.delta = try changes_v1.toOwnedSlice(gpa);
+    audit.delta_v2 = try changes_v2.toOwnedSlice(gpa);
 }
 
 fn jsonGetString(v: std.json.Value, key: []const u8) ?[]const u8 {

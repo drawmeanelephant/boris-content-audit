@@ -1226,6 +1226,113 @@ test "schema v2 coverage deltas decode empty prior coverage and preserve schema 
     }
 }
 
+test "schema v2 detects structured coverage change hidden by legacy encoding" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "collision-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "before/source.md", .data = "---\nid: before/ID-1\nparent: before\nstatus: published\n---\n# Source\n" },
+    });
+    const collision_policy = "{\"schema_version\":1,\"eligible_collections\":{\"before\":[\"haiku\",\"limerick\"],\"after\":[\"haiku:missing,limerick\"]},\"poetry_collections\":{}}\n";
+    const policy_path = try writePolicyJson(io, a, root, collision_policy);
+    const out1 = try std.fmt.allocPrint(a, "{s}/out1", .{root});
+    const out2 = try std.fmt.allocPrint(a, "{s}/out2", .{root});
+
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out1, null, &.{"--format=json"}));
+    const before_v1_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out1}), a);
+    var before_v1 = try std.json.parseFromSlice(std.json.Value, a, before_v1_bytes, .{});
+    const before_v1_coverage = before_v1.value.object.get("records").?.array.items[0].object.get("coverage").?.string;
+    const before_v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out1}), a);
+    var before_v2 = try std.json.parseFromSlice(std.json.Value, a, before_v2_bytes, .{});
+    const before_v2_coverage = before_v2.value.object.get("records").?.array.items[0].object.get("coverage").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), before_v2_coverage.len);
+    try std.testing.expectEqualStrings("haiku", before_v2_coverage[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("limerick", before_v2_coverage[1].object.get("type").?.string);
+
+    const old_path = try std.fmt.allocPrint(a, "{s}/before/source.md", .{content});
+    const new_path = try std.fmt.allocPrint(a, "{s}/after/source.md", .{content});
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/after", .{content}));
+    try std.Io.Dir.cwd().rename(old_path, std.Io.Dir.cwd(), new_path, io);
+
+    const previous_report = try std.fmt.allocPrint(a, "{s}/report.json", .{out1});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out2, previous_report, &.{"--format=json"}));
+
+    const after_v1_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out2}), a);
+    var after_v1 = try std.json.parseFromSlice(std.json.Value, a, after_v1_bytes, .{});
+    const after_record = after_v1.value.object.get("records").?.array.items[0].object;
+    try std.testing.expectEqualStrings(before_v1_coverage, after_record.get("coverage").?.string);
+    try std.testing.expectEqual(@as(usize, 0), after_v1.value.object.get("delta").?.object.get("changes").?.array.items.len);
+
+    const after_v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out2}), a);
+    var after_v2 = try std.json.parseFromSlice(std.json.Value, a, after_v2_bytes, .{});
+    const after_v2_coverage = after_v2.value.object.get("records").?.array.items[0].object.get("coverage").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), after_v2_coverage.len);
+    try std.testing.expectEqualStrings("haiku:missing,limerick", after_v2_coverage[0].object.get("type").?.string);
+
+    const changes = after_v2.value.object.get("delta").?.object.get("changes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), changes.len);
+    const change = changes[0].object;
+    try std.testing.expectEqualStrings("coverage_changed", change.get("kind").?.string);
+    try std.testing.expect(change.get("from") == null);
+    try std.testing.expect(change.get("to") == null);
+    const from_rows = change.get("from_coverage").?.array.items;
+    const to_rows = change.get("to_coverage").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), from_rows.len);
+    try std.testing.expectEqual(@as(usize, 1), to_rows.len);
+    try std.testing.expectEqualStrings("haiku", from_rows[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("missing", from_rows[0].object.get("state").?.string);
+    try std.testing.expectEqualStrings("limerick", from_rows[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("missing", from_rows[1].object.get("state").?.string);
+    try std.testing.expectEqualStrings("haiku:missing,limerick", to_rows[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("missing", to_rows[0].object.get("state").?.string);
+}
+
+test "invalid previous coverage state rejects the previous report" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "invalid-prior-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const status_policy = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"excluded_statuses\":[\"draft\"],\"exact_mappings\":{}}\n";
+    const policy_path = try writePolicyJson(io, a, root, status_policy);
+    const out1 = try std.fmt.allocPrint(a, "{s}/out1", .{root});
+    const out2 = try std.fmt.allocPrint(a, "{s}/out2", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out1, null, &.{"--format=json"}));
+
+    const report_path = try std.fmt.allocPrint(a, "{s}/report.json", .{out1});
+    const report_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), report_path, a);
+    const needle = "haiku:missing";
+    const pos = std.mem.indexOf(u8, report_bytes, needle).?;
+    const mutated = try std.fmt.allocPrint(a, "{s}haiku:invalid{s}", .{ report_bytes[0..pos], report_bytes[pos + needle.len ..] });
+    const bad_report = try std.fmt.allocPrint(a, "{s}/bad-report.json", .{root});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_report, .data = mutated });
+
+    try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, policy_path, out2, bad_report, &.{"--format=json"}));
+    const v2_stat = std.Io.Dir.cwd().statFile(io, try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out2}), .{});
+    try std.testing.expectError(error.FileNotFound, v2_stat);
+}
+
 test "fail-on exit codes" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

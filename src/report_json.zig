@@ -596,7 +596,8 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try buf.appendSlice(gpa, "\n  ]");
 
     // Delta
-    if (audit.delta) |changes| {
+    const delta_changes = if (opts.schema == .v2) audit.delta_v2 else audit.delta;
+    if (delta_changes) |changes| {
         try buf.appendSlice(gpa, ",\n  \"delta\": {\"present\": true, \"previous_schema_version\": ");
         if (audit.previous_report_schema) |s| {
             try buf.print(gpa, "{d}", .{s});
