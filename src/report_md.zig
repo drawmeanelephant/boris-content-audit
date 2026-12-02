@@ -280,16 +280,20 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (changes.len == 0) {
             try b.appendSlice(gpa, "No changes versus the previous report.\n\n");
         } else {
-            try b.appendSlice(gpa, "| Kind | Record | From | To |\n|---|---|---|---|\n");
+            try b.appendSlice(gpa, "| Kind | Record | Source path | From | To |\n|---|---|---|---|---|\n");
             for (changes) |c| {
+                const from_text = if (c.coverage_from) |states| try audit_mod.coverageStatesJson(gpa, states) else c.from;
+                const to_text = if (c.coverage_to) |states| try audit_mod.coverageStatesJson(gpa, states) else c.to;
                 try b.appendSlice(gpa, "| ");
                 try util.appendMarkdownEscaped(&b, gpa, c.kind);
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.record_id);
+                try util.appendMarkdownEscaped(&b, gpa, c.record_id orelse "(no canonical id)");
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.from);
+                try util.appendMarkdownEscaped(&b, gpa, c.source_path orelse "");
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.to);
+                try util.appendMarkdownEscaped(&b, gpa, from_text);
+                try b.appendSlice(gpa, " | ");
+                try util.appendMarkdownEscaped(&b, gpa, to_text);
                 try b.appendSlice(gpa, " |\n");
             }
             try b.appendSlice(gpa, "\n");

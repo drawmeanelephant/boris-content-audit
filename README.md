@@ -256,14 +256,22 @@ way. Its deliberate breaking changes are:
 - exceptions use stable `rule_id` and `subject` fields rather than `kind` and
   `record_id`, and carry structured `participants` (`role` plus `id`, with
   `source_path` added when a duplicated canonical id is ambiguous) when the
-  engine knows the implicated records or targets;
+  engine knows the implicated records or targets. If a duplicated canonical
+  id occupies a participant position, schema v2 emits one participant per
+  physical record, repeating the same `role` and `id` with distinct
+  `source_path` values; a target absent from the canonical index remains a
+  logical participant with no `source_path`;
 - top-level `missing_coverage` is a worklist of `{ "owner", "type", "state",
   "collection", "source_path" }` rows for coverage whose state is `missing`;
 - delta rows carry `source_path` so duplicated canonical ids remain
   attributable to the exact record that changed; `coverage_changed` rows
   replace the legacy comma-encoded `from` and `to` strings with structured
   `from_coverage` and `to_coverage` arrays (other delta kinds keep scalar
-  `from`/`to` values);
+  `from`/`to` values). Rows for malformed records without canonical ids use
+  `record_id: null` plus `source_path`; schema v2 matches those rows only by
+  their unique `source_path`, so moving an ID-less record is represented
+  coherently as one removed row and one added row. The schema-v1 delta keeps
+  its historical id-only behavior and does not emit ID-less rows;
 - poetry records carry `malformed_unit_details` entries with `source_path`,
   zero-based `unit_index`, one-based `start_line` and `end_line`, expected and
   observed line-block shapes, and a bounded excerpt from the first line.
@@ -331,7 +339,14 @@ a compatible `source_root_label`, an identical `policy_digest`, and an
 identical `collection_filter` (empty ↔ empty). A filtered run can only be
 delted against a previous report produced with the same filter, and vice
 versa — filtered and unfiltered populations are never compared as though they
-were the same data.
+were the same data. Every previous-record `source_path` must be unique,
+including rows whose `id` is null; duplicates make the previous report
+malformed and stop the run with exit 4 before report output is written.
+
+Markdown and HTML change tables consume the schema-v2 delta. They include the
+attributing source path and render coverage changes from the structured
+`from_coverage`/`to_coverage` arrays as JSON arrays rather than the lossy
+legacy comma-encoded strings retained for schema-v1 compatibility.
 
 ## Safety and output ownership
 
