@@ -188,7 +188,8 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     }
     // Explicit scope labeling: a filtered report never mixes filtered rows
     // beside global totals. Every section below is scoped to the selected
-    // physical collections.
+    // source collections, their mapped poetry, and policy findings scoped
+    // through resolved exact-mapping targets.
     try buf.appendSlice(gpa, ",\n  \"scope\": ");
     if (opts.collections.len == 0) {
         try buf.appendSlice(gpa, "{\"type\": \"all\", \"totals\": \"global\"}");
@@ -199,7 +200,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             if (i > 0) try buf.appendSlice(gpa, ", ");
             try util.appendJsonString(&buf, gpa, c);
         }
-        try buf.appendSlice(gpa, "], \"totals\": \"scoped\", \"note\": \"every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to the selected source collections and their mapped poetry\"}");
+        try buf.appendSlice(gpa, "], \"totals\": \"scoped\", \"note\": \"every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to the selected source collections and their mapped poetry; policy exact-mapping findings are included when their mapping target belongs to a selected source collection\"}");
     }
 
     // Totals (every counter is scoped to the collection filter)

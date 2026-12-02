@@ -1316,13 +1316,11 @@ pub fn recordInScope(audit: *const Audit, rec: *const Record, filter: []const []
 }
 
 fn exactMappingTargetInScope(audit: *const Audit, target: []const u8, filter: []const []const u8) bool {
-    if (audit.index.get(target)) |hits| {
-        for (hits) |i| {
-            if (physicalInScope(audit.records[i].collection, filter)) return true;
-        }
-        return false;
+    const hits = audit.index.get(target) orelse return false;
+    for (hits) |i| {
+        if (audit.records[i].kind == .source and physicalInScope(audit.records[i].collection, filter)) return true;
     }
-    return physicalInScope(collectionOfPath(target), filter);
+    return false;
 }
 
 /// Map an exception's `record_id` (a canonical id or a content-root-relative

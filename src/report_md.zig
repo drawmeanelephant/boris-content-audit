@@ -11,8 +11,9 @@
 //!   8. Orphaned poetry
 //!   9. Ambiguous and conflicting mappings
 //!  10. Missing expected poetry
-//!  11. Change summary (when --previous-report is supplied)
-//!  12. Reproduction command
+//!  11. Exceptions
+//!  12. Change summary (when --previous-report is supplied)
+//!  13. Reproduction command
 
 const std = @import("std");
 const util = @import("util.zig");
@@ -54,7 +55,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             if (i > 0) try b.appendSlice(gpa, ", ");
             try util.appendMarkdownEscaped(&b, gpa, c);
         }
-        try b.appendSlice(gpa, "\n- **Scope:** every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to the physical collections listed above. No global figure appears beside filtered rows.\n");
+        try b.appendSlice(gpa, "\n- **Scope:** every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to the selected source collections and their mapped poetry. Policy exact-mapping findings are included when their mapping target belongs to a selected source collection. No global figure appears beside filtered rows.\n");
     } else {
         try b.appendSlice(gpa, "- Scope: `all` (whole tree; no collection filter).\n");
     }
@@ -274,8 +275,28 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     if (!miss_found) try b.appendSlice(gpa, "None.\n");
     try b.appendSlice(gpa, "\n");
 
-    // 11. Change summary
-    try b.appendSlice(gpa, "## 11. Change summary\n\n");
+    // 11. Exceptions
+    try b.appendSlice(gpa, "## 11. Exceptions\n\n");
+    var exceptions_found = false;
+    try b.appendSlice(gpa, "| Kind | Severity | Record | Detail |\n|---|---|---|---|\n");
+    for (audit.exceptions) |e| {
+        if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
+        exceptions_found = true;
+        try b.appendSlice(gpa, "| ");
+        try util.appendMarkdownEscaped(&b, gpa, e.kind);
+        try b.appendSlice(gpa, " | ");
+        try util.appendMarkdownEscaped(&b, gpa, e.severity.jsonName());
+        try b.appendSlice(gpa, " | ");
+        try util.appendMarkdownEscaped(&b, gpa, e.record_id);
+        try b.appendSlice(gpa, " | ");
+        try util.appendMarkdownEscaped(&b, gpa, e.detail);
+        try b.appendSlice(gpa, " |\n");
+    }
+    if (!exceptions_found) try b.appendSlice(gpa, "| — | — | — | None. |\n");
+    try b.appendSlice(gpa, "\n");
+
+    // 12. Change summary
+    try b.appendSlice(gpa, "## 12. Change summary\n\n");
     if (audit.delta) |changes| {
         if (changes.len == 0) {
             try b.appendSlice(gpa, "No changes versus the previous report.\n\n");
@@ -298,9 +319,9 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         try b.appendSlice(gpa, "No previous report supplied; delta mode not run. Rerun with `--previous-report=<report.json>` to compare.\n\n");
     }
 
-    // 12. Reproduction — fence length adapts to backticks in the reproduction
+    // 13. Reproduction — fence length adapts to backticks in the reproduction
     // string so a hostile --revision cannot break out of the code block.
-    try b.appendSlice(gpa, "## 12. Reproduction command\n\n");
+    try b.appendSlice(gpa, "## 13. Reproduction command\n\n");
     if (opts.reproduction.len > 0) {
         var max_run: usize = 0;
         var cur: usize = 0;
