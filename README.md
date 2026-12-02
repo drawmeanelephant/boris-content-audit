@@ -78,7 +78,7 @@ boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [o
 | `--out=DIR` | Output directory (required). Tool-owned, atomic, never inside the content root. |
 | `--policy=FILE` | Optional versioned JSON policy defining editorial expectations. |
 | `--previous-report=FILE` | Optional earlier `report.json` for delta comparison. |
-| `--collection=NAME` | Repeatable scope: eligible **source collections** plus their mapped poetry (see “Collection scoping” below). |
+| `--collection=NAME` | Repeatable scope: records physically in the named collection, plus poetry mapped to selected source collections (see “Collection scoping” below). |
 | `--format=json\|markdown\|html\|all` | Report formats to emit (default `all`). |
 | `--quiet` | Suppress the summary line. |
 | `--fail-on=none\|structural\|policy` | Failure class that makes exit code 1 (default `structural`). |
@@ -257,8 +257,9 @@ not archive canon.
 
 ## Collection scoping
 
-`--collection=NAME` selects **eligible source collections and their mapped
-poetry** — not a physical-directory filter. Repeated `--collection` values are
+`--collection=NAME` selects records whose physical collection is `NAME`, plus
+poetry records mapped to source records in selected source collections.
+Repeated `--collection` values are
 canonicalized before analysis: deduplicated and sorted by unsigned byte order,
 so reversed argument order (and duplicated flags) produce byte-identical
 reports and filter identity is independent of argument order everywhere the
@@ -277,10 +278,11 @@ and exit-code findings always describe the same population — including the
 terminal summary line, which prints the same scoped source/poetry counts and
 scoped exception count as `report.json`. The report's
 `scope` field labels the selection explicitly (`all`/global or
-`collection_membership_and_mapped_poetry` + the selected names), and a filtered
+`source_collection_and_mapped_poetry` + the selected names), and a filtered
 report is never presented beside unscoped global totals without that label. Comparing a
 filtered report against an unfiltered previous report is rejected as an
-incompatible population (see Delta mode).
+incompatible population (see Delta mode). The schema-v1 `scope.type` string retains its original name
+for compatibility even though the documented rule includes physical collection membership.
 
 ## Delta mode
 

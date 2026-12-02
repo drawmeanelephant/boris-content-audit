@@ -1327,8 +1327,14 @@ fn exactMappingTargetInScope(audit: *const Audit, target: []const u8, filter: []
 /// path) back to its record so exceptions can be scoped by the same rule.
 fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []const []const u8) bool {
     if (filter.len == 0) return true;
+    for (audit.records) |*rec| {
+        if (util.eql(rec.source_path, record_id)) return recordInScope(audit, rec, filter);
+    }
     if (audit.index.get(record_id)) |hits| {
-        if (hits.len > 0 and recordInScope(audit, &audit.records[hits[0]], filter)) return true;
+        for (hits) |i| {
+            if (recordInScope(audit, &audit.records[i], filter)) return true;
+        }
+        return false;
     }
     return physicalInScope(collectionOfPath(record_id), filter);
 }

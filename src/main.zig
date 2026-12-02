@@ -1219,6 +1219,40 @@ test "markdown exception evidence ascii escapes unicode" {
     try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/ab\"") != null);
 }
 
+test "exception scope uses the originating record before path fallback" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "exception-origin-scope-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+        .{ .path = "haikus/mapped.md", .data = "---\nid: haikus/H-IN\nparent: lorelog/LLG-100\nx_legacy: true\ntitle: In\n---\n# In\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/wrong-prefix.md", .data = "---\nid: lorelog/H-OUT\nparent: lorelog/MISSING\ntitle: Out\n---\n# Out\n\none\ntwo\nthree\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "missing_target"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "legacy_field"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_target"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "legacy_field"));
+}
+
 test "absent exact mapping keys do not scope by key path prefix" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1495,7 +1529,7 @@ test "mixed collection filtering is scoped consistently" {
     try std.testing.expectEqual(@as(usize, 3), records.len);
     // Scope is labeled explicitly.
     const scope = parsed.value.object.get("scope").?.object;
-    try std.testing.expectEqualStrings("collection_membership_and_mapped_poetry", scope.get("type").?.string);
+    try std.testing.expectEqualStrings("source_collection_and_mapped_poetry", scope.get("type").?.string);
     try std.testing.expectEqualStrings("scoped", scope.get("totals").?.string);
 
     // A delta against an unfiltered previous report must be rejected: the two
@@ -1861,7 +1895,7 @@ test "filtered terminal summary counts match report.json scoped totals" {
         // poetry population).
         .{ .path = "notes/nte-100.md", .data = "---\nid: notes/NTE-100\nparent: notes\nstatus: published\n---\n# N\n" },
         // Poetry physically in haikus but mapped to a lorelog source: with
-        // collection_membership_and_mapped_poetry scoping it must be counted in
+        // source_collection_and_mapped_poetry scoping it must be counted in
         // the lorelog filter (never physically excluded).
         .{ .path = "haikus/hai-100.md", .data = "---\nid: haikus/HAI-100\nparent: lorelog/LLG-100\ntitle: A\n---\n# A\n\none\ntwo\nthree\n" },
         .{ .path = "haikus/hai-200.md", .data = "---\nid: haikus/HAI-200\nparent: mascots/MSC-100\ntitle: B\n---\n# B\n\na\nb\nc\n" },

@@ -195,7 +195,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         try buf.appendSlice(gpa, "{\"type\": \"all\", \"totals\": \"global\"}");
     } else {
         try buf.append(gpa, '{');
-        try buf.appendSlice(gpa, "\"type\": \"collection_membership_and_mapped_poetry\", \"collections\": [");
+        try buf.appendSlice(gpa, "\"type\": \"source_collection_and_mapped_poetry\", \"collections\": [");
         for (opts.collections, 0..) |c, i| {
             if (i > 0) try buf.appendSlice(gpa, ", ");
             try util.appendJsonString(&buf, gpa, c);
