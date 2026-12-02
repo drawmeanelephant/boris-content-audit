@@ -112,7 +112,7 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
     try pageHeader(&b, gpa, "index.html", "Overview");
 
     try b.appendSlice(gpa, "<section><table><caption>Run metadata</caption><tbody>");
-    try b.print(gpa, "<tr><th scope=\"row\">Tool</th><td><code>{s}</code> (schema {d})</td></tr>", .{ util.format_id, util.report_schema_version });
+    try b.print(gpa, "<tr><th scope=\"row\">Tool</th><td><code>{s}</code> audit version <code>{s}</code> (release <code>{s}</code>; Boris grammar pin <code>{s}</code>; JSON schemas v1 <code>report.json</code> and v2 <code>report.v2.json</code>)</td></tr>", .{ util.format_id, util.audit_tool_version, util.release_id, util.boris_grammar_pin });
     try b.print(gpa, "<tr><th scope=\"row\">Mode</th><td>poetry</td></tr>", .{});
     try b.appendSlice(gpa, "<tr><th scope=\"row\">Source root label</th><td><code>");
     try util.appendHtmlEscaped(&b, gpa, audit.source_root_label);
@@ -163,7 +163,7 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
     try b.print(gpa, "<tr><th scope=\"row\">Verse units (complete)</th><td>{d}</td></tr>", .{verse_units});
     try b.print(gpa, "<tr><th scope=\"row\">Malformed records</th><td>{d}</td></tr>", .{malformed_records});
     try b.print(gpa, "<tr><th scope=\"row\">Exceptions</th><td>{d}</td></tr>", .{scoped_exceptions});
-    if (audit.delta) |changes| try b.print(gpa, "<tr><th scope=\"row\">Delta changes</th><td>{d}</td></tr>", .{changes.len});
+    if (audit.delta_v2 orelse audit.delta) |changes| try b.print(gpa, "<tr><th scope=\"row\">Delta changes</th><td>{d}</td></tr>", .{changes.len});
     try b.appendSlice(gpa, "</tbody></table></section>");
 
     // Coverage snapshot
@@ -323,7 +323,7 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
     errdefer b.deinit(gpa);
     try pageHeader(&b, gpa, "exceptions.html", "Exceptions");
 
-    try b.appendSlice(gpa, "<section><table><caption>Exceptions</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Severity</th><th scope=\"col\">Record</th><th scope=\"col\">Detail</th></tr></thead><tbody>");
+    try b.appendSlice(gpa, "<section><table><caption>Exceptions</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Severity</th><th scope=\"col\">Record</th><th scope=\"col\">Participants</th><th scope=\"col\">Detail</th></tr></thead><tbody>");
     for (audit.exceptions) |e| {
         if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
         try b.appendSlice(gpa, "<tr><td><code>");
@@ -333,6 +333,19 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
         try b.appendSlice(gpa, "</td><td><code>");
         try util.appendHtmlEscaped(&b, gpa, e.record_id);
         try b.appendSlice(gpa, "</code></td><td>");
+        for (e.participants, 0..) |participant, i| {
+            if (i > 0) try b.appendSlice(gpa, ", ");
+            try util.appendHtmlEscaped(&b, gpa, participant.role);
+            try b.appendSlice(gpa, "=<code>");
+            try util.appendHtmlEscaped(&b, gpa, participant.id);
+            try b.appendSlice(gpa, "</code>");
+            if (participant.source_path) |source_path| {
+                try b.appendSlice(gpa, " (source <code>");
+                try util.appendHtmlEscaped(&b, gpa, source_path);
+                try b.appendSlice(gpa, "</code>)");
+            }
+        }
+        try b.appendSlice(gpa, "</td><td>");
         try util.appendHtmlEscaped(&b, gpa, e.detail);
         try b.appendSlice(gpa, "</td></tr>");
     }
@@ -347,20 +360,24 @@ fn emitChanges(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *con
     errdefer b.deinit(gpa);
     try pageHeader(&b, gpa, "changes.html", "Changes");
 
-    if (audit.delta) |changes| {
+    if (audit.delta_v2 orelse audit.delta) |changes| {
         if (changes.len == 0) {
             try b.appendSlice(gpa, "<p>No changes versus the previous report.</p>");
         } else {
-            try b.appendSlice(gpa, "<section><table><caption>Changes vs previous report</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Record</th><th scope=\"col\">From</th><th scope=\"col\">To</th></tr></thead><tbody>");
+            try b.appendSlice(gpa, "<section><table><caption>Changes vs previous report</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Record</th><th scope=\"col\">Source path</th><th scope=\"col\">From</th><th scope=\"col\">To</th></tr></thead><tbody>");
             for (changes) |c| {
+                const from_text = if (c.coverage_from) |states| try audit_mod.coverageStatesJson(gpa, states) else c.from;
+                const to_text = if (c.coverage_to) |states| try audit_mod.coverageStatesJson(gpa, states) else c.to;
                 try b.appendSlice(gpa, "<tr><td>");
                 try util.appendHtmlEscaped(&b, gpa, c.kind);
                 try b.appendSlice(gpa, "</td><td><code>");
-                try util.appendHtmlEscaped(&b, gpa, c.record_id);
+                try util.appendHtmlEscaped(&b, gpa, c.record_id orelse "(no canonical id)");
+                try b.appendSlice(gpa, "</code></td><td><code>");
+                try util.appendHtmlEscaped(&b, gpa, c.source_path orelse "");
                 try b.appendSlice(gpa, "</code></td><td>");
-                try util.appendHtmlEscaped(&b, gpa, c.from);
+                try util.appendHtmlEscaped(&b, gpa, from_text);
                 try b.appendSlice(gpa, "</td><td>");
-                try util.appendHtmlEscaped(&b, gpa, c.to);
+                try util.appendHtmlEscaped(&b, gpa, to_text);
                 try b.appendSlice(gpa, "</td></tr>");
             }
             try b.appendSlice(gpa, "</tbody></table></section>");

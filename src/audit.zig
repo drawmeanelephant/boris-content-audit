@@ -155,11 +155,26 @@ pub const Severity = enum {
     }
 };
 
+pub const ExceptionParticipant = struct {
+    /// Rule-specific participant role (for example owner, poetry, or target).
+    role: []const u8,
+    /// Canonical id when one exists; otherwise the stable id/path string the
+    /// audit engine was already using as evidence.
+    id: []const u8,
+    /// Content-root-relative source path, present when the canonical id is
+    /// duplicated and therefore cannot identify one record unambiguously.
+    source_path: ?[]const u8 = null,
+};
+
 pub const Exception = struct {
     kind: []const u8,
     severity: Severity,
     record_id: []const u8,
     detail: []const u8,
+    /// Structured schema-v2 provenance for the records or logical targets
+    /// implicated in this diagnostic. Schema v1 omits this compatibility-only
+    /// field; scoped filtering uses origin_path/record identity instead.
+    participants: []const ExceptionParticipant = &.{},
     /// Physical file that authored or caused a record-scoped diagnostic.
     /// Canonical-display diagnostics (notably duplicate_id) leave this null;
     /// record-authored diagnostics use it so duplicate/explicit id collisions
@@ -250,15 +265,28 @@ pub const CoverageRow = struct {
     }
 };
 
+pub const CoverageState = struct {
+    type_name: []const u8,
+    state: CoverageClass,
+};
+
 pub const DeltaChange = struct {
     /// added_record | removed_record | coverage_changed | verse_changed |
     /// mapping_changed | placeholder_to_substantive | newly_orphaned |
     /// newly_resolved
     kind: []const u8,
-    record_id: []const u8,
+    /// Canonical record id, or null for schema-v2 rows identifying an
+    /// ID-less malformed record by source_path. Schema-v1 delta rows never
+    /// use null because that legacy surface retains its id-only behavior.
+    record_id: ?[]const u8,
     type_name: []const u8 = "",
     from: []const u8 = "",
     to: []const u8 = "",
+    /// Structured form populated for coverage_changed rows. The legacy
+    /// comma-encoded from/to strings remain for schema-v1 output only.
+    coverage_from: ?[]const CoverageState = null,
+    coverage_to: ?[]const CoverageState = null,
+    source_path: ?[]const u8 = null,
 };
 
 pub const Audit = struct {
@@ -278,6 +306,7 @@ pub const Audit = struct {
     type_densities: []TypeDensity = &.{},
     excluded_count: usize = 0,
     delta: ?[]DeltaChange = null,
+    delta_v2: ?[]DeltaChange = null,
     previous_policy_digest: ?[]const u8 = null,
     previous_report_schema: ?u32 = null,
 };
@@ -543,6 +572,15 @@ pub fn run(
     return audit;
 }
 
+fn lineNumberAtOffset(bytes: []const u8, offset: usize) usize {
+    var line: usize = 1;
+    const end = @min(offset, bytes.len);
+    for (bytes[0..end]) |c| {
+        if (c == '\n') line += 1;
+    }
+    return line;
+}
+
 fn appendRecord(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -600,7 +638,7 @@ fn appendRecord(
                         });
                     } else {
                         const shape = verse.shapeForType(ptype);
-                        rec.verse = verse.analyze(gpa, bytes[p.body_offset..], shape, audit.policy.placeholder, p.title) catch null;
+                        rec.verse = verse.analyzeAt(gpa, bytes[p.body_offset..], shape, audit.policy.placeholder, p.title, lineNumberAtOffset(bytes, p.body_offset)) catch null;
                     }
                 }
             } else if (audit.policy.isEligibleSourceCollection(collection)) {
@@ -637,6 +675,10 @@ fn appendRecord(
     try records.append(gpa, rec);
 }
 
+fn dupeParticipants(gpa: std.mem.Allocator, entries: []const ExceptionParticipant) ![]const ExceptionParticipant {
+    return try gpa.dupe(ExceptionParticipant, entries);
+}
+
 fn addException(audit: *Audit, gpa: std.mem.Allocator, e: Exception) !void {
     var list = std.ArrayList(Exception).fromOwnedSlice(audit.exceptions);
     try list.append(gpa, e);
@@ -667,15 +709,21 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
         const hits = entry.value_ptr.*;
         if (hits.len < 2) continue;
         var paths: std.ArrayList(u8) = .empty;
-        for (hits, 0..) |hit, hi| {
+        var participants: std.ArrayList(ExceptionParticipant) = .empty;
+        var indexes: std.ArrayList(usize) = .empty;
+        try indexes.appendSlice(gpa, hits);
+        sortRecordIndexesByPath(audit.records, indexes.items);
+        for (indexes.items, 0..) |hit, hi| {
             if (hi > 0) try paths.appendSlice(gpa, ", ");
             try paths.print(gpa, "'{s}'", .{audit.records[hit].source_path});
+            try participants.append(gpa, .{ .role = "path", .id = audit.records[hit].source_path });
         }
         try addException(audit, gpa, .{
             .kind = "duplicate_id",
             .severity = .structural,
             .record_id = entry.key_ptr.*,
             .detail = try std.fmt.allocPrint(gpa, "canonical id '{s}' appears more than once (paths: {s})", .{ entry.key_ptr.*, try paths.toOwnedSlice(gpa) }),
+            .participants = try participants.toOwnedSlice(gpa),
         });
     }
 
@@ -689,6 +737,7 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .record_id = rec.source_path,
                 .origin_path = rec.source_path,
                 .detail = try std.fmt.allocPrint(gpa, "malformed record: {s}", .{reason.jsonName()}),
+                .participants = try dupeParticipants(gpa, &.{.{ .role = "record", .id = rec.id orelse rec.source_path, .source_path = rec.source_path }}),
             });
         }
     }
@@ -758,6 +807,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = "policy exact_mappings key names a poetry id that does not exist in the canonical index",
+                .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "owner", owner),
             });
         } else if (key_hits.?.len != 1) {
             try addException(audit, gpa, .{
@@ -765,6 +815,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = "policy exact_mappings key resolves to multiple canonical records and does not identify one poetry record",
+                .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "owner", owner),
             });
         } else if (audit.records[key_hits.?[0]].kind != .poetry) {
             try addException(audit, gpa, .{
@@ -772,6 +823,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = "policy exact_mappings key does not resolve to a poetry record",
+                .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "owner", owner),
             });
         }
 
@@ -782,6 +834,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' does not exist in the canonical index", .{owner}),
+                .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "target", owner),
             });
         } else if (owner_hits.?.len != 1) {
             try addException(audit, gpa, .{
@@ -789,6 +842,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' resolves to multiple canonical records and does not identify one source record", .{owner}),
+                .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "target", owner),
             });
         } else {
             const owner_index = owner_hits.?[0];
@@ -798,6 +852,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' exists but is not a source record", .{owner}),
+                    .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "target", owner),
                 });
             } else if (!audit.policy.isEligibleSourceCollection(audit.records[owner_index].collection)) {
                 try addException(audit, gpa, .{
@@ -805,6 +860,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' is a source record but its collection is not an eligible source collection", .{owner}),
+                    .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "target", owner),
                 });
             }
         }
@@ -857,6 +913,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .record_id = rec.id orelse rec.source_path,
                     .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' targets a record not present in the canonical index", .{ rel.kind, rel.target }),
+                    .participants = try participantsForRecordAndId(audit, gpa, "source", rec, "target", rel.target),
                 });
             } else if (target_hits.?.len != 1) {
                 var includes_poetry = false;
@@ -873,6 +930,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                         .record_id = rel.target,
                         .origin_path = rec.source_path,
                         .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' resolves to multiple canonical records and is not ownership evidence", .{ rel.kind, rel.target }),
+                        .participants = try participantsForRecordAndId(audit, gpa, "source", rec, "target", rel.target),
                     });
                 }
             }
@@ -916,6 +974,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                         .record_id = id,
                         .origin_path = rec.source_path,
                         .detail = try std.fmt.allocPrint(gpa, "parent '{s}' does not exist in the canonical index", .{parent_id}),
+                        .participants = try participantsForRecordAndId(audit, gpa, "poetry", rec, "target", parent_id),
                     });
                 } else {
                     const population_ambiguous = hits.?.len != 1;
@@ -927,6 +986,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                             .record_id = id,
                             .origin_path = rec.source_path,
                             .detail = try std.fmt.allocPrint(gpa, "parent '{s}' resolves to multiple canonical records and is not ownership evidence", .{parent_id}),
+                            .participants = try participantsForRecordAndId(audit, gpa, "poetry", rec, "target", parent_id),
                         });
                     }
                     const source_hits = try appendSourceClaims(audit, gpa, &claims, hits.?, .parent, population_ambiguous);
@@ -940,6 +1000,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                             .record_id = id,
                             .origin_path = rec.source_path,
                             .detail = try std.fmt.allocPrint(gpa, "parent '{s}' exists but is not a source record", .{parent_id}),
+                            .participants = try participantsForRecordAndId(audit, gpa, "poetry", rec, "target", parent_id),
                         });
                     }
                 }
@@ -958,6 +1019,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .record_id = id,
                     .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' targets a record not present in the canonical index", .{ rel.kind, rel.target }),
+                    .participants = try participantsForRecordAndId(audit, gpa, "poetry", rec, "target", rel.target),
                 });
                 continue;
             }
@@ -970,6 +1032,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .record_id = id,
                     .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' resolves to multiple canonical records and is not ownership evidence", .{ rel.kind, rel.target }),
+                    .participants = try participantsForRecordAndId(audit, gpa, "poetry", rec, "target", rel.target),
                 });
             }
             const source_hits = try appendSourceClaims(audit, gpa, &claims, hits.?, .relation, population_ambiguous);
@@ -981,6 +1044,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .record_id = id,
                     .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' target exists but is not a source record", .{ rel.kind, rel.target }),
+                    .participants = try participantsForRecordAndId(audit, gpa, "poetry", rec, "target", rel.target),
                 });
             }
         }
@@ -1171,18 +1235,102 @@ fn resolveOwner(
         const owner_rec = audit.records[owner_index];
         try detail.print(gpa, "{s} ({s})", .{ owner_rec.id.?, owner_rec.source_path });
     }
+    var participants: std.ArrayList(ExceptionParticipant) = .empty;
+    try participants.append(gpa, participantForRecord(audit, "poetry", rec));
+    for (owners.items) |owner_index| try participants.append(gpa, participantForRecord(audit, "owner", &audit.records[owner_index]));
     try addException(audit, gpa, .{
         .kind = flavor.jsonName(),
         .severity = .structural,
         .record_id = rec.id.?,
         .origin_path = rec.source_path,
         .detail = try std.fmt.allocPrint(gpa, "poetry record is claimed by multiple source records: {s}", .{try detail.toOwnedSlice(gpa)}),
+        .participants = try participants.toOwnedSlice(gpa),
     });
 }
 
 // ---------------------------------------------------------------------------
 // Coverage model
 // ---------------------------------------------------------------------------
+
+fn participantForRecord(audit: *const Audit, role: []const u8, rec: *const Record) ExceptionParticipant {
+    const id = rec.id orelse rec.source_path;
+    var physical_count: usize = 0;
+    if (rec.id) |canonical_id| {
+        for (audit.records) |candidate| {
+            if (candidate.id) |candidate_id| {
+                if (util.eql(candidate_id, canonical_id)) physical_count += 1;
+            }
+        }
+    }
+    return .{
+        .role = role,
+        .id = id,
+        .source_path = if (rec.id == null or physical_count != 1) rec.source_path else null,
+    };
+}
+
+/// Append the physical record or records denoted by a canonical id. A unique
+/// id needs no path; a duplicated id expands to every physical record in
+/// deterministic path order with source_path attached. A missing id remains a
+/// logical target participant because no physical provenance exists.
+fn appendParticipantsForId(
+    participants: *std.ArrayList(ExceptionParticipant),
+    gpa: std.mem.Allocator,
+    audit: *const Audit,
+    role: []const u8,
+    id: []const u8,
+) !void {
+    var indexes: std.ArrayList(usize) = .empty;
+    defer indexes.deinit(gpa);
+    for (audit.records, 0..) |candidate, i| {
+        const candidate_id = candidate.id orelse continue;
+        if (util.eql(candidate_id, id)) try indexes.append(gpa, i);
+    }
+    if (indexes.items.len == 0) {
+        try participants.append(gpa, .{ .role = role, .id = id });
+        return;
+    }
+    sortRecordIndexesByPath(audit.records, indexes.items);
+    for (indexes.items) |i| try participants.append(gpa, participantForRecord(audit, role, &audit.records[i]));
+}
+
+fn participantsForRecordAndId(
+    audit: *const Audit,
+    gpa: std.mem.Allocator,
+    record_role: []const u8,
+    rec: *const Record,
+    id_role: []const u8,
+    id: []const u8,
+) ![]const ExceptionParticipant {
+    var participants: std.ArrayList(ExceptionParticipant) = .empty;
+    errdefer participants.deinit(gpa);
+    try participants.append(gpa, participantForRecord(audit, record_role, rec));
+    try appendParticipantsForId(&participants, gpa, audit, id_role, id);
+    return try participants.toOwnedSlice(gpa);
+}
+
+fn participantsForIdPair(
+    audit: *const Audit,
+    gpa: std.mem.Allocator,
+    first_role: []const u8,
+    first_id: []const u8,
+    second_role: []const u8,
+    second_id: []const u8,
+) ![]const ExceptionParticipant {
+    var participants: std.ArrayList(ExceptionParticipant) = .empty;
+    errdefer participants.deinit(gpa);
+    try appendParticipantsForId(&participants, gpa, audit, first_role, first_id);
+    try appendParticipantsForId(&participants, gpa, audit, second_role, second_id);
+    return try participants.toOwnedSlice(gpa);
+}
+
+fn sortRecordIndexesByPath(records: []const Record, indexes: []usize) void {
+    std.mem.sort(usize, indexes, records, struct {
+        fn less(all_records: []const Record, a: usize, b: usize) bool {
+            return std.mem.order(u8, all_records[a].source_path, all_records[b].source_path) == .lt;
+        }
+    }.less);
+}
 
 fn computeCoverage(audit: *Audit, gpa: std.mem.Allocator) !void {
     // Build a map from poetry record id -> record index for mapped/contest records.
@@ -1214,6 +1362,7 @@ fn computeCoverage(audit: *Audit, gpa: std.mem.Allocator) !void {
             var mapped_candidates: usize = 0;
             var contested = false;
             var unsupported_claim = false;
+            var mapped_poetry_indexes: std.ArrayList(usize) = .empty;
             if (poetry_by_type.get(t)) |list| {
                 for (list.items) |pi| {
                     const p = audit.records[pi];
@@ -1229,6 +1378,7 @@ fn computeCoverage(audit: *Audit, gpa: std.mem.Allocator) !void {
                     if (!claims_this) continue;
                     if (p.alignment == .mapped and valid_claim) {
                         mapped_candidates += 1;
+                        try mapped_poetry_indexes.append(gpa, pi);
                         if (best == null) best = pi;
                     } else if (p.unsupported_shape) {
                         // An unsupported-shape record claiming this source:
@@ -1243,12 +1393,17 @@ fn computeCoverage(audit: *Audit, gpa: std.mem.Allocator) !void {
                 // Multiple poetry records of the same type mapped to the same
                 // source record: a structural duplicate-coverage finding. The
                 // first record is never selected as the answer.
+                var participants: std.ArrayList(ExceptionParticipant) = .empty;
+                try participants.append(gpa, participantForRecord(audit, "owner", rec));
+                sortRecordIndexesByPath(audit.records, mapped_poetry_indexes.items);
+                for (mapped_poetry_indexes.items) |pi| try participants.append(gpa, participantForRecord(audit, "poetry", &audit.records[pi]));
                 try addException(audit, gpa, .{
                     .kind = "duplicate_coverage",
                     .severity = .structural,
                     .record_id = id,
                     .origin_path = rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "multiple {s} poetry records are mapped to this source record", .{t}),
+                    .participants = try participants.toOwnedSlice(gpa),
                 });
                 try classes.append(gpa, .ambiguous_mapping);
             } else if (best) |pi| {
@@ -1330,6 +1485,73 @@ pub fn coverageSummary(gpa: std.mem.Allocator, rec: *const Record) ![]const u8 {
         try buf.appendSlice(gpa, cls.jsonName());
     }
     return try buf.toOwnedSlice(gpa);
+}
+
+fn coverageClassFromName(name: []const u8) ?CoverageClass {
+    inline for (@typeInfo(CoverageClass).@"enum".fields) |field| {
+        if (util.eql(name, field.name)) return @enumFromInt(field.value);
+    }
+    return null;
+}
+
+fn coverageStatesForRecord(gpa: std.mem.Allocator, rec: *const Record) ![]const CoverageState {
+    var states: std.ArrayList(CoverageState) = .empty;
+    for (rec.coverage_types, rec.coverage_classes) |type_name, class| {
+        try states.append(gpa, .{ .type_name = type_name, .state = class });
+    }
+    return try states.toOwnedSlice(gpa);
+}
+
+/// Compact deterministic JSON representation used by human report surfaces
+/// when rendering structured schema-v2 coverage deltas. JSON quoting keeps
+/// type names containing commas or other punctuation unambiguous.
+pub fn coverageStatesJson(gpa: std.mem.Allocator, states: []const CoverageState) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.append(gpa, '[');
+    for (states, 0..) |state, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try buf.appendSlice(gpa, "{\"type\":");
+        try util.appendJsonString(&buf, gpa, state.type_name);
+        try buf.appendSlice(gpa, ",\"state\":");
+        try util.appendJsonString(&buf, gpa, state.state.jsonName());
+        try buf.append(gpa, '}');
+    }
+    try buf.append(gpa, ']');
+    return try buf.toOwnedSlice(gpa);
+}
+
+fn coverageStatesEqual(a: []const CoverageState, b: []const CoverageState) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!util.eql(left.type_name, right.type_name)) return false;
+        if (left.state != right.state) return false;
+    }
+    return true;
+}
+
+/// Parse the legacy summary using the ordered type list from the identical
+/// policy. Matching full type names makes the parse unambiguous even when a
+/// type itself contains a comma or colon.
+fn parseCoverageSummaryForTypes(gpa: std.mem.Allocator, summary: []const u8, types: []const []const u8) !?[]const CoverageState {
+    var states: std.ArrayList(CoverageState) = .empty;
+    var pos: usize = 0;
+    for (types, 0..) |type_name, i| {
+        if (i > 0) {
+            if (pos >= summary.len or summary[pos] != ',') return null;
+            pos += 1;
+        }
+        if (!std.mem.startsWith(u8, summary[pos..], type_name)) return null;
+        pos += type_name.len;
+        if (pos >= summary.len or summary[pos] != ':') return null;
+        pos += 1;
+        const start = pos;
+        while (pos < summary.len and summary[pos] != ',') pos += 1;
+        const state = coverageClassFromName(summary[start..pos]) orelse return null;
+        try states.append(gpa, .{ .type_name = type_name, .state = state });
+    }
+    if (pos != summary.len) return null;
+    return try states.toOwnedSlice(gpa);
 }
 
 // ---------------------------------------------------------------------------
@@ -1550,6 +1772,153 @@ pub const DeltaError = error{
     OutOfMemory,
 };
 
+const PreviousDeltaRecord = struct {
+    source_path: []const u8,
+    coverage: []const u8,
+    coverage_states: []const CoverageState,
+    verse: usize,
+    alignment: []const u8,
+    placeholder: usize,
+    substantive: usize,
+    malformed: bool,
+};
+
+fn sortDeltaChanges(changes: []DeltaChange, comptime include_source_path: bool) void {
+    std.mem.sort(DeltaChange, changes, {}, struct {
+        fn less(_: void, a: DeltaChange, b: DeltaChange) bool {
+            const ko = std.mem.order(u8, a.kind, b.kind);
+            if (ko != .eq) return ko == .lt;
+            const ro = std.mem.order(u8, a.record_id orelse "", b.record_id orelse "");
+            if (ro != .eq) return ro == .lt;
+            if (!include_source_path) return false;
+            const ap = a.source_path orelse "";
+            const bp = b.source_path orelse "";
+            return std.mem.order(u8, ap, bp) == .lt;
+        }
+    }.less);
+}
+
+fn jsonNullableStringValid(v: std.json.Value, key: []const u8) bool {
+    if (v != .object) return false;
+    const field = v.object.get(key) orelse return false;
+    return field == .null or field == .string;
+}
+
+fn jsonNonnegativeIntegerValid(v: std.json.Value, key: []const u8) bool {
+    if (v != .object) return false;
+    const field = v.object.get(key) orelse return false;
+    return field == .integer and field.integer >= 0;
+}
+
+fn validEvidenceName(name: []const u8) bool {
+    return util.eql(name, "parent") or util.eql(name, "relation") or util.eql(name, "policy");
+}
+
+fn validAlignmentName(name: []const u8) bool {
+    inline for (@typeInfo(AlignmentStatus).@"enum".fields) |field| {
+        if (util.eql(name, field.name)) return true;
+    }
+    return false;
+}
+
+fn validatePreviousRecordShape(rv: std.json.Value) DeltaError!void {
+    if (rv != .object) return error.MalformedPreviousReport;
+
+    const id_field = rv.object.get("id") orelse return error.MalformedPreviousReport;
+    if (id_field != .null and id_field != .string) return error.MalformedPreviousReport;
+
+    const kind = jsonGetString(rv, "kind") orelse return error.MalformedPreviousReport;
+    const kind_source = util.eql(kind, "source");
+    if (!kind_source and !util.eql(kind, "poetry") and !util.eql(kind, "other")) return error.MalformedPreviousReport;
+
+    _ = jsonGetString(rv, "collection") orelse return error.MalformedPreviousReport;
+    _ = jsonGetString(rv, "source_path") orelse return error.MalformedPreviousReport;
+    if (!jsonNullableStringValid(rv, "status")) return error.MalformedPreviousReport;
+    if (!jsonNullableStringValid(rv, "poetry_type")) return error.MalformedPreviousReport;
+    if (!jsonNullableStringValid(rv, "alignment")) return error.MalformedPreviousReport;
+    if (!jsonNullableStringValid(rv, "owner")) return error.MalformedPreviousReport;
+    if (rv.object.get("alignment").? == .string and !validAlignmentName(rv.object.get("alignment").?.string)) return error.MalformedPreviousReport;
+
+    const evidence = rv.object.get("evidence") orelse return error.MalformedPreviousReport;
+    if (evidence != .array) return error.MalformedPreviousReport;
+    for (evidence.array.items) |item| {
+        if (item != .string or !validEvidenceName(item.string)) return error.MalformedPreviousReport;
+    }
+
+    if (!jsonNonnegativeIntegerValid(rv, "verse_units")) return error.MalformedPreviousReport;
+    if (!jsonNonnegativeIntegerValid(rv, "placeholder_units")) return error.MalformedPreviousReport;
+    if (!jsonNonnegativeIntegerValid(rv, "substantive_units")) return error.MalformedPreviousReport;
+    if (!jsonNonnegativeIntegerValid(rv, "malformed_units")) return error.MalformedPreviousReport;
+    const density = rv.object.get("density_in_band") orelse return error.MalformedPreviousReport;
+    if (density != .bool) return error.MalformedPreviousReport;
+
+    const coverage = rv.object.get("coverage") orelse return error.MalformedPreviousReport;
+    if (kind_source) {
+        if (coverage != .string) return error.MalformedPreviousReport;
+    } else if (coverage != .null) return error.MalformedPreviousReport;
+}
+
+fn findPreviousRow(rows: []const PreviousDeltaRecord, rec: *const Record, current_id_duplicated: bool) ?usize {
+    if (rows.len == 1 and !current_id_duplicated) return 0;
+    for (rows, 0..) |row, i| {
+        if (util.eql(row.source_path, rec.source_path)) return i;
+    }
+    return null;
+}
+
+const DeltaCoverageMode = enum {
+    legacy,
+    structured,
+};
+
+fn appendRecordDelta(
+    changes: *std.ArrayList(DeltaChange),
+    gpa: std.mem.Allocator,
+    rec: *const Record,
+    id: ?[]const u8,
+    p: PreviousDeltaRecord,
+    mode: DeltaCoverageMode,
+) !void {
+    if (rec.kind == .source) {
+        const cur = try coverageSummary(gpa, rec);
+        const cur_states = try coverageStatesForRecord(gpa, rec);
+        const legacy_changed = !util.eql(p.coverage, cur);
+        const structured_changed = !coverageStatesEqual(p.coverage_states, cur_states);
+        const changed = if (mode == .legacy) legacy_changed else structured_changed;
+        if (changed) {
+            try changes.append(gpa, .{
+                .kind = "coverage_changed",
+                .record_id = id,
+                .from = p.coverage,
+                .to = cur,
+                .coverage_from = p.coverage_states,
+                .coverage_to = cur_states,
+                .source_path = rec.source_path,
+            });
+        }
+    } else if (rec.kind == .poetry) {
+        if (p.alignment.len > 0 and rec.alignment != null and !util.eql(p.alignment, rec.alignment.?.jsonName())) {
+            const from = p.alignment;
+            const to = rec.alignment.?.jsonName();
+            if (util.eql(from, "orphan")) {
+                try changes.append(gpa, .{ .kind = "newly_resolved", .record_id = id, .from = from, .to = to, .source_path = rec.source_path });
+            } else if (util.eql(to, "orphan")) {
+                try changes.append(gpa, .{ .kind = "newly_orphaned", .record_id = id, .from = from, .to = to, .source_path = rec.source_path });
+            } else {
+                try changes.append(gpa, .{ .kind = "mapping_changed", .record_id = id, .from = from, .to = to, .source_path = rec.source_path });
+            }
+        }
+        const cur_verse = if (rec.verse) |v| v.complete_count else 0;
+        if (p.verse != cur_verse) {
+            try changes.append(gpa, .{ .kind = "verse_changed", .record_id = id, .from = try std.fmt.allocPrint(gpa, "{d}", .{p.verse}), .to = try std.fmt.allocPrint(gpa, "{d}", .{cur_verse}), .source_path = rec.source_path });
+        }
+        const cur_sub = if (rec.verse) |v| v.substantive_count else 0;
+        if (p.placeholder > 0 and p.substantive == 0 and cur_sub > 0) {
+            try changes.append(gpa, .{ .kind = "placeholder_to_substantive", .record_id = id, .source_path = rec.source_path });
+        }
+    }
+}
+
 /// Strict delta compatibility: a previous report is only comparable when it
 /// carries the exact format id, the exact supported schema version, the same
 /// mode, the same source-root label, an identical policy digest, and the same
@@ -1597,11 +1966,10 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         if (!util.eql(p, cur_names.items[i])) return error.CollectionFilterMismatch;
     }
 
-    const prev_records = if (previous.object.get("records")) |r| switch (r) {
-        .array => |a| a.items,
-        else => return error.MalformedPreviousReport,
-    } else return error.MalformedPreviousReport;
-
+    // Global identity metadata was introduced after the original schema-v1
+    // byte contract, so it is optional input. When present it must be exact;
+    // it lets a filtered baseline name duplicates whose physical participants
+    // were outside that filter without serializing the participant rows.
     var prev_global_duplicate_ids: std.StringHashMapUnmanaged(void) = .{};
     defer prev_global_duplicate_ids.deinit(gpa);
     var has_global_identity = false;
@@ -1618,39 +1986,115 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         has_global_identity = true;
     }
 
-    // Malformed records are report rows, not canonical graph entities. Their
-    // malformed_record diagnostics are keyed by physical source_path, so use
-    // those rows to remove them from previous-report delta identity counts.
-    // Without this, a malformed explicit id colliding with a canonical record
-    // looks like a duplicate and suppresses legitimate canonical deltas.
-    var prev_malformed_paths: std.StringHashMapUnmanaged(void) = .{};
-    defer prev_malformed_paths.deinit(gpa);
+    // Schema-v1 exception rows are part of the strict input shape. They are
+    // also legacy evidence: malformed_record rows are keyed by physical
+    // source_path in current reports, while older rows could use a canonical
+    // id; duplicate_id rows are a conservative fallback when global identity
+    // metadata is absent from a filtered legacy report.
+    const prev_exceptions = previous.object.get("exceptions") orelse return error.MalformedPreviousReport;
+    if (prev_exceptions != .array) return error.MalformedPreviousReport;
+    var malformed_previous: std.StringHashMapUnmanaged(void) = .{};
+    defer malformed_previous.deinit(gpa);
     var prev_duplicate_ids: std.StringHashMapUnmanaged(void) = .{};
     defer prev_duplicate_ids.deinit(gpa);
-    if (previous.object.get("exceptions")) |ex| {
-        if (ex != .array) return error.MalformedPreviousReport;
-        for (ex.array.items) |ev| {
-            const kind = jsonGetString(ev, "kind") orelse "";
-            const record_id = jsonGetString(ev, "record_id") orelse return error.MalformedPreviousReport;
-            const detail = jsonGetString(ev, "detail") orelse "";
-            if (util.eql(kind, "malformed_record")) {
-                try prev_malformed_paths.put(gpa, record_id, {});
-            } else if (util.eql(kind, "duplicate_id")) {
-                if (!util.eql(detail, legacy_ambiguous_parent_duplicate_detail)) {
-                    try prev_duplicate_ids.put(gpa, record_id, {});
-                }
+    for (prev_exceptions.array.items) |ev| {
+        if (ev != .object) return error.MalformedPreviousReport;
+        const exception_kind = jsonGetString(ev, "kind") orelse return error.MalformedPreviousReport;
+        const severity = jsonGetString(ev, "severity") orelse return error.MalformedPreviousReport;
+        const exception_record_id = jsonGetString(ev, "record_id") orelse return error.MalformedPreviousReport;
+        const detail = jsonGetString(ev, "detail") orelse return error.MalformedPreviousReport;
+        if (!util.eql(severity, "structural") and !util.eql(severity, "finding") and !util.eql(severity, "info")) return error.MalformedPreviousReport;
+        if (util.eql(exception_kind, "malformed_record")) {
+            try malformed_previous.put(gpa, exception_record_id, {});
+        } else if (util.eql(exception_kind, "duplicate_id")) {
+            if (!util.eql(detail, legacy_ambiguous_parent_duplicate_detail)) {
+                try prev_duplicate_ids.put(gpa, exception_record_id, {});
             }
         }
     }
 
+    const prev_records = if (previous.object.get("records")) |r| switch (r) {
+        .array => |rows| rows.items,
+        else => return error.MalformedPreviousReport,
+    } else return error.MalformedPreviousReport;
+
+    // Schema v2 compares physical report rows. Rows with the same canonical
+    // id are grouped together, then matched by source_path when the id is not
+    // a unique physical key; rows without an id are keyed only by source_path.
+    var prev_map: std.StringHashMapUnmanaged(std.ArrayList(PreviousDeltaRecord)) = .{};
+    defer {
+        var it = prev_map.iterator();
+        while (it.next()) |entry| entry.value_ptr.deinit(gpa);
+        prev_map.deinit(gpa);
+    }
+    var prev_no_id_map: std.StringHashMapUnmanaged(PreviousDeltaRecord) = .{};
+    defer prev_no_id_map.deinit(gpa);
+    var previous_paths: std.StringHashMapUnmanaged(void) = .{};
+    defer previous_paths.deinit(gpa);
+
+    // Schema-v1 identity remains canonical. Malformed rows are report rows,
+    // not canonical graph entities, so they never contribute to duplicate
+    // counts. Global duplicate metadata (or the filtered legacy diagnostic
+    // fallback) can complete counts that scoped rows cannot represent.
     var prev_counts: std.StringHashMapUnmanaged(usize) = .{};
     defer prev_counts.deinit(gpa);
+
     for (prev_records) |rv| {
-        const source_path = jsonGetString(rv, "source_path") orelse "";
-        if (prev_malformed_paths.contains(source_path)) continue;
-        const id = jsonGetString(rv, "id") orelse continue;
-        try prev_counts.put(gpa, id, (prev_counts.get(id) orelse 0) + 1);
+        try validatePreviousRecordShape(rv);
+        const source_path = jsonGetString(rv, "source_path").?;
+        if (previous_paths.contains(source_path)) return error.MalformedPreviousReport;
+        try previous_paths.put(gpa, source_path, {});
+
+        const id_field = rv.object.get("id").?;
+        const id_opt: ?[]const u8 = if (id_field == .string) id_field.string else null;
+        const kind = jsonGetString(rv, "kind").?;
+        const collection = jsonGetString(rv, "collection").?;
+        const align_status = jsonGetString(rv, "alignment") orelse "";
+        const verse_n = jsonGetInteger(rv, "verse_units").?;
+        const ph = jsonGetInteger(rv, "placeholder_units").?;
+        const sub = jsonGetInteger(rv, "substantive_units").?;
+        const id_malformed = if (id_opt) |id| malformed_previous.contains(id) else false;
+        const malformed_prior = id_malformed or malformed_previous.contains(source_path);
+
+        var cov: []const u8 = "";
+        var coverage_states: []const CoverageState = &.{};
+        if (util.eql(kind, "source")) {
+            const prior_types = audit.policy.expectedTypesForCollection(collection) orelse return error.MalformedPreviousReport;
+            cov = rv.object.get("coverage").?.string;
+            const status = jsonGetString(rv, "status");
+            const id_excluded = if (id_opt) |id| audit.policy.isExcludedId(id) else false;
+            const excluded = audit.policy.isExcludedStatus(status) or id_excluded;
+            if (excluded or malformed_prior) {
+                if (cov.len != 0) return error.MalformedPreviousReport;
+            } else {
+                coverage_states = (try parseCoverageSummaryForTypes(gpa, cov, prior_types)) orelse return error.MalformedPreviousReport;
+            }
+        }
+
+        const row: PreviousDeltaRecord = .{
+            .source_path = source_path,
+            .coverage = cov,
+            .coverage_states = coverage_states,
+            .verse = verse_n,
+            .alignment = align_status,
+            .placeholder = ph,
+            .substantive = sub,
+            .malformed = malformed_prior,
+        };
+        if (id_opt) |id| {
+            if (!malformed_prior) try prev_counts.put(gpa, id, (prev_counts.get(id) orelse 0) + 1);
+            if (prev_map.getPtr(id)) |rows| {
+                try rows.append(gpa, row);
+            } else {
+                var rows: std.ArrayList(PreviousDeltaRecord) = .empty;
+                try rows.append(gpa, row);
+                try prev_map.put(gpa, id, rows);
+            }
+        } else {
+            try prev_no_id_map.put(gpa, source_path, row);
+        }
     }
+
     var prev_global_dup_it = prev_global_duplicate_ids.iterator();
     while (prev_global_dup_it.next()) |e| {
         if ((prev_counts.get(e.key_ptr.*) orelse 0) < 2) try prev_counts.put(gpa, e.key_ptr.*, 2);
@@ -1667,19 +2111,21 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         }
     }
 
-    var prev_map: std.StringHashMapUnmanaged(struct { coverage: []const u8, verse: usize, alignment: []const u8, placeholder: usize, substantive: usize }) = .{};
-    defer prev_map.deinit(gpa);
-    for (prev_records) |rv| {
-        const source_path = jsonGetString(rv, "source_path") orelse "";
-        if (prev_malformed_paths.contains(source_path)) continue;
-        const id = jsonGetString(rv, "id") orelse continue;
+    // Only unique, non-malformed canonical rows participate in the legacy
+    // schema-v1 delta surface. Schema v2 still uses the complete physical row
+    // groups above so duplicated ids can be attributed by source_path.
+    var prev_legacy_map: std.StringHashMapUnmanaged(PreviousDeltaRecord) = .{};
+    defer prev_legacy_map.deinit(gpa);
+    var legacy_build_it = prev_map.iterator();
+    while (legacy_build_it.next()) |entry| {
+        const id = entry.key_ptr.*;
         if ((prev_counts.get(id) orelse 0) != 1) continue;
-        const cov = jsonGetString(rv, "coverage") orelse "";
-        const align_status = jsonGetString(rv, "alignment") orelse "";
-        const verse_n = jsonGetInteger(rv, "verse_units") orelse 0;
-        const ph = jsonGetInteger(rv, "placeholder_units") orelse 0;
-        const sub = jsonGetInteger(rv, "substantive_units") orelse 0;
-        try prev_map.put(gpa, id, .{ .coverage = cov, .verse = verse_n, .alignment = align_status, .placeholder = ph, .substantive = sub });
+        for (entry.value_ptr.items) |row| {
+            if (!row.malformed) {
+                try prev_legacy_map.put(gpa, id, row);
+                break;
+            }
+        }
     }
 
     var cur_counts: std.StringHashMapUnmanaged(usize) = .{};
@@ -1689,73 +2135,98 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         const id = rec.id orelse continue;
         // Delta identity uniqueness is global. A filter may hide the other
         // duplicate participant, but it must never make a duplicated canonical
-        // id look comparable again.
+        // id look comparable again on the legacy surface.
         const hits = audit.index.get(id) orelse continue;
         try cur_counts.put(gpa, id, hits.len);
     }
 
-    var changes: std.ArrayList(DeltaChange) = .empty;
-    var prev_seen: std.StringHashMapUnmanaged(void) = .{};
-    defer prev_seen.deinit(gpa);
+    var changes_v1: std.ArrayList(DeltaChange) = .empty;
+    var changes_v2: std.ArrayList(DeltaChange) = .empty;
+    var legacy_seen: std.StringHashMapUnmanaged(void) = .{};
+    defer legacy_seen.deinit(gpa);
+    var structured_seen: std.StringHashMapUnmanaged(void) = .{};
+    defer structured_seen.deinit(gpa);
 
     // Only the filtered population is compared; the previous report is from
     // the same filtered population by construction (filter identity enforced
     // above), so out-of-scope current records are never misread as added.
     for (audit.records) |rec| {
-        if (rec.malformed_reason != null) continue;
         if (!recordInScope(audit, &rec, current_filter)) continue;
-        const id = rec.id orelse continue;
-        if ((cur_counts.get(id) orelse 0) != 1 or (prev_counts.get(id) orelse 0) > 1) {
-            if (prev_map.contains(id)) try prev_seen.put(gpa, id, {});
-            continue;
-        }
-        if (prev_map.get(id)) |p| {
-            try prev_seen.put(gpa, id, {});
-            // coverage changed (source records: any expected type class changed)
-            if (rec.kind == .source) {
-                const cur = try coverageSummary(gpa, &rec);
-                if (!util.eql(p.coverage, cur)) {
-                    try changes.append(gpa, .{ .kind = "coverage_changed", .record_id = id, .from = p.coverage, .to = cur });
-                }
-            } else if (rec.kind == .poetry) {
-                if (p.alignment.len > 0 and rec.alignment != null and !util.eql(p.alignment, rec.alignment.?.jsonName())) {
-                    const from = p.alignment;
-                    const to = rec.alignment.?.jsonName();
-                    if (util.eql(from, "orphan")) {
-                        try changes.append(gpa, .{ .kind = "newly_resolved", .record_id = id, .from = from, .to = to });
-                    } else if (util.eql(to, "orphan")) {
-                        try changes.append(gpa, .{ .kind = "newly_orphaned", .record_id = id, .from = from, .to = to });
-                    } else {
-                        try changes.append(gpa, .{ .kind = "mapping_changed", .record_id = id, .from = from, .to = to });
-                    }
-                }
-                const cur_verse = if (rec.verse) |v| v.complete_count else 0;
-                if (p.verse != cur_verse) {
-                    try changes.append(gpa, .{ .kind = "verse_changed", .record_id = id, .from = try std.fmt.allocPrint(gpa, "{d}", .{p.verse}), .to = try std.fmt.allocPrint(gpa, "{d}", .{cur_verse}) });
-                }
-                const cur_sub = if (rec.verse) |v| v.substantive_count else 0;
-                if (p.placeholder > 0 and p.substantive == 0 and cur_sub > 0) {
-                    try changes.append(gpa, .{ .kind = "placeholder_to_substantive", .record_id = id });
-                }
+        const id = rec.id orelse {
+            // ID-less rows have no legacy representation. In schema v2 their
+            // already-validated unique source_path is their physical identity.
+            if (prev_no_id_map.get(rec.source_path)) |row| {
+                try structured_seen.put(gpa, rec.source_path, {});
+                try appendRecordDelta(&changes_v2, gpa, &rec, null, row, .structured);
+            } else {
+                try changes_v2.append(gpa, .{ .kind = "added_record", .record_id = null, .source_path = rec.source_path });
             }
+            continue;
+        };
+
+        // Legacy canonical identity is comparable only when unique on both
+        // sides. Malformed current records are not canonical entities and are
+        // omitted from v1, exactly as main's duplicate-aware delta does.
+        if (rec.malformed_reason == null) {
+            const current_unique = (cur_counts.get(id) orelse 0) == 1;
+            const previous_duplicated = (prev_counts.get(id) orelse 0) > 1;
+            if (current_unique and !previous_duplicated) {
+                if (prev_legacy_map.get(id)) |row| {
+                    try legacy_seen.put(gpa, id, {});
+                    try appendRecordDelta(&changes_v1, gpa, &rec, id, row, .legacy);
+                } else {
+                    try changes_v1.append(gpa, .{ .kind = "added_record", .record_id = id, .source_path = rec.source_path });
+                }
+            } else if (prev_legacy_map.contains(id)) {
+                // The canonical id still exists but is not comparable. Do not
+                // also report its unique previous row as removed.
+                try legacy_seen.put(gpa, id, {});
+            }
+        }
+
+        // Schema v2 uses physical row identity. A unique canonical id may
+        // match its one prior row even across a path move; duplicated ids
+        // require the exact source_path, and unmatched physical rows become
+        // coherent add/remove pairs.
+        var structured_row: ?PreviousDeltaRecord = null;
+        if (prev_map.get(id)) |rows| {
+            const duplicated = (cur_counts.get(id) orelse 0) != 1;
+            if (findPreviousRow(rows.items, &rec, duplicated)) |row_index| {
+                structured_row = rows.items[row_index];
+                try structured_seen.put(gpa, rows.items[row_index].source_path, {});
+            }
+        }
+        if (structured_row) |row| {
+            try appendRecordDelta(&changes_v2, gpa, &rec, id, row, .structured);
         } else {
-            try changes.append(gpa, .{ .kind = "added_record", .record_id = id });
+            try changes_v2.append(gpa, .{ .kind = "added_record", .record_id = id, .source_path = rec.source_path });
         }
     }
-    var pit = prev_map.iterator();
-    while (pit.next()) |e| {
-        if (!prev_seen.contains(e.key_ptr.*) and (cur_counts.get(e.key_ptr.*) orelse 0) <= 1) {
-            try changes.append(gpa, .{ .kind = "removed_record", .record_id = e.key_ptr.* });
+
+    var legacy_it = prev_legacy_map.iterator();
+    while (legacy_it.next()) |entry| {
+        if (!legacy_seen.contains(entry.key_ptr.*) and (cur_counts.get(entry.key_ptr.*) orelse 0) <= 1) {
+            try changes_v1.append(gpa, .{ .kind = "removed_record", .record_id = entry.key_ptr.*, .source_path = entry.value_ptr.source_path });
         }
     }
-    std.mem.sort(DeltaChange, changes.items, {}, struct {
-        fn less(_: void, a: DeltaChange, b: DeltaChange) bool {
-            const ko = std.mem.order(u8, a.kind, b.kind);
-            if (ko != .eq) return ko == .lt;
-            return std.mem.order(u8, a.record_id, b.record_id) == .lt;
+    var structured_it = prev_map.iterator();
+    while (structured_it.next()) |entry| {
+        for (entry.value_ptr.items) |row| {
+            if (!structured_seen.contains(row.source_path)) {
+                try changes_v2.append(gpa, .{ .kind = "removed_record", .record_id = entry.key_ptr.*, .source_path = row.source_path });
+            }
         }
-    }.less);
-    audit.delta = try changes.toOwnedSlice(gpa);
+    }
+    var no_id_it = prev_no_id_map.iterator();
+    while (no_id_it.next()) |entry| {
+        if (!structured_seen.contains(entry.key_ptr.*)) {
+            try changes_v2.append(gpa, .{ .kind = "removed_record", .record_id = null, .source_path = entry.value_ptr.source_path });
+        }
+    }
+    sortDeltaChanges(changes_v1.items, false);
+    sortDeltaChanges(changes_v2.items, true);
+    audit.delta = try changes_v1.toOwnedSlice(gpa);
+    audit.delta_v2 = try changes_v2.toOwnedSlice(gpa);
 }
 
 fn jsonGetString(v: std.json.Value, key: []const u8) ?[]const u8 {
@@ -1774,4 +2245,16 @@ fn jsonGetInteger(v: std.json.Value, key: []const u8) ?usize {
         .integer => |i| if (i >= 0) @intCast(i) else null,
         else => null,
     };
+}
+
+test "legacy coverage summary parse uses ordered policy type names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const types = [_][]const u8{ "haiku,experimental", "limerick:weird" };
+    const parsed = (try parseCoverageSummaryForTypes(a, "haiku,experimental:missing,limerick:weird:present_substantive", &types)).?;
+    try std.testing.expectEqual(@as(usize, 2), parsed.len);
+    try std.testing.expectEqual(CoverageClass.missing, parsed[0].state);
+    try std.testing.expectEqual(CoverageClass.present_substantive, parsed[1].state);
+    try std.testing.expect((try parseCoverageSummaryForTypes(a, "haiku,experimental:unknown", &types)) == null);
 }

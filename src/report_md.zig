@@ -37,7 +37,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
 
     // 1. Executive summary
     try b.appendSlice(gpa, "# Poetry content audit\n\n");
-    try b.print(gpa, "- Tool: `{s}` (schema {d})\n", .{ util.format_id, util.report_schema_version });
+    try b.print(gpa, "- Tool: `{s}` audit version `{s}` (release `{s}`; Boris grammar pin `{s}`; JSON schemas v1 `report.json` and v2 `report.v2.json`)\n", .{ util.format_id, util.audit_tool_version, util.release_id, util.boris_grammar_pin });
     try b.print(gpa, "- Mode: `poetry`\n", .{});
     try b.appendSlice(gpa, "- Source root label: ");
     try util.appendMarkdownInlineCode(&b, gpa, audit.source_root_label);
@@ -88,7 +88,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try b.print(gpa, "| Verse units (complete) | {d} |\n", .{verse_units});
     try b.print(gpa, "| Malformed records | {d} |\n", .{malformed_records});
     try b.print(gpa, "| Exceptions | {d} |\n", .{scoped_exceptions});
-    if (audit.delta) |changes| {
+    if (audit.delta_v2 orelse audit.delta) |changes| {
         try b.print(gpa, "| Delta changes vs previous report | {d} |\n", .{changes.len});
     }
     try b.appendSlice(gpa, "\n");
@@ -276,20 +276,24 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
 
     // 11. Change summary
     try b.appendSlice(gpa, "## 11. Change summary\n\n");
-    if (audit.delta) |changes| {
+    if (audit.delta_v2 orelse audit.delta) |changes| {
         if (changes.len == 0) {
             try b.appendSlice(gpa, "No changes versus the previous report.\n\n");
         } else {
-            try b.appendSlice(gpa, "| Kind | Record | From | To |\n|---|---|---|---|\n");
+            try b.appendSlice(gpa, "| Kind | Record | Source path | From | To |\n|---|---|---|---|---|\n");
             for (changes) |c| {
+                const from_text = if (c.coverage_from) |states| try audit_mod.coverageStatesJson(gpa, states) else c.from;
+                const to_text = if (c.coverage_to) |states| try audit_mod.coverageStatesJson(gpa, states) else c.to;
                 try b.appendSlice(gpa, "| ");
                 try util.appendMarkdownEscaped(&b, gpa, c.kind);
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.record_id);
+                try util.appendMarkdownEscaped(&b, gpa, c.record_id orelse "(no canonical id)");
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.from);
+                try util.appendMarkdownEscaped(&b, gpa, c.source_path orelse "");
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.to);
+                try util.appendMarkdownEscaped(&b, gpa, from_text);
+                try b.appendSlice(gpa, " | ");
+                try util.appendMarkdownEscaped(&b, gpa, to_text);
                 try b.appendSlice(gpa, " |\n");
             }
             try b.appendSlice(gpa, "\n");
