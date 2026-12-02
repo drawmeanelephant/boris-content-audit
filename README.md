@@ -240,6 +240,26 @@ byte-for-byte. On filesystems that permit non-UTF-8 path bytes, each invalid
 byte is represented with the surrogateescape escape `\udc80` through
 `\udcff` so the original byte string remains recoverable.
 
+Markdown and HTML use the same reversible byte representation for untrusted
+machine values (paths, canonical IDs, collection/type/status/owner-like
+fields, and delta values) instead of emitting raw non-UTF-8 bytes. Valid
+UTF-8 remains readable. Each invalid byte appears as the literal escape text
+`\udc80` through `\udcff`; a literal backslash byte appears as `\u005c` so
+that escape text cannot be confused with input text. In those machine
+identity fields, ASCII whitespace is also explicit escape text (`\u0020`
+for space, `\u0009` for tab, `\u000a` for LF, `\u000d` for CR, `\u000b`
+for vertical tab, and `\u000c` for form feed). This keeps
+whitespace-distinct canonical identities distinct when Markdown is rendered
+by Pandoc or HTML is copied from a browser. Exception evidence remains a
+JSON string literal and follows the JSON escaping rules above.
+
+The `REPORT.md` reproduction command first applies the reversible byte
+display encoding inside caller-controlled argument values and then
+shell-quotes those displayed values. POSIX shell has no lossless UTF-8
+literal spelling for arbitrary non-UTF-8 argument bytes, so an argument
+displayed with `\udc80` through `\udcff` or `\u005c` must be decoded after
+shell dequoting before those exact bytes can be passed to another invocation.
+
 Never emitted: absolute filesystem paths (the `REPORT.md` reproduction
 command renders `--root=<project-root>`, `--policy=<policy-file>`, and
 `--out=<output-dir>` placeholders instead of echoing caller paths; the
@@ -250,8 +270,8 @@ caller-controlled value that survives into the reproduction command
 (`--content-root`, `--revision`, `--collection`, format, fail-on) is emitted
 with shell-safe argument boundaries — values containing spaces, quotes, or
 shell metacharacters are single-quoted so each value remains exactly one
-argument when the command is pasted into a POSIX shell; plain values are
-emitted byte-identical.
+argument boundary in the displayed command; plain values without backslashes
+or non-UTF-8 bytes are emitted byte-identical.
 
 The HTML site is static — no JavaScript, no remote assets, no network
 requests, accessible tables, links between pages, works from `file://` and

@@ -71,7 +71,7 @@ fn pageHeader(b: *std.ArrayList(u8), gpa: std.mem.Allocator, current: []const u8
 }
 
 fn pageFooter(b: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
-    try b.appendSlice(gpa, "</main><footer><p>Operational telemetry only. Not publication output. The audit never writes to the source content tree.</p></footer></body></html>");
+    try b.appendSlice(gpa, "</main><footer><p>Operational telemetry only. Not publication output. The audit never writes to the source content tree.</p><p>Machine identity display: valid UTF-8 remains readable; invalid bytes appear as <code>\\udc80</code>–<code>\\udcff</code>, literal backslashes as <code>\\u005c</code>, and ASCII whitespace as <code>\\u0020</code>-style escapes.</p></footer></body></html>");
 }
 
 pub fn emitAll(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const EmitOptions, site_dir: std.Io.Dir, io: std.Io) !void {
@@ -115,11 +115,11 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
     try b.print(gpa, "<tr><th scope=\"row\">Tool</th><td><code>{s}</code> (schema {d})</td></tr>", .{ util.format_id, util.report_schema_version });
     try b.print(gpa, "<tr><th scope=\"row\">Mode</th><td>poetry</td></tr>", .{});
     try b.appendSlice(gpa, "<tr><th scope=\"row\">Source root label</th><td><code>");
-    try util.appendHtmlEscaped(&b, gpa, audit.source_root_label);
+    try util.appendHtmlIdentityEscaped(&b, gpa, audit.source_root_label);
     try b.appendSlice(gpa, "</code></td></tr>");
     if (audit.source_revision) |r| {
         try b.appendSlice(gpa, "<tr><th scope=\"row\">Source revision</th><td><code>");
-        try util.appendHtmlEscaped(&b, gpa, r);
+        try util.appendHtmlIdentityEscaped(&b, gpa, r);
         try b.appendSlice(gpa, "</code></td></tr>");
     }
     try b.print(gpa, "<tr><th scope=\"row\">Policy digest</th><td><code>{s}</code></td></tr>", .{audit.policy_digest});
@@ -127,7 +127,7 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
         try b.appendSlice(gpa, "<tr><th scope=\"row\">Collection filter (scoped)</th><td>");
         for (opts.collections, 0..) |c, i| {
             if (i > 0) try b.appendSlice(gpa, ", ");
-            try util.appendHtmlEscaped(&b, gpa, c);
+            try util.appendHtmlIdentityEscaped(&b, gpa, c);
         }
         try b.appendSlice(gpa, " — every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row on this site is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections. Policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope</td></tr>");
     } else {
@@ -199,9 +199,9 @@ fn emitCoverage(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *co
     for (audit.coverage_rows) |*row| {
         if (!isSelected(opts, row.collection)) continue;
         try b.appendSlice(gpa, "<tr><td><code>");
-        try util.appendHtmlEscaped(&b, gpa, row.collection);
+        try util.appendHtmlIdentityEscaped(&b, gpa, row.collection);
         try b.appendSlice(gpa, "</code></td><td>");
-        try util.appendHtmlEscaped(&b, gpa, row.type_name);
+        try util.appendHtmlIdentityEscaped(&b, gpa, row.type_name);
         try b.appendSlice(gpa, "</td>");
         try b.print(gpa, "<td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td><td>{d}</td></tr>", .{
             row.expected,            row.missing,             row.present_empty,
@@ -227,7 +227,7 @@ fn emitDensity(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *con
 
     for (scoped_density) |td| {
         try b.appendSlice(gpa, "<section><h3>");
-        try util.appendHtmlEscaped(&b, gpa, td.type_name);
+        try util.appendHtmlIdentityEscaped(&b, gpa, td.type_name);
         try b.appendSlice(gpa, "</h3>");
         if (audit.policy.density_bands.get(td.type_name)) |bands| {
             try b.appendSlice(gpa, "<p>Exact-count bands: ");
@@ -247,14 +247,14 @@ fn emitDensity(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *con
             for (td.lowest, 0..) |id, i| {
                 if (i > 0) try b.appendSlice(gpa, ", ");
                 try b.appendSlice(gpa, "<code>");
-                try util.appendHtmlEscaped(&b, gpa, id);
+                try util.appendHtmlIdentityEscaped(&b, gpa, id);
                 try b.appendSlice(gpa, "</code>");
             }
             try b.print(gpa, "</p><p>Highest ({d}): ", .{td.highest_count});
             for (td.highest, 0..) |id, i| {
                 if (i > 0) try b.appendSlice(gpa, ", ");
                 try b.appendSlice(gpa, "<code>");
-                try util.appendHtmlEscaped(&b, gpa, id);
+                try util.appendHtmlIdentityEscaped(&b, gpa, id);
                 try b.appendSlice(gpa, "</code>");
             }
             try b.appendSlice(gpa, "</p>");
@@ -300,14 +300,14 @@ fn emitAlignment(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *c
         if (!audit_mod.recordInScope(audit, rec, opts.collections)) continue;
         const a = rec.alignment orelse continue;
         try b.appendSlice(gpa, "<tr><td><code>");
-        try util.appendHtmlEscaped(&b, gpa, rec.id orelse rec.source_path);
+        try util.appendHtmlIdentityEscaped(&b, gpa, rec.id orelse rec.source_path);
         try b.appendSlice(gpa, "</code></td><td>");
-        try util.appendHtmlEscaped(&b, gpa, rec.poetry_type orelse "");
+        try util.appendHtmlIdentityEscaped(&b, gpa, rec.poetry_type orelse "");
         try b.appendSlice(gpa, "</td><td>");
-        try util.appendHtmlEscaped(&b, gpa, a.jsonName());
+        try util.appendHtmlIdentityEscaped(&b, gpa, a.jsonName());
         try b.appendSlice(gpa, "</td><td>");
         if (rec.owner) |o| {
-            try util.appendHtmlEscaped(&b, gpa, o);
+            try util.appendHtmlIdentityEscaped(&b, gpa, o);
         } else {
             try b.appendSlice(gpa, "—");
         }
@@ -362,13 +362,13 @@ fn emitChanges(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *con
             try b.appendSlice(gpa, "<section><table><caption>Changes vs previous report</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Record</th><th scope=\"col\">From</th><th scope=\"col\">To</th></tr></thead><tbody>");
             for (changes) |c| {
                 try b.appendSlice(gpa, "<tr><td>");
-                try util.appendHtmlEscaped(&b, gpa, c.kind);
+                try util.appendHtmlIdentityEscaped(&b, gpa, c.kind);
                 try b.appendSlice(gpa, "</td><td><code>");
-                try util.appendHtmlEscaped(&b, gpa, c.record_id);
+                try util.appendHtmlIdentityEscaped(&b, gpa, c.record_id);
                 try b.appendSlice(gpa, "</code></td><td>");
-                try util.appendHtmlEscaped(&b, gpa, c.from);
+                try util.appendHtmlIdentityEscaped(&b, gpa, c.from);
                 try b.appendSlice(gpa, "</td><td>");
-                try util.appendHtmlEscaped(&b, gpa, c.to);
+                try util.appendHtmlIdentityEscaped(&b, gpa, c.to);
                 try b.appendSlice(gpa, "</td></tr>");
             }
             try b.appendSlice(gpa, "</tbody></table></section>");

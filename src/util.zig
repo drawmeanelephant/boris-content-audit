@@ -169,6 +169,235 @@ pub fn appendJsonEvidenceString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator,
     try buf.append(gpa, '"');
 }
 
+// ---------------------------------------------------------------------------
+// Surrogateescape previous-report input codec
+// ---------------------------------------------------------------------------
+//
+// std.json correctly rejects unpaired surrogate escapes, while schema-v1
+// report.json uses `\udc80` through `\udcff` as the documented representation
+// for non-UTF-8 filesystem bytes. The parser boundary therefore uses a
+// collision-free internal encoding: a literal U+E000 is doubled, and a
+// surrogateescape byte is encoded as U+E000 followed by U+E100..U+E17F.
+// After std.json parsing, decodeJsonSurrogateescapeString reverses that
+// internal encoding to the original bytes. The doubling is what makes this
+// reversible for arbitrary valid Unicode input: even literal U+E000 followed
+// by U+E100..U+E17F round-trips as text rather than being mistaken for bytes.
+
+const surrogate_leader: u21 = 0xe000;
+const surrogate_byte_base: u21 = 0xe100;
+const surrogate_leader_utf8 = "\xee\x80\x80";
+
+fn parseHex4(hex: []const u8) ?u21 {
+    if (hex.len != 4) return null;
+    var value: u21 = 0;
+    for (hex) |c| {
+        const digit: u21 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        value = value * 16 + digit;
+    }
+    return value;
+}
+
+fn appendUnicodeEscape(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, cp: u21) !void {
+    try buf.print(gpa, "\\u{x:0>4}", .{cp});
+}
+
+/// Rewrite a schema-v1 JSON document so std.json can parse documented
+/// surrogateescape string escapes. Only string tokens are interpreted;
+/// escaped backslashes are consumed as complete JSON escape units, so input
+/// such as `\\udcff` remains the six literal characters `\udcff`.
+pub fn encodeJsonSurrogateescapeInput(gpa: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var in_string = false;
+    var pending_high_surrogate = false;
+    var i: usize = 0;
+    while (i < input.len) {
+        const c = input[i];
+        if (!in_string) {
+            try out.append(gpa, c);
+            if (c == '"') in_string = true;
+            i += 1;
+            continue;
+        }
+
+        if (c == '"') {
+            try out.append(gpa, c);
+            in_string = false;
+            pending_high_surrogate = false;
+            i += 1;
+            continue;
+        }
+
+        if (c != '\\') {
+            // Literal U+E000 is part of the internal sentinel alphabet, so
+            // double it whether the input wrote it as raw UTF-8 or as \ue000.
+            if (i + 3 <= input.len and std.mem.eql(u8, input[i .. i + 3], surrogate_leader_utf8)) {
+                try out.appendSlice(gpa, "\\ue000\\ue000");
+                i += 3;
+            } else {
+                try out.append(gpa, c);
+                i += 1;
+            }
+            pending_high_surrogate = false;
+            continue;
+        }
+
+        if (i + 1 >= input.len) {
+            try out.append(gpa, c);
+            i += 1;
+            pending_high_surrogate = false;
+            continue;
+        }
+        const next = input[i + 1];
+        if (next == 'u' and i + 6 <= input.len) {
+            if (parseHex4(input[i + 2 .. i + 6])) |cp| {
+                if (cp >= 0xd800 and cp <= 0xdbff) {
+                    // A high surrogate is the first half of a valid JSON
+                    // surrogate pair. The following low surrogate belongs to
+                    // that scalar value and must not be read as a byte.
+                    try out.appendSlice(gpa, input[i .. i + 6]);
+                    pending_high_surrogate = true;
+                    i += 6;
+                    continue;
+                }
+                if (cp >= 0xdc00 and cp <= 0xdfff) {
+                    if (!pending_high_surrogate and cp >= 0xdc80 and cp <= 0xdcff) {
+                        try appendUnicodeEscape(&out, gpa, surrogate_leader);
+                        try appendUnicodeEscape(&out, gpa, surrogate_byte_base + (cp - 0xdc80));
+                    } else {
+                        try out.appendSlice(gpa, input[i .. i + 6]);
+                    }
+                    pending_high_surrogate = false;
+                    i += 6;
+                    continue;
+                }
+                if (cp == surrogate_leader) {
+                    try out.appendSlice(gpa, "\\ue000\\ue000");
+                } else {
+                    try out.appendSlice(gpa, input[i .. i + 6]);
+                }
+                pending_high_surrogate = false;
+                i += 6;
+                continue;
+            }
+        }
+
+        // Copy every other escape as one lexical unit. In particular, an
+        // escaped backslash consumes both bytes so a following `u` can never
+        // be mistaken for a \u escape introducer.
+        try out.append(gpa, c);
+        try out.append(gpa, next);
+        pending_high_surrogate = false;
+        i += 2;
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn utf8SequenceAt(s: []const u8, i: usize) ?struct { len: usize, cp: u21 } {
+    if (i >= s.len) return null;
+    const len = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
+    if (i + len > s.len) return null;
+    const cp = std.unicode.utf8Decode(s[i .. i + len]) catch return null;
+    return .{ .len = len, .cp = cp };
+}
+
+/// Reverse the internal encoding produced by encodeJsonSurrogateescapeInput.
+/// Strings without the sentinel are returned as-is; normal valid UTF-8
+/// therefore remains byte-for-byte identical.
+pub fn decodeJsonSurrogateescapeString(gpa: std.mem.Allocator, s: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, s, surrogate_leader_utf8) == null) return s;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < s.len) {
+        const first = utf8SequenceAt(s, i) orelse {
+            try out.append(gpa, s[i]);
+            i += 1;
+            continue;
+        };
+        if (first.cp != surrogate_leader) {
+            try out.appendSlice(gpa, s[i .. i + first.len]);
+            i += first.len;
+            continue;
+        }
+        const second_index = i + first.len;
+        const second = utf8SequenceAt(s, second_index);
+        if (second != null and second.?.cp == surrogate_leader) {
+            try out.appendSlice(gpa, surrogate_leader_utf8);
+            i = second_index + second.?.len;
+        } else if (second != null and second.?.cp >= surrogate_byte_base and second.?.cp <= surrogate_byte_base + 0x7f) {
+            try out.append(gpa, @intCast(0x80 + (second.?.cp - surrogate_byte_base)));
+            i = second_index + second.?.len;
+        } else {
+            // The encoder never emits an unmatched leader. If one appears,
+            // keep it as literal text rather than dropping input bytes.
+            try out.appendSlice(gpa, surrogate_leader_utf8);
+            i += first.len;
+        }
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+/// Decode every string value in a dynamically parsed JSON tree. Schema-v1
+/// object keys are fixed ASCII names, so values are the compatibility
+/// surface needed for delta comparison.
+pub fn decodeJsonSurrogateescapeStrings(gpa: std.mem.Allocator, value: *std.json.Value) !void {
+    switch (value.*) {
+        .string => |s| value.* = .{ .string = try decodeJsonSurrogateescapeString(gpa, s) },
+        .array => |arr| {
+            for (arr.items) |*item| try decodeJsonSurrogateescapeStrings(gpa, item);
+        },
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| try decodeJsonSurrogateescapeStrings(gpa, entry.value_ptr);
+        },
+        else => {},
+    }
+}
+
+test "surrogateescape json input decoding is lexical and reversible" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input =
+        \\{"byte":"x\udcffy","literal":"\\udcff","pair":"\\\udcff","valid_pair":"\ud800\udc80","sentinel":"\ue000","sentinel_sequence":"\ue000\ue100","upper":"\uDCFF","valid_utf8":"\u00ff"}
+    ;
+
+    const parser_input = try encodeJsonSurrogateescapeInput(a, input);
+    var parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, parser_input, .{});
+    try decodeJsonSurrogateescapeStrings(a, &parsed);
+    const obj = parsed.object;
+
+    try std.testing.expectEqualStrings("x\xffy", obj.get("byte").?.string);
+    try std.testing.expectEqualStrings("\\udcff", obj.get("literal").?.string);
+    try std.testing.expectEqualStrings("\\\xff", obj.get("pair").?.string);
+    try std.testing.expectEqualStrings("\xf0\x90\x82\x80", obj.get("valid_pair").?.string); // U+10080
+    try std.testing.expectEqualStrings("\xee\x80\x80", obj.get("sentinel").?.string); // U+E000
+    try std.testing.expectEqualStrings("\xee\x80\x80\xee\x84\x80", obj.get("sentinel_sequence").?.string); // U+E000 U+E100
+    try std.testing.expectEqualStrings("\xff", obj.get("upper").?.string);
+    try std.testing.expectEqualStrings("\xc3\xbf", obj.get("valid_utf8").?.string);
+}
+
+test "identity display escaping is reversible for escapes whitespace and invalid bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+
+    try appendMarkdownIdentityEscaped(&buf, a, "bad\xff literal\\udcff a  b \xc3\xbf");
+    try std.testing.expectEqualStrings("bad\\udcff\\u0020literal\\u005cudcff\\u0020a\\u0020\\u0020b\\u0020\xc3\xbf", buf.items);
+
+    buf.clearRetainingCapacity();
+    try appendHtmlIdentityEscaped(&buf, a, "bad\xff literal\\udcff a  b \xc3\xbf");
+    try std.testing.expectEqualStrings("bad\\udcff\\u0020literal\\u005cudcff\\u0020a\\u0020\\u0020b\\u0020\xc3\xbf", buf.items);
+}
+
 pub fn appendJsonBool(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, v: bool) !void {
     try buf.appendSlice(gpa, if (v) "true" else "false");
 }
@@ -217,41 +446,143 @@ fn isPlainShellWord(s: []const u8) bool {
     return true;
 }
 
-/// HTML-escape untrusted text for static report pages.
+fn validUtf8SequenceLen(s: []const u8, i: usize) usize {
+    const c = s[i];
+    if (c < 0x80) return 1;
+    const len = std.unicode.utf8ByteSequenceLength(c) catch return 1;
+    if (len == 1 or i + len > s.len) return 1;
+    if (std.unicode.utf8Decode(s[i .. i + len])) |_| return len else |_| return 1;
+}
+
+fn appendInvalidByteDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, c: u8) !void {
+    try buf.print(gpa, "\\u{x:0>4}", .{@as(u21, 0xdc00) + c});
+}
+
+fn appendIdentityWhitespaceDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, c: u8) !void {
+    try buf.print(gpa, "\\u{x:0>4}", .{@as(u21, c)});
+}
+
+fn isIdentityEscapedWhitespace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+}
+
+/// Append untrusted bytes as UTF-8 display text: valid UTF-8 remains
+/// byte-for-byte readable, while each invalid byte becomes the documented
+/// surrogateescape escape text `\udc80` through `\udcff`.
+pub fn appendUtf8Display(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '\\') {
+            try appendIdentityWhitespaceDisplay(buf, gpa, s[i]);
+            i += 1;
+            continue;
+        }
+        const len = validUtf8SequenceLen(s, i);
+        if (len == 1 and s[i] >= 0x80) {
+            try appendInvalidByteDisplay(buf, gpa, s[i]);
+        } else {
+            try buf.appendSlice(gpa, s[i .. i + len]);
+        }
+        i += len;
+    }
+}
+
+fn appendHtmlEscapedDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8, identity_whitespace: bool) !void {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            if (identity_whitespace and c == '\\') {
+                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            } else if (identity_whitespace and isIdentityEscapedWhitespace(c)) {
+                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            } else switch (c) {
+                '&' => try buf.appendSlice(gpa, "&amp;"),
+                '<' => try buf.appendSlice(gpa, "&lt;"),
+                '>' => try buf.appendSlice(gpa, "&gt;"),
+                '"' => try buf.appendSlice(gpa, "&quot;"),
+                '\'' => try buf.appendSlice(gpa, "&#39;"),
+                else => try buf.append(gpa, c),
+            }
+            i += 1;
+            continue;
+        }
+        const len = validUtf8SequenceLen(s, i);
+        if (len == 1) {
+            try appendInvalidByteDisplay(buf, gpa, c);
+        } else {
+            try buf.appendSlice(gpa, s[i .. i + len]);
+        }
+        i += len;
+    }
+}
+
+/// HTML-escape untrusted text for static report pages. Valid UTF-8 remains
+/// readable; invalid bytes are shown as surrogateescape escape text.
 pub fn appendHtmlEscaped(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
-    for (s) |c| switch (c) {
-        '&' => try buf.appendSlice(gpa, "&amp;"),
-        '<' => try buf.appendSlice(gpa, "&lt;"),
-        '>' => try buf.appendSlice(gpa, "&gt;"),
-        '"' => try buf.appendSlice(gpa, "&quot;"),
-        '\'' => try buf.appendSlice(gpa, "&#39;"),
-        else => try buf.append(gpa, c),
-    };
+    try appendHtmlEscapedDisplay(buf, gpa, s, false);
+}
+
+/// HTML-escape a canonical identity/path/owner value. ASCII whitespace is
+/// rendered as `\u0009`-style escape text so whitespace-distinct identities
+/// remain distinct after browser whitespace collapsing and copying.
+pub fn appendHtmlIdentityEscaped(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    try appendHtmlEscapedDisplay(buf, gpa, s, true);
+}
+
+fn appendMarkdownEscapedDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8, identity_whitespace: bool) !void {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            if (identity_whitespace and c == '\\') {
+                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            } else if (identity_whitespace and isIdentityEscapedWhitespace(c)) {
+                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            } else switch (c) {
+                '|', '`', '\\', '[', ']', '*', '~', '!', ':', '$' => {
+                    try buf.append(gpa, '\\');
+                    try buf.append(gpa, c);
+                },
+                '_' => {
+                    const prev_alnum = i > 0 and ((s[i - 1] >= 'a' and s[i - 1] <= 'z') or (s[i - 1] >= 'A' and s[i - 1] <= 'Z') or (s[i - 1] >= '0' and s[i - 1] <= '9'));
+                    const next_alnum = i + 1 < s.len and ((s[i + 1] >= 'a' and s[i + 1] <= 'z') or (s[i + 1] >= 'A' and s[i + 1] <= 'Z') or (s[i + 1] >= '0' and s[i + 1] <= '9'));
+                    if (!(prev_alnum and next_alnum)) try buf.append(gpa, '\\');
+                    try buf.append(gpa, c);
+                },
+                '&' => try buf.appendSlice(gpa, "&amp;"),
+                '<' => try buf.appendSlice(gpa, "&lt;"),
+                '>' => try buf.appendSlice(gpa, "&gt;"),
+                '\n', '\r' => try buf.append(gpa, ' '),
+                else => try buf.append(gpa, c),
+            }
+            i += 1;
+            continue;
+        }
+        const len = validUtf8SequenceLen(s, i);
+        if (len == 1) {
+            try appendInvalidByteDisplay(buf, gpa, c);
+        } else {
+            try buf.appendSlice(gpa, s[i .. i + len]);
+        }
+        i += len;
+    }
 }
 
 /// Escape untrusted text for Markdown table cells and plain prose.
 /// Neutralizes `|` (column breakout), inline code, links/images, emphasis,
 /// strikethrough, emoji aliases, math spans, `\` (escape prefix), line breaks
 /// (row breakout), and HTML (`<`, `>`, `&`) which GitHub renders inside
-/// Markdown (including tables).
+/// Markdown (including tables). Valid UTF-8 remains readable; invalid bytes
+/// are shown as surrogateescape escape text.
 pub fn appendMarkdownEscaped(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
-    for (s, 0..) |c, i| switch (c) {
-        '|', '`', '\\', '[', ']', '*', '~', '!', ':', '$' => {
-            try buf.append(gpa, '\\');
-            try buf.append(gpa, c);
-        },
-        '_' => {
-            const prev_alnum = i > 0 and ((s[i - 1] >= 'a' and s[i - 1] <= 'z') or (s[i - 1] >= 'A' and s[i - 1] <= 'Z') or (s[i - 1] >= '0' and s[i - 1] <= '9'));
-            const next_alnum = i + 1 < s.len and ((s[i + 1] >= 'a' and s[i + 1] <= 'z') or (s[i + 1] >= 'A' and s[i + 1] <= 'Z') or (s[i + 1] >= '0' and s[i + 1] <= '9'));
-            if (!(prev_alnum and next_alnum)) try buf.append(gpa, '\\');
-            try buf.append(gpa, c);
-        },
-        '&' => try buf.appendSlice(gpa, "&amp;"),
-        '<' => try buf.appendSlice(gpa, "&lt;"),
-        '>' => try buf.appendSlice(gpa, "&gt;"),
-        '\n', '\r' => try buf.append(gpa, ' '),
-        else => try buf.append(gpa, c),
-    };
+    try appendMarkdownEscapedDisplay(buf, gpa, s, false);
+}
+
+/// Markdown-escape a canonical identity/path/owner value using the same
+/// whitespace-visible representation as appendHtmlIdentityEscaped.
+pub fn appendMarkdownIdentityEscaped(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    try appendMarkdownEscapedDisplay(buf, gpa, s, true);
 }
 
 test "markdown escaping neutralizes inline syntax" {
@@ -265,10 +596,7 @@ test "markdown escaping neutralizes inline syntax" {
     try std.testing.expectEqualStrings("haikus/HAI-\\[GHOST\\](notes) \\*em\\* \\_em\\_ \\`code\\` \\~strike\\~ \\!\\[img\\](x) \\:smile\\: \\$x^2\\$ stale_exact_mapping_key", buf.items);
 }
 
-/// Append `s` as a Markdown inline-code span with a fence that cannot be
-/// broken by backticks inside `s`. Uses the shortest fence longer than any
-/// backtick run in `s`, exactly as CommonMark specifies for code spans.
-pub fn appendMarkdownInlineCode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+fn appendMarkdownInlineCodeDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8, identity_whitespace: bool) !void {
     var max_run: usize = 0;
     var cur: usize = 0;
     for (s) |c| {
@@ -283,17 +611,49 @@ pub fn appendMarkdownInlineCode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator,
     for (0..fence_len) |_| try buf.append(gpa, '`');
     // CommonMark: pad with a single space when content starts/ends with
     // space or backtick so the fence is unambiguous.
-    const needs_pad = s.len > 0 and (s[0] == ' ' or s[0] == '`' or s[s.len - 1] == ' ' or s[s.len - 1] == '`');
+    const edge_space_needs_pad = !identity_whitespace and s.len > 0 and (s[0] == ' ' or s[s.len - 1] == ' ');
+    const edge_backtick_needs_pad = s.len > 0 and (s[0] == '`' or s[s.len - 1] == '`');
+    const needs_pad = edge_space_needs_pad or edge_backtick_needs_pad;
     if (needs_pad) try buf.append(gpa, ' ');
-    for (s) |c| {
-        if (c == '\n' or c == '\r') {
-            try buf.append(gpa, ' ');
-        } else {
-            try buf.append(gpa, c);
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            if (identity_whitespace and c == '\\') {
+                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            } else if (identity_whitespace and isIdentityEscapedWhitespace(c)) {
+                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            } else if (c == '\n' or c == '\r') {
+                try buf.append(gpa, ' ');
+            } else {
+                try buf.append(gpa, c);
+            }
+            i += 1;
+            continue;
         }
+        const len = validUtf8SequenceLen(s, i);
+        if (len == 1) {
+            try appendInvalidByteDisplay(buf, gpa, c);
+        } else {
+            try buf.appendSlice(gpa, s[i .. i + len]);
+        }
+        i += len;
     }
     if (needs_pad) try buf.append(gpa, ' ');
     for (0..fence_len) |_| try buf.append(gpa, '`');
+}
+
+/// Append `s` as a Markdown inline-code span with a fence that cannot be
+/// broken by backticks inside `s`. Uses the shortest fence longer than any
+/// backtick run in `s`, exactly as CommonMark specifies for code spans.
+pub fn appendMarkdownInlineCode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    try appendMarkdownInlineCodeDisplay(buf, gpa, s, false);
+}
+
+/// Append a canonical identity/path/owner value as Markdown inline code,
+/// with ASCII whitespace rendered as reversible `\u0020`-style escape text.
+pub fn appendMarkdownIdentityInlineCode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    try appendMarkdownInlineCodeDisplay(buf, gpa, s, true);
 }
 
 pub fn sortStrings(gpa: std.mem.Allocator, items: [][]const u8) void {

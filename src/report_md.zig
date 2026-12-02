@@ -41,11 +41,11 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try b.print(gpa, "- Tool: `{s}` (schema {d})\n", .{ util.format_id, util.report_schema_version });
     try b.print(gpa, "- Mode: `poetry`\n", .{});
     try b.appendSlice(gpa, "- Source root label: ");
-    try util.appendMarkdownInlineCode(&b, gpa, audit.source_root_label);
+    try util.appendMarkdownIdentityInlineCode(&b, gpa, audit.source_root_label);
     try b.appendSlice(gpa, " (content-root relative; absolute host paths never emitted)\n");
     if (audit.source_revision) |r| {
         try b.appendSlice(gpa, "- Source revision: ");
-        try util.appendMarkdownInlineCode(&b, gpa, r);
+        try util.appendMarkdownIdentityInlineCode(&b, gpa, r);
         try b.appendSlice(gpa, "\n");
     }
     try b.print(gpa, "- Policy digest: `{s}`\n", .{audit.policy_digest});
@@ -53,12 +53,13 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         try b.appendSlice(gpa, "- Collection filter (scoped): ");
         for (opts.collections, 0..) |c, i| {
             if (i > 0) try b.appendSlice(gpa, ", ");
-            try util.appendMarkdownEscaped(&b, gpa, c);
+            try util.appendMarkdownIdentityEscaped(&b, gpa, c);
         }
         try b.appendSlice(gpa, "\n- **Scope:** every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections. Policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope. No global figure appears beside filtered rows.\n");
     } else {
         try b.appendSlice(gpa, "- Scope: `all` (whole tree; no collection filter).\n");
     }
+    try b.appendSlice(gpa, "- Display encoding: valid UTF-8 remains readable; invalid bytes appear as `\\udc80`–`\\udcff`, literal backslashes as `\\u005c`, and ASCII whitespace in machine identity values as `\\u0020`-style escapes so copying cannot collapse distinct identities.\n");
     try b.appendSlice(gpa, "- This is **operational telemetry**. It is not publication output, does not\n  alter Boris graph semantics, never writes to the source content tree, and a\n  missing poem is not a compiler error.\n\n");
 
     var source_count: usize = 0;
@@ -102,9 +103,9 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (!isSelected(opts, row.collection)) continue;
         const pct: f64 = if (row.expected > 0) @as(f64, @floatFromInt(row.substantive())) / @as(f64, @floatFromInt(row.expected)) * 100.0 else 0.0;
         try b.appendSlice(gpa, "| ");
-        try util.appendMarkdownEscaped(&b, gpa, row.collection);
+        try util.appendMarkdownIdentityEscaped(&b, gpa, row.collection);
         try b.appendSlice(gpa, " | ");
-        try util.appendMarkdownEscaped(&b, gpa, row.type_name);
+        try util.appendMarkdownIdentityEscaped(&b, gpa, row.type_name);
         try b.print(gpa, " | {d} | {d} | {d} | {d} | {d} | {d} | {d} | {d} | {d:.1}% |\n", .{
             row.expected,            row.missing,             row.present_empty,
             row.present_placeholder, row.present_substantive, row.ambiguous_mapping,
@@ -147,7 +148,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try b.appendSlice(gpa, "| Type | Records | Verse units | Placeholder units | Substantive units | Malformed units |\n|---|---:|---:|---:|---:|---:|\n");
     for (scoped_stats) |st| {
         try b.appendSlice(gpa, "| ");
-        try util.appendMarkdownEscaped(&b, gpa, st.type_name);
+        try util.appendMarkdownIdentityEscaped(&b, gpa, st.type_name);
         try b.print(gpa, " | {d} | {d} | {d} | {d} | {d} |\n", .{ st.records, st.verse_units, st.placeholder_units, st.substantive_units, st.malformed_units });
     }
     try b.appendSlice(gpa, "\n");
@@ -158,7 +159,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try b.appendSlice(gpa, "## 5. Density distribution\n\n");
     for (scoped_density) |td| {
         try b.appendSlice(gpa, "### ");
-        try util.appendMarkdownEscaped(&b, gpa, td.type_name);
+        try util.appendMarkdownIdentityEscaped(&b, gpa, td.type_name);
         try b.appendSlice(gpa, "\n\n");
         if (audit.policy.density_bands.get(td.type_name)) |bands| {
             try b.appendSlice(gpa, "Policy exact-count bands: `");
@@ -182,7 +183,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     for (scoped_density) |td| {
         if (td.lowest.len == 0) continue;
         try b.appendSlice(gpa, "### ");
-        try util.appendMarkdownEscaped(&b, gpa, td.type_name);
+        try util.appendMarkdownIdentityEscaped(&b, gpa, td.type_name);
         try b.appendSlice(gpa, "\n\n");
         try b.print(gpa, "Lowest ({d} units): ", .{td.lowest_count});
         try appendIdList(&b, gpa, td.lowest);
@@ -202,9 +203,9 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (v.complete_count > 0 and v.substantive_count == 0) {
             ph_found = true;
             try b.appendSlice(gpa, "- ");
-            try util.appendMarkdownInlineCode(&b, gpa, rec.id orelse rec.source_path);
+            try util.appendMarkdownIdentityInlineCode(&b, gpa, rec.id orelse rec.source_path);
             try b.appendSlice(gpa, " (");
-            try util.appendMarkdownEscaped(&b, gpa, rec.poetry_type.?);
+            try util.appendMarkdownIdentityEscaped(&b, gpa, rec.poetry_type.?);
             try b.print(gpa, "): {d} placeholder unit(s)\n", .{v.complete_count});
         }
     }
@@ -220,9 +221,9 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (rec.alignment == .orphan) {
             orph_found = true;
             try b.appendSlice(gpa, "- ");
-            try util.appendMarkdownInlineCode(&b, gpa, rec.id orelse rec.source_path);
+            try util.appendMarkdownIdentityInlineCode(&b, gpa, rec.id orelse rec.source_path);
             try b.appendSlice(gpa, " (");
-            try util.appendMarkdownEscaped(&b, gpa, rec.poetry_type.?);
+            try util.appendMarkdownIdentityEscaped(&b, gpa, rec.poetry_type.?);
             try b.appendSlice(gpa, ")\n");
         }
     }
@@ -238,13 +239,13 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (rec.alignment == .ambiguous or rec.alignment == .duplicate_mapping or rec.alignment == .mapping_disagreement) {
             amb_found = true;
             try b.appendSlice(gpa, "- ");
-            try util.appendMarkdownInlineCode(&b, gpa, rec.id orelse rec.source_path);
+            try util.appendMarkdownIdentityInlineCode(&b, gpa, rec.id orelse rec.source_path);
             try b.print(gpa, ": {s}", .{rec.alignment.?.jsonName()});
             if (rec.claims.len > 0) {
                 try b.appendSlice(gpa, " (claimed by ");
                 for (rec.claims, 0..) |c, i| {
                     if (i > 0) try b.appendSlice(gpa, ", ");
-                    try util.appendMarkdownInlineCode(&b, gpa, c.owner_id);
+                    try util.appendMarkdownIdentityInlineCode(&b, gpa, c.owner_id);
                     try b.print(gpa, " via {s}", .{c.evidence.jsonName()});
                 }
                 try b.appendSlice(gpa, ")");
@@ -265,9 +266,9 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             if (cls == .missing) {
                 miss_found = true;
                 try b.appendSlice(gpa, "- ");
-                try util.appendMarkdownInlineCode(&b, gpa, rec.id orelse rec.source_path);
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, rec.id orelse rec.source_path);
                 try b.appendSlice(gpa, " is missing a ");
-                try util.appendMarkdownInlineCode(&b, gpa, t);
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, t);
                 try b.appendSlice(gpa, "\n");
             }
         }
@@ -302,13 +303,13 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             try b.appendSlice(gpa, "| Kind | Record | From | To |\n|---|---|---|---|\n");
             for (changes) |c| {
                 try b.appendSlice(gpa, "| ");
-                try util.appendMarkdownEscaped(&b, gpa, c.kind);
+                try util.appendMarkdownIdentityEscaped(&b, gpa, c.kind);
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.record_id);
+                try util.appendMarkdownIdentityEscaped(&b, gpa, c.record_id);
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.from);
+                try util.appendMarkdownIdentityEscaped(&b, gpa, c.from);
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownEscaped(&b, gpa, c.to);
+                try util.appendMarkdownIdentityEscaped(&b, gpa, c.to);
                 try b.appendSlice(gpa, " |\n");
             }
             try b.appendSlice(gpa, "\n");
@@ -378,6 +379,6 @@ fn appendJsonEvidenceBlock(b: *std.ArrayList(u8), gpa: std.mem.Allocator, label:
 fn appendIdList(b: *std.ArrayList(u8), gpa: std.mem.Allocator, ids: []const []const u8) !void {
     for (ids, 0..) |id, i| {
         if (i > 0) try b.appendSlice(gpa, ", ");
-        try util.appendMarkdownInlineCode(b, gpa, id);
+        try util.appendMarkdownIdentityInlineCode(b, gpa, id);
     }
 }

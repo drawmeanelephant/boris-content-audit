@@ -219,9 +219,17 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     // live in the process arena for the run's lifetime instead of pointing
     // into a tree that a `defer parsed.deinit()` would free.
     if (previous_bytes) |prev| {
-        const prev_root = std.json.parseFromSliceLeaky(std.json.Value, gpa, prev, .{}) catch {
+        const parser_input = util.encodeJsonSurrogateescapeInput(gpa, prev) catch {
+            diag("boris-content-audit: out of memory decoding previous report\n", .{});
+            return @intFromEnum(ExitCode.io_error);
+        };
+        var prev_root = std.json.parseFromSliceLeaky(std.json.Value, gpa, parser_input, .{}) catch {
             diag("boris-content-audit: previous report is not valid JSON\n", .{});
             return @intFromEnum(ExitCode.contract);
+        };
+        util.decodeJsonSurrogateescapeStrings(gpa, &prev_root) catch {
+            diag("boris-content-audit: out of memory decoding previous report\n", .{});
+            return @intFromEnum(ExitCode.io_error);
         };
         audit_mod.compareDelta(&audit, gpa, prev_root, options.collections) catch |err| {
             diag("boris-content-audit: previous report incompatible: {s}\n", .{@errorName(err)});
@@ -369,29 +377,40 @@ fn buildSummaryList(gpa: std.mem.Allocator, final_path: []const u8, format: cli.
     return try artifacts.toOwnedSlice(gpa);
 }
 
+/// Shell-quote the reversible display encoding of a caller-controlled value
+/// for REPORT.md. The displayed command therefore remains strict UTF-8 even
+/// when an argument contains non-UTF-8 bytes; decoding the documented `\u`
+/// byte escapes after shell dequoting recovers the original argument bytes.
+fn appendShellQuotedDisplayValue(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    var displayed: std.ArrayList(u8) = .empty;
+    defer displayed.deinit(gpa);
+    try util.appendUtf8Display(&displayed, gpa, s);
+    try util.appendShellQuoted(buf, gpa, displayed.items);
+}
+
 fn buildRepro(gpa: std.mem.Allocator, options: *const cli.Options) ![]u8 {
     // The reproduction command never echoes absolute host paths: --root,
     // --policy, and --out render as stable placeholders so the report tree is
     // byte-identical across hosts and output dirs. Every caller-controlled
     // value that survives (content root, explicit revision, collection
-    // filters, format, fail-on) is emitted through util.appendShellQuoted so
-    // it keeps its exact argument boundary under a POSIX shell even when it
-    // contains spaces, quotes, or shell metacharacters; plain values stay
-    // byte-identical.
+    // filters, format, fail-on) is first rendered with the reversible display
+    // encoding and then shell-quoted so it stays one shell argument even when
+    // the displayed value contains spaces, quotes, or shell metacharacters;
+    // plain values without escapes stay byte-identical.
     var repro: std.ArrayList(u8) = .empty;
     errdefer repro.deinit(gpa);
     try repro.appendSlice(gpa, "boris-content-audit --mode=poetry --root=<project-root>");
     try repro.appendSlice(gpa, " --content-root=");
-    try util.appendShellQuoted(&repro, gpa, options.content_root);
+    try appendShellQuotedDisplayValue(&repro, gpa, options.content_root);
     if (options.policy_path != null) try repro.appendSlice(gpa, " --policy=<policy-file>");
     try repro.appendSlice(gpa, " --out=<output-dir>");
     if (options.source_revision) |r| {
         try repro.appendSlice(gpa, " --revision=");
-        try util.appendShellQuoted(&repro, gpa, r);
+        try appendShellQuotedDisplayValue(&repro, gpa, r);
     }
     for (options.collections) |c| {
         try repro.appendSlice(gpa, " --collection=");
-        try util.appendShellQuoted(&repro, gpa, c);
+        try appendShellQuotedDisplayValue(&repro, gpa, c);
     }
     if (options.format != .all) {
         try repro.appendSlice(gpa, " --format=");
@@ -1260,6 +1279,151 @@ test "json evidence escaping distinguishes invalid bytes from unicode" {
     buf.clearRetainingCapacity();
     try util.appendJsonEvidenceString(&buf, a, "lorelog/\xc3\xbf.md");
     try std.testing.expectEqualStrings("\"lorelog/\\u00ff.md\"", buf.items);
+}
+
+test "emitted surrogateescape report is accepted as previous report" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "surrogate-prev-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const filter = try std.fmt.allocPrint(a, "--collection=bad{s}", .{"\xff"});
+    const out_base = try std.fmt.allocPrint(a, "{s}/out-base", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_base, null, &.{filter}));
+
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_base}), a);
+    try std.testing.expect(std.mem.indexOf(u8, json_bytes, "bad\\udcff") != null);
+
+    const prev = try std.fmt.allocPrint(a, "{s}/report.json", .{out_base});
+    const out_delta = try std.fmt.allocPrint(a, "{s}/out-delta", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_delta, prev, &.{filter}));
+    const delta_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_delta}), a);
+    try std.testing.expect(std.mem.indexOf(u8, delta_bytes, "\"delta\": {\"present\": true") != null);
+}
+
+test "non-utf8 collection bytes are valid reversible text in markdown and html" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "nonutf8-filter-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const filter = try std.fmt.allocPrint(a, "--collection=bad{s}", .{"\xff"});
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{filter}));
+
+    const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(md));
+    try std.testing.expect(std.mem.indexOf(u8, md, "bad\\udcff") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "\xff") == null);
+
+    const pages = [_][]const u8{ "index.html", "coverage.html", "density.html", "alignment.html", "exceptions.html", "changes.html" };
+    for (pages) |page| {
+        const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/{s}", .{ out_dir, page }), a);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(html));
+        try std.testing.expect(std.mem.indexOf(u8, html, "\xff") == null);
+    }
+    const index = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/index.html", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, index, "bad\\udcff") != null);
+}
+
+test "html alignment escapes non-utf8 source path bytes" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const site_path = try tmpPath(a, tmp, "site");
+    try std.Io.Dir.cwd().createDirPath(io, site_path);
+    var site_dir = try std.Io.Dir.cwd().openDir(io, site_path, .{});
+    defer site_dir.close(io);
+
+    const records = try a.alloc(audit_mod.Record, 1);
+    records[0] = .{
+        .id = null,
+        .collection = "haikus",
+        .source_path = "haikus/bad\xff.md",
+        .kind = .poetry,
+        .poetry_type = "haiku",
+        .malformed_reason = .invalid_utf8,
+        .alignment = .malformed_record,
+    };
+    const audit: audit_mod.Audit = .{
+        .records = records,
+        .policy = .{},
+        .policy_digest = "",
+        .source_root_label = "content",
+        .source_revision = null,
+    };
+    try report_html.emitAll(a, &audit, &.{}, site_dir, io);
+
+    const pages = [_][]const u8{ "index.html", "coverage.html", "density.html", "alignment.html", "exceptions.html", "changes.html" };
+    for (pages) |page| {
+        const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/{s}", .{ site_path, page }), a);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(html));
+        try std.testing.expect(std.mem.indexOf(u8, html, "\xff") == null);
+    }
+    const alignment = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/alignment.html", .{site_path}), a);
+    try std.testing.expect(std.mem.indexOf(u8, alignment, "haikus/bad\\udcff.md") != null);
+}
+
+test "whitespace-distinct canonical identities use reversible rendered escapes" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "identity-space-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/one.md", .data = "---\nid: haikus/a b\nparent: haikus\ntitle: One\n---\n# One\n\nx\ny\nz\n" },
+        .{ .path = "haikus/two.md", .data = "---\nid: haikus/a  b\nparent: haikus\ntitle: Two\n---\n# Two\n\nx\ny\nz\n" },
+        .{ .path = "haikus/three.md", .data = "---\nid: haikus/a   b\nparent: haikus\ntitle: Three\n---\n# Three\n\nx\ny\nz\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--fail-on=none"}));
+
+    const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/a\\u0020b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/a\\u0020\\u0020b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/a\\u0020\\u0020\\u0020b") != null);
+
+    const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/alignment.html", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/a\\u0020b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/a\\u0020\\u0020b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/a\\u0020\\u0020\\u0020b") != null);
 }
 
 test "exception scope uses the originating record before path fallback" {
