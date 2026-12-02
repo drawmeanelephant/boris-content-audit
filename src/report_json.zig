@@ -178,6 +178,10 @@ fn appendExceptionObject(
         try util.appendJsonString(buf, gpa, participant.role);
         try buf.appendSlice(gpa, ", \"id\": ");
         try util.appendJsonString(buf, gpa, participant.id);
+        if (participant.source_path) |source_path| {
+            try buf.appendSlice(gpa, ", \"source_path\": ");
+            try util.appendJsonString(buf, gpa, source_path);
+        }
         try buf.appendSlice(gpa, "}");
     }
     try buf.appendSlice(gpa, "], \"detail\": ");

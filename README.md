@@ -254,7 +254,8 @@ way. Its deliberate breaking changes are:
 - source-record `coverage` is an array of `{ "type", "state" }` objects rather
   than a comma-encoded string;
 - exceptions use stable `rule_id` and `subject` fields rather than `kind` and
-  `record_id`, and carry structured `participants` (`role` plus `id`) when the
+  `record_id`, and carry structured `participants` (`role` plus `id`, with
+  `source_path` added when a duplicated canonical id is ambiguous) when the
   engine knows the implicated records or targets;
 - top-level `missing_coverage` is a worklist of `{ "owner", "type", "state",
   "collection", "source_path" }` rows for coverage whose state is `missing`;
