@@ -163,7 +163,7 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
     try b.print(gpa, "<tr><th scope=\"row\">Verse units (complete)</th><td>{d}</td></tr>", .{verse_units});
     try b.print(gpa, "<tr><th scope=\"row\">Malformed records</th><td>{d}</td></tr>", .{malformed_records});
     try b.print(gpa, "<tr><th scope=\"row\">Exceptions</th><td>{d}</td></tr>", .{scoped_exceptions});
-    if (audit.delta) |changes| try b.print(gpa, "<tr><th scope=\"row\">Delta changes</th><td>{d}</td></tr>", .{changes.len});
+    if (audit.delta_v2 orelse audit.delta) |changes| try b.print(gpa, "<tr><th scope=\"row\">Delta changes</th><td>{d}</td></tr>", .{changes.len});
     try b.appendSlice(gpa, "</tbody></table></section>");
 
     // Coverage snapshot
@@ -339,6 +339,11 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
             try b.appendSlice(gpa, "=<code>");
             try util.appendHtmlEscaped(&b, gpa, participant.id);
             try b.appendSlice(gpa, "</code>");
+            if (participant.source_path) |source_path| {
+                try b.appendSlice(gpa, " (source <code>");
+                try util.appendHtmlEscaped(&b, gpa, source_path);
+                try b.appendSlice(gpa, "</code>)");
+            }
         }
         try b.appendSlice(gpa, "</td><td>");
         try util.appendHtmlEscaped(&b, gpa, e.detail);
@@ -355,7 +360,7 @@ fn emitChanges(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *con
     errdefer b.deinit(gpa);
     try pageHeader(&b, gpa, "changes.html", "Changes");
 
-    if (audit.delta) |changes| {
+    if (audit.delta_v2 orelse audit.delta) |changes| {
         if (changes.len == 0) {
             try b.appendSlice(gpa, "<p>No changes versus the previous report.</p>");
         } else {

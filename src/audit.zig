@@ -266,6 +266,7 @@ pub const DeltaChange = struct {
     /// comma-encoded from/to strings remain for schema-v1 output only.
     coverage_from: ?[]const CoverageState = null,
     coverage_to: ?[]const CoverageState = null,
+    source_path: ?[]const u8 = null,
 };
 
 pub const Audit = struct {
@@ -1473,12 +1474,17 @@ const PreviousDeltaRecord = struct {
     substantive: usize,
 };
 
-fn sortDeltaChanges(changes: []DeltaChange) void {
+fn sortDeltaChanges(changes: []DeltaChange, comptime include_source_path: bool) void {
     std.mem.sort(DeltaChange, changes, {}, struct {
         fn less(_: void, a: DeltaChange, b: DeltaChange) bool {
             const ko = std.mem.order(u8, a.kind, b.kind);
             if (ko != .eq) return ko == .lt;
-            return std.mem.order(u8, a.record_id, b.record_id) == .lt;
+            const ro = std.mem.order(u8, a.record_id, b.record_id);
+            if (ro != .eq) return ro == .lt;
+            if (!include_source_path) return false;
+            const ap = a.source_path orelse "";
+            const bp = b.source_path orelse "";
+            return std.mem.order(u8, ap, bp) == .lt;
         }
     }.less);
 }
@@ -1578,6 +1584,7 @@ fn appendRecordDelta(
                 .to = cur,
                 .coverage_from = p.coverage_states,
                 .coverage_to = cur_states,
+                .source_path = rec.source_path,
             });
         }
     } else if (rec.kind == .poetry) {
@@ -1585,20 +1592,20 @@ fn appendRecordDelta(
             const from = p.alignment;
             const to = rec.alignment.?.jsonName();
             if (util.eql(from, "orphan")) {
-                try changes.append(gpa, .{ .kind = "newly_resolved", .record_id = id, .from = from, .to = to });
+                try changes.append(gpa, .{ .kind = "newly_resolved", .record_id = id, .from = from, .to = to, .source_path = rec.source_path });
             } else if (util.eql(to, "orphan")) {
-                try changes.append(gpa, .{ .kind = "newly_orphaned", .record_id = id, .from = from, .to = to });
+                try changes.append(gpa, .{ .kind = "newly_orphaned", .record_id = id, .from = from, .to = to, .source_path = rec.source_path });
             } else {
-                try changes.append(gpa, .{ .kind = "mapping_changed", .record_id = id, .from = from, .to = to });
+                try changes.append(gpa, .{ .kind = "mapping_changed", .record_id = id, .from = from, .to = to, .source_path = rec.source_path });
             }
         }
         const cur_verse = if (rec.verse) |v| v.complete_count else 0;
         if (p.verse != cur_verse) {
-            try changes.append(gpa, .{ .kind = "verse_changed", .record_id = id, .from = try std.fmt.allocPrint(gpa, "{d}", .{p.verse}), .to = try std.fmt.allocPrint(gpa, "{d}", .{cur_verse}) });
+            try changes.append(gpa, .{ .kind = "verse_changed", .record_id = id, .from = try std.fmt.allocPrint(gpa, "{d}", .{p.verse}), .to = try std.fmt.allocPrint(gpa, "{d}", .{cur_verse}), .source_path = rec.source_path });
         }
         const cur_sub = if (rec.verse) |v| v.substantive_count else 0;
         if (p.placeholder > 0 and p.substantive == 0 and cur_sub > 0) {
-            try changes.append(gpa, .{ .kind = "placeholder_to_substantive", .record_id = id });
+            try changes.append(gpa, .{ .kind = "placeholder_to_substantive", .record_id = id, .source_path = rec.source_path });
         }
     }
 }
@@ -1775,31 +1782,31 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         if (legacy_row) |row| {
             try appendRecordDelta(&changes_v1, gpa, &rec, id, row, .legacy);
         } else {
-            try changes_v1.append(gpa, .{ .kind = "added_record", .record_id = id });
+            try changes_v1.append(gpa, .{ .kind = "added_record", .record_id = id, .source_path = rec.source_path });
         }
         if (structured_row) |row| {
             try appendRecordDelta(&changes_v2, gpa, &rec, id, row, .structured);
         } else {
-            try changes_v2.append(gpa, .{ .kind = "added_record", .record_id = id });
+            try changes_v2.append(gpa, .{ .kind = "added_record", .record_id = id, .source_path = rec.source_path });
         }
     }
 
     var legacy_it = prev_legacy_map.iterator();
     while (legacy_it.next()) |entry| {
         if (!legacy_seen.contains(entry.key_ptr.*)) {
-            try changes_v1.append(gpa, .{ .kind = "removed_record", .record_id = entry.key_ptr.* });
+            try changes_v1.append(gpa, .{ .kind = "removed_record", .record_id = entry.key_ptr.*, .source_path = entry.value_ptr.source_path });
         }
     }
     var structured_it = prev_map.iterator();
     while (structured_it.next()) |entry| {
         for (entry.value_ptr.items) |row| {
             if (!structured_seen.contains(row.source_path)) {
-                try changes_v2.append(gpa, .{ .kind = "removed_record", .record_id = entry.key_ptr.* });
+                try changes_v2.append(gpa, .{ .kind = "removed_record", .record_id = entry.key_ptr.*, .source_path = row.source_path });
             }
         }
     }
-    sortDeltaChanges(changes_v1.items);
-    sortDeltaChanges(changes_v2.items);
+    sortDeltaChanges(changes_v1.items, false);
+    sortDeltaChanges(changes_v2.items, true);
     audit.delta = try changes_v1.toOwnedSlice(gpa);
     audit.delta_v2 = try changes_v2.toOwnedSlice(gpa);
 }

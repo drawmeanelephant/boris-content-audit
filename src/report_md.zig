@@ -88,7 +88,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try b.print(gpa, "| Verse units (complete) | {d} |\n", .{verse_units});
     try b.print(gpa, "| Malformed records | {d} |\n", .{malformed_records});
     try b.print(gpa, "| Exceptions | {d} |\n", .{scoped_exceptions});
-    if (audit.delta) |changes| {
+    if (audit.delta_v2 orelse audit.delta) |changes| {
         try b.print(gpa, "| Delta changes vs previous report | {d} |\n", .{changes.len});
     }
     try b.appendSlice(gpa, "\n");
@@ -276,7 +276,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
 
     // 11. Change summary
     try b.appendSlice(gpa, "## 11. Change summary\n\n");
-    if (audit.delta) |changes| {
+    if (audit.delta_v2 orelse audit.delta) |changes| {
         if (changes.len == 0) {
             try b.appendSlice(gpa, "No changes versus the previous report.\n\n");
         } else {

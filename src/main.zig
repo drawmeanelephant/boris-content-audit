@@ -900,6 +900,11 @@ test "report v2 duplicate coverage participants disambiguate duplicated canonica
             try std.testing.expect(!util.eql(path.string, "haikus/c.md"));
         }
     }
+
+    const html_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/exceptions.html", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html_bytes, "(source <code>haikus/a.md</code>)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_bytes, "(source <code>haikus/b.md</code>)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_bytes, "(source <code>haikus/c.md</code>)") == null);
 }
 
 test "report v2 structural exceptions include duplicate paths targets and configured owners" {
@@ -1404,6 +1409,108 @@ test "schema v2 duplicated source rows are unchanged regardless of baseline row 
     const reversed_v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out3}), a);
     var reversed_v2 = try std.json.parseFromSlice(std.json.Value, a, reversed_v2_bytes, .{});
     try std.testing.expectEqual(@as(usize, 0), reversed_v2.value.object.get("delta").?.object.get("changes").?.array.items.len);
+}
+
+test "human reports use schema v2 duplicate-aware delta" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "human-dup-delta-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    const one_unit = "---\nid: haikus/H\nparent: owners/A\nstatus: published\n---\n# A\n\na\nb\nc\n";
+    const two_units = "---\nid: haikus/H\nparent: owners/A\nstatus: published\n---\n# B\n\nd\ne\nf\n\ng\nh\ni\n";
+    try makeTree(io, a, content, &.{
+        .{ .path = "owners/a.md", .data = "---\nid: owners/A\nparent: owners\nstatus: published\n---\n# A\n" },
+        .{ .path = "haikus/a.md", .data = one_unit },
+        .{ .path = "haikus/b.md", .data = two_units },
+    });
+    const policy = "{\"schema_version\":1,\"eligible_collections\":{\"owners\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{}}\n";
+    const policy_path = try writePolicyJson(io, a, root, policy);
+    const audit_args = [_][]const u8{ "--format=all", "--fail-on=none" };
+    const out1 = try std.fmt.allocPrint(a, "{s}/out1", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out1, null, &audit_args));
+
+    const out2 = try std.fmt.allocPrint(a, "{s}/out2", .{root});
+    const previous_report = try std.fmt.allocPrint(a, "{s}/report.json", .{out1});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out2, previous_report, &audit_args));
+
+    const v1_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out2}), a);
+    var v1 = try std.json.parseFromSlice(std.json.Value, a, v1_bytes, .{});
+    const v1_changes = v1.value.object.get("delta").?.object.get("changes").?.array.items;
+    var legacy_false_positive = false;
+    for (v1_changes) |change| {
+        if (util.eql(change.object.get("kind").?.string, "verse_changed")) legacy_false_positive = true;
+    }
+    try std.testing.expect(legacy_false_positive);
+
+    const v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out2}), a);
+    var v2 = try std.json.parseFromSlice(std.json.Value, a, v2_bytes, .{});
+    try std.testing.expectEqual(@as(usize, 0), v2.value.object.get("delta").?.object.get("changes").?.array.items.len);
+
+    const md_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out2}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "verse_changed") == null);
+    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "No changes versus the previous report.") != null);
+
+    const html_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/changes.html", .{out2}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html_bytes, "verse_changed") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html_bytes, "No changes versus the previous report.") != null);
+}
+
+test "schema v2 duplicate delta rows carry source paths and directions" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "v2-dup-path-delta-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    const one_unit = "---\nid: haikus/H\nparent: owners/A\nstatus: published\n---\n# A\n\na\nb\nc\n";
+    const two_units = "---\nid: haikus/H\nparent: owners/A\nstatus: published\n---\n# B\n\nd\ne\nf\n\ng\nh\ni\n";
+    try makeTree(io, a, content, &.{
+        .{ .path = "owners/a.md", .data = "---\nid: owners/A\nparent: owners\nstatus: published\n---\n# A\n" },
+        .{ .path = "haikus/a.md", .data = one_unit },
+        .{ .path = "haikus/b.md", .data = two_units },
+    });
+    const policy = "{\"schema_version\":1,\"eligible_collections\":{\"owners\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{}}\n";
+    const policy_path = try writePolicyJson(io, a, root, policy);
+    const audit_args = [_][]const u8{ "--format=json", "--fail-on=none" };
+    const out1 = try std.fmt.allocPrint(a, "{s}/out1", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out1, null, &audit_args));
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/a.md", .{content}), .data = two_units });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/b.md", .{content}), .data = one_unit });
+    const out2 = try std.fmt.allocPrint(a, "{s}/out2", .{root});
+    const previous_report = try std.fmt.allocPrint(a, "{s}/report.json", .{out1});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out2, previous_report, &audit_args));
+
+    const v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out2}), a);
+    var v2 = try std.json.parseFromSlice(std.json.Value, a, v2_bytes, .{});
+    const changes = v2.value.object.get("delta").?.object.get("changes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), changes.len);
+    for (changes) |change| {
+        try std.testing.expectEqualStrings("verse_changed", change.object.get("kind").?.string);
+        try std.testing.expectEqualStrings("haikus/H", change.object.get("record_id").?.string);
+    }
+    try std.testing.expectEqualStrings("haikus/a.md", changes[0].object.get("source_path").?.string);
+    try std.testing.expectEqualStrings("1", changes[0].object.get("from").?.string);
+    try std.testing.expectEqualStrings("2", changes[0].object.get("to").?.string);
+    try std.testing.expectEqualStrings("haikus/b.md", changes[1].object.get("source_path").?.string);
+    try std.testing.expectEqualStrings("2", changes[1].object.get("from").?.string);
+    try std.testing.expectEqualStrings("1", changes[1].object.get("to").?.string);
 }
 
 const PreviousRecordMutation = enum {

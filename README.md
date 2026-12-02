@@ -259,9 +259,11 @@ way. Its deliberate breaking changes are:
   engine knows the implicated records or targets;
 - top-level `missing_coverage` is a worklist of `{ "owner", "type", "state",
   "collection", "source_path" }` rows for coverage whose state is `missing`;
-- delta `coverage_changed` rows replace the legacy comma-encoded `from` and
-  `to` strings with structured `from_coverage` and `to_coverage` arrays (other
-  delta kinds keep scalar `from`/`to` values);
+- delta rows carry `source_path` so duplicated canonical ids remain
+  attributable to the exact record that changed; `coverage_changed` rows
+  replace the legacy comma-encoded `from` and `to` strings with structured
+  `from_coverage` and `to_coverage` arrays (other delta kinds keep scalar
+  `from`/`to` values);
 - poetry records carry `malformed_unit_details` entries with `source_path`,
   zero-based `unit_index`, one-based `start_line` and `end_line`, expected and
   observed line-block shapes, and a bounded excerpt from the first line.

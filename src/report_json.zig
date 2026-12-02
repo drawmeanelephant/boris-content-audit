@@ -621,6 +621,12 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             try util.appendJsonString(&buf, gpa, c.kind);
             try buf.appendSlice(gpa, ", \"record_id\": ");
             try util.appendJsonString(&buf, gpa, c.record_id);
+            if (opts.schema == .v2) {
+                if (c.source_path) |source_path| {
+                    try buf.appendSlice(gpa, ", \"source_path\": ");
+                    try util.appendJsonString(&buf, gpa, source_path);
+                }
+            }
             if (c.type_name.len > 0) {
                 try buf.appendSlice(gpa, ", \"type\": ");
                 try util.appendJsonString(&buf, gpa, c.type_name);
