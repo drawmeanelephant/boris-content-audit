@@ -1321,6 +1321,17 @@ fn expectOneToTwoVerseDelta(io: std.Io, a: std.mem.Allocator, report_path: []con
     try std.testing.expectEqualStrings("2", changes[0].object.get("to").?.string);
 }
 
+fn expectIncludesOneToTwoVerseDelta(io: std.Io, a: std.mem.Allocator, report_path: []const u8) !void {
+    const changes = try deltaChanges(io, a, report_path);
+    for (changes) |change| {
+        if (util.eql(change.object.get("kind").?.string, "verse_changed") and
+            util.eql(change.object.get("record_id").?.string, "haikus/Poem") and
+            util.eql(change.object.get("from").?.string, "1") and
+            util.eql(change.object.get("to").?.string, "2")) return;
+    }
+    return error.TestExpectedEqual;
+}
+
 test "malformed explicit ids do not suppress canonical verse deltas" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1634,6 +1645,12 @@ test "valid evidence maps without validating ambiguous claims to other sources" 
     try std.testing.expect(coverageForPathType(&audit, "lorelog/Other.md", "limerick").? == .ambiguous_mapping);
 }
 
+fn deltaChanges(io: std.Io, a: std.mem.Allocator, report_path: []const u8) ![]std.json.Value {
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), report_path, a);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    return parsed.value.object.get("delta").?.object.get("changes").?.array.items;
+}
+
 test "filtered deltas suppress globally duplicated canonical identities" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1668,6 +1685,161 @@ test "filtered deltas suppress globally duplicated canonical identities" {
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
     const changes = parsed.value.object.get("delta").?.object.get("changes").?.array.items;
     try std.testing.expectEqual(@as(usize, 0), changes.len);
+}
+
+test "legacy overloaded duplicate id does not suppress a unique poem verse delta" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "legacy-overloaded-duplicate-delta-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "shared/Owner.md", .data = "# Owner\n" },
+        .{ .path = "shared/Shadow.md", .data = "---\nid: shared/Owner\n---\n# Shadow\n" },
+        .{ .path = "haikus/Poem.md", .data = "---\nparent: shared/Owner\n---\n# Haiku\n\none\ntwo\nthree\n\nfour\nfive\nsix\n" },
+    });
+    const policy_json = "{\"schema_version\":1,\"eligible_collections\":{\"shared\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{}}";
+    const policy_path = try writePolicyJson(io, a, root, policy_json);
+    const digest = try util.sha256Hex(a, policy_json);
+    const previous_json = try std.fmt.allocPrint(a,
+        \\{{"format_id":"boris-content-audit","schema_version":1,"mode":"poetry","source_root_label":"content","policy_digest":"{s}","collection_filter":[],"exceptions":[{{"kind":"duplicate_id","record_id":"haikus/Poem","detail":"parent resolves to multiple source records with the same canonical id"}},{{"kind":"duplicate_id","record_id":"shared/Owner","detail":"canonical id shared/Owner appears more than once"}}],"records":[{{"id":"haikus/Poem","source_path":"haikus/Poem.md","coverage":"","alignment":"ambiguous","verse_units":1,"placeholder_units":0,"substantive_units":1}},{{"id":"shared/Owner","source_path":"shared/Owner.md","coverage":"haiku:missing","alignment":"","verse_units":0,"placeholder_units":0,"substantive_units":0}},{{"id":"shared/Owner","source_path":"shared/Shadow.md","coverage":"haiku:missing","alignment":"","verse_units":0,"placeholder_units":0,"substantive_units":0}}]}}
+    , .{digest});
+    const previous_path = try std.fmt.allocPrint(a, "{s}/previous.json", .{root});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = previous_path, .data = previous_json });
+
+    const current_out = try std.fmt.allocPrint(a, "{s}/out-current", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, current_out, previous_path, &.{"--fail-on=none"}));
+    try expectIncludesOneToTwoVerseDelta(io, a, try std.fmt.allocPrint(a, "{s}/report.json", .{current_out}));
+}
+
+test "filtered deltas suppress duplicates whose participants are all outside scope" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const policy_json = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{}}";
+    const scoped_args = &.{ "--collection=lorelog", "--fail-on=none" };
+    const unique_row = "---\nid: shared/Page\n---\n# One\n";
+    const duplicate_one = "---\nid: shared/Page\n---\n# One\n";
+    const duplicate_two = "---\nid: shared/Page\n---\n# Two\n";
+
+    const fwd_root = try tmpPath(a, tmp, "filtered-outside-duplicates-forward-root");
+    const fwd_content = try std.fmt.allocPrint(a, "{s}/content", .{fwd_root});
+    try makeTree(io, a, fwd_content, &.{
+        .{ .path = "lorelog/One.md", .data = unique_row },
+    });
+    const fwd_policy = try writePolicyJson(io, a, fwd_root, policy_json);
+    const fwd_base = try std.fmt.allocPrint(a, "{s}/out-base", .{fwd_root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, fwd_root, fwd_policy, fwd_base, null, scoped_args));
+    try std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/lorelog/One.md", .{fwd_content}));
+    try makeTree(io, a, fwd_content, &.{
+        .{ .path = "notes/One.md", .data = duplicate_one },
+        .{ .path = "notes/Two.md", .data = duplicate_two },
+    });
+    const fwd_cur = try std.fmt.allocPrint(a, "{s}/out-current", .{fwd_root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, fwd_root, fwd_policy, fwd_cur, try std.fmt.allocPrint(a, "{s}/report.json", .{fwd_base}), scoped_args));
+    try std.testing.expectEqual(@as(usize, 0), (try deltaChanges(io, a, try std.fmt.allocPrint(a, "{s}/report.json", .{fwd_cur}))).len);
+
+    const rev_root = try tmpPath(a, tmp, "filtered-outside-duplicates-reverse-root");
+    const rev_content = try std.fmt.allocPrint(a, "{s}/content", .{rev_root});
+    try makeTree(io, a, rev_content, &.{
+        .{ .path = "notes/One.md", .data = duplicate_one },
+        .{ .path = "notes/Two.md", .data = duplicate_two },
+    });
+    const rev_policy = try writePolicyJson(io, a, rev_root, policy_json);
+    const rev_base = try std.fmt.allocPrint(a, "{s}/out-base", .{rev_root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, rev_root, rev_policy, rev_base, null, scoped_args));
+    const base_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{rev_base}), a);
+    var base_parsed = try std.json.parseFromSlice(std.json.Value, a, base_bytes, .{});
+    const duplicate_ids = base_parsed.value.object.get("identity").?.object.get("duplicate_canonical_ids").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), duplicate_ids.len);
+    try std.testing.expectEqualStrings("shared/Page", duplicate_ids[0].string);
+    try std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/notes/One.md", .{rev_content}));
+    try std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/notes/Two.md", .{rev_content}));
+    try makeTree(io, a, rev_content, &.{
+        .{ .path = "lorelog/One.md", .data = unique_row },
+    });
+    const rev_cur = try std.fmt.allocPrint(a, "{s}/out-current", .{rev_root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, rev_root, rev_policy, rev_cur, try std.fmt.allocPrint(a, "{s}/report.json", .{rev_base}), scoped_args));
+    try std.testing.expectEqual(@as(usize, 0), (try deltaChanges(io, a, try std.fmt.allocPrint(a, "{s}/report.json", .{rev_cur}))).len);
+}
+
+test "duplicating a non-poetry reverse relation target does not fail the poetry gate" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "non-poetry-reverse-target-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/Source.md", .data = "---\nrelations: [relates_to=notes/Target]\n---\n# Source\n" },
+        .{ .path = "notes/Target.md", .data = "# Target\n" },
+        .{ .path = "notes/Target.mdx", .data = "# Target MDX\n" },
+    });
+    const policy_json = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{}}";
+    const policy_path = try writePolicyJson(io, a, root, policy_json);
+    const out = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out, null, &.{ "--collection=lorelog", "--fail-on=structural" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out, "ambiguous_mapping"));
+}
+
+test "identical ambiguous candidate sets are agreement not mapping disagreement" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "same-ambiguous-candidates-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/Owner.md", .data = "# Owner\n" },
+        .{ .path = "lorelog/Shadow.md", .data = "---\nid: lorelog/Owner\n---\n# Shadow\n" },
+        .{ .path = "haikus/Poem.md", .data = "---\nparent: lorelog/Owner\nrelations: [relates_to=lorelog/Owner]\n---\n# Haiku\n\none\ntwo\nthree\n" },
+    });
+    const policy_json = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{}}";
+    var audit = try runParsedAudit(io, a, root, policy_json);
+    try std.testing.expect(alignmentForPath(&audit, "haikus/Poem.md").? == .ambiguous);
+    try std.testing.expectEqual(@as(usize, 0), countAuditExceptions(&audit, "mapping_disagreement"));
+    try std.testing.expectEqual(@as(usize, 0), countAuditExceptions(&audit, "duplicate_mapping"));
+
+    const distinct_root = try tmpPath(a, tmp, "distinct-candidates-still-disagree-root");
+    const distinct_content = try std.fmt.allocPrint(a, "{s}/content", .{distinct_root});
+    try makeTree(io, a, distinct_content, &.{
+        .{ .path = "lorelog/First.md", .data = "# First\n" },
+        .{ .path = "lorelog/Second.md", .data = "# Second\n" },
+        .{ .path = "haikus/Poem.md", .data = "---\nparent: lorelog/First\nrelations: [relates_to=lorelog/Second]\n---\n# Haiku\n\none\ntwo\nthree\n" },
+    });
+    var distinct_audit = try runParsedAudit(io, a, distinct_root, policy_json);
+    try std.testing.expect(alignmentForPath(&distinct_audit, "haikus/Poem.md").? == .mapping_disagreement);
+    try std.testing.expectEqual(@as(usize, 1), countAuditExceptions(&distinct_audit, "mapping_disagreement"));
 }
 
 test "duplicate participant scope does not leak record-authored dead references" {

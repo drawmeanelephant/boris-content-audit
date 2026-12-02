@@ -859,13 +859,22 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' targets a record not present in the canonical index", .{ rel.kind, rel.target }),
                 });
             } else if (target_hits.?.len != 1) {
-                try addException(audit, gpa, .{
-                    .kind = "ambiguous_mapping",
-                    .severity = .structural,
-                    .record_id = rel.target,
-                    .origin_path = rec.source_path,
-                    .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' resolves to multiple canonical records and is not ownership evidence", .{ rel.kind, rel.target }),
-                });
+                var includes_poetry = false;
+                for (target_hits.?) |hit| {
+                    if (audit.records[hit].kind == .poetry) {
+                        includes_poetry = true;
+                        break;
+                    }
+                }
+                if (includes_poetry) {
+                    try addException(audit, gpa, .{
+                        .kind = "ambiguous_mapping",
+                        .severity = .structural,
+                        .record_id = rel.target,
+                        .origin_path = rec.source_path,
+                        .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' resolves to multiple canonical records and is not ownership evidence", .{ rel.kind, rel.target }),
+                    });
+                }
             }
         }
     }
@@ -1035,6 +1044,60 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
     }
 }
 
+fn evidenceKindIndex(kind: EvidenceKind) usize {
+    return switch (kind) {
+        .parent => 0,
+        .relation => 1,
+        .policy => 2,
+    };
+}
+
+fn ownerListContains(list: []const usize, owner_index: usize) bool {
+    for (list) |item| {
+        if (item == owner_index) return true;
+    }
+    return false;
+}
+
+fn evidenceKindsAgreeOnOwners(gpa: std.mem.Allocator, claims: []const Claim) !bool {
+    var sets: [3]std.ArrayList(usize) = undefined;
+    for (&sets) |*set| set.* = .empty;
+    defer {
+        for (&sets) |*set| set.deinit(gpa);
+    }
+    var seen: [3]bool = .{ false, false, false };
+    for (claims) |claim| {
+        const ki = evidenceKindIndex(claim.evidence);
+        seen[ki] = true;
+        if (!ownerListContains(sets[ki].items, claim.owner_index)) try sets[ki].append(gpa, claim.owner_index);
+    }
+
+    var kind_count: usize = 0;
+    var first_index: ?usize = null;
+    var agree = true;
+    for (0..3) |i| {
+        if (!seen[i]) continue;
+        kind_count += 1;
+        if (first_index) |fi| {
+            const a = sets[fi].items;
+            const b = sets[i].items;
+            if (a.len != b.len) {
+                agree = false;
+                continue;
+            }
+            for (a) |owner_index| {
+                if (!ownerListContains(b, owner_index)) {
+                    agree = false;
+                    break;
+                }
+            }
+        } else {
+            first_index = i;
+        }
+    }
+    return kind_count >= 2 and agree;
+}
+
 fn resolveOwner(
     audit: *Audit,
     gpa: std.mem.Allocator,
@@ -1073,6 +1136,12 @@ fn resolveOwner(
         }
         rec.alignment = .mapped;
         rec.owner = audit.records[owners.items[0]].id.?;
+        return;
+    }
+
+    if (!allow_mapped and try evidenceKindsAgreeOnOwners(gpa, resolution_claims)) {
+        rec.alignment = .ambiguous;
+        rec.claims = try gpa.dupe(Claim, all_claims);
         return;
     }
 
@@ -1467,6 +1536,8 @@ pub fn exceptionInScope(audit: *const Audit, e: *const Exception, filter: []cons
 // Delta mode
 // ---------------------------------------------------------------------------
 
+const legacy_ambiguous_parent_duplicate_detail = "parent resolves to multiple source records with the same canonical id";
+
 pub const DeltaError = error{
     MalformedPreviousReport,
     UnsupportedFormatId,
@@ -1531,6 +1602,22 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         else => return error.MalformedPreviousReport,
     } else return error.MalformedPreviousReport;
 
+    var prev_global_duplicate_ids: std.StringHashMapUnmanaged(void) = .{};
+    defer prev_global_duplicate_ids.deinit(gpa);
+    var has_global_identity = false;
+    if (previous.object.get("identity")) |identity_value| {
+        if (identity_value != .object) return error.MalformedPreviousReport;
+        const completeness = jsonGetString(identity_value, "completeness") orelse return error.MalformedPreviousReport;
+        if (!util.eql(completeness, "global")) return error.MalformedPreviousReport;
+        const duplicate_ids = identity_value.object.get("duplicate_canonical_ids") orelse return error.MalformedPreviousReport;
+        if (duplicate_ids != .array) return error.MalformedPreviousReport;
+        for (duplicate_ids.array.items) |item| {
+            if (item != .string) return error.MalformedPreviousReport;
+            try prev_global_duplicate_ids.put(gpa, item.string, {});
+        }
+        has_global_identity = true;
+    }
+
     // Malformed records are report rows, not canonical graph entities. Their
     // malformed_record diagnostics are keyed by physical source_path, so use
     // those rows to remove them from previous-report delta identity counts.
@@ -1545,10 +1632,13 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         for (ex.array.items) |ev| {
             const kind = jsonGetString(ev, "kind") orelse "";
             const record_id = jsonGetString(ev, "record_id") orelse return error.MalformedPreviousReport;
+            const detail = jsonGetString(ev, "detail") orelse "";
             if (util.eql(kind, "malformed_record")) {
                 try prev_malformed_paths.put(gpa, record_id, {});
             } else if (util.eql(kind, "duplicate_id")) {
-                try prev_duplicate_ids.put(gpa, record_id, {});
+                if (!util.eql(detail, legacy_ambiguous_parent_duplicate_detail)) {
+                    try prev_duplicate_ids.put(gpa, record_id, {});
+                }
             }
         }
     }
@@ -1561,13 +1651,20 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         const id = jsonGetString(rv, "id") orelse continue;
         try prev_counts.put(gpa, id, (prev_counts.get(id) orelse 0) + 1);
     }
-    // Filtered reports serialize only in-scope rows, while duplicate_id is a
-    // property of the global canonical population. A duplicated id can
-    // therefore have one serialized row even though its baseline identity was
-    // never unique; preserve that incompatibility independently of row count.
-    var prev_dup_it = prev_duplicate_ids.iterator();
-    while (prev_dup_it.next()) |e| {
+    var prev_global_dup_it = prev_global_duplicate_ids.iterator();
+    while (prev_global_dup_it.next()) |e| {
         if ((prev_counts.get(e.key_ptr.*) orelse 0) < 2) try prev_counts.put(gpa, e.key_ptr.*, 2);
+    }
+    // Unfiltered schema-v1 rows are a complete canonical population, so their
+    // record counts decide whether duplicate_id described a real duplicated
+    // population. Filtered legacy rows are incomplete; without global identity
+    // metadata, non-overloaded duplicate_id diagnostics remain the only
+    // available evidence and are applied conservatively.
+    if (!has_global_identity and current_filter.len != 0) {
+        var prev_dup_it = prev_duplicate_ids.iterator();
+        while (prev_dup_it.next()) |e| {
+            if ((prev_counts.get(e.key_ptr.*) orelse 0) < 2) try prev_counts.put(gpa, e.key_ptr.*, 2);
+        }
     }
 
     var prev_map: std.StringHashMapUnmanaged(struct { coverage: []const u8, verse: usize, alignment: []const u8, placeholder: usize, substantive: usize }) = .{};
@@ -1647,7 +1744,7 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
     }
     var pit = prev_map.iterator();
     while (pit.next()) |e| {
-        if (!prev_seen.contains(e.key_ptr.*)) {
+        if (!prev_seen.contains(e.key_ptr.*) and (cur_counts.get(e.key_ptr.*) orelse 0) <= 1) {
             try changes.append(gpa, .{ .kind = "removed_record", .record_id = e.key_ptr.* });
         }
     }
