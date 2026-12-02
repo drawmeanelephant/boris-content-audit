@@ -67,6 +67,73 @@ pub fn appendJsonString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []co
     try buf.append(gpa, '"');
 }
 
+/// Append a reversible JSON evidence string. Valid UTF-8 is encoded as its
+/// Unicode scalar values. Bytes that are not part of valid UTF-8 are encoded
+/// with the surrogateescape convention (`\udc80` through `\udcff`), which
+/// keeps raw filesystem bytes distinct from valid Unicode text.
+pub fn appendJsonEvidenceString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(gpa, '"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        switch (c) {
+            '"' => {
+                try buf.appendSlice(gpa, "\\\"");
+                i += 1;
+                continue;
+            },
+            '\\' => {
+                try buf.appendSlice(gpa, "\\\\");
+                i += 1;
+                continue;
+            },
+            '\n' => {
+                try buf.appendSlice(gpa, "\\n");
+                i += 1;
+                continue;
+            },
+            '\r' => {
+                try buf.appendSlice(gpa, "\\r");
+                i += 1;
+                continue;
+            },
+            '\t' => {
+                try buf.appendSlice(gpa, "\\t");
+                i += 1;
+                continue;
+            },
+            else => {},
+        }
+        if (c < 0x20 or c == 0x7f) {
+            try buf.print(gpa, "\\u{x:0>4}", .{c});
+            i += 1;
+        } else if (c < 0x80) {
+            try buf.append(gpa, c);
+            i += 1;
+        } else {
+            var len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            var cp: u21 = @as(u21, 0xdc00) + c;
+            if (len > 1 and i + len <= s.len) {
+                if (std.unicode.utf8Decode(s[i .. i + len])) |decoded| {
+                    cp = decoded;
+                } else |_| {
+                    len = 1;
+                }
+            } else {
+                len = 1;
+            }
+            if (cp <= 0xffff) {
+                try buf.print(gpa, "\\u{x:0>4}", .{cp});
+            } else {
+                const shifted = cp - 0x10000;
+                try buf.print(gpa, "\\u{x:0>4}\\u{x:0>4}", .{ 0xd800 + (shifted >> 10), 0xdc00 + (shifted & 0x3ff) });
+            }
+            i += len;
+        }
+    }
+    try buf.append(gpa, '"');
+}
+
 pub fn appendJsonBool(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, v: bool) !void {
     try buf.appendSlice(gpa, if (v) "true" else "false");
 }

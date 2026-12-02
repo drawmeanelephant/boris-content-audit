@@ -1205,18 +1205,40 @@ test "markdown exception evidence ascii escapes unicode" {
         .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
     });
     const policy =
-        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/cafe\u0301": "lorelog/LLG-100", "haikus/caf\u00e9": "lorelog/LLG-100", "haikus/a\u007fb": "lorelog/LLG-100", "haikus/ab": "lorelog/LLG-100"}}
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/cafe\u0301": "lorelog/LLG-100", "haikus/caf\u00e9": "lorelog/LLG-100", "haikus/a\u007fb": "lorelog/LLG-100", "haikus/ab": "lorelog/LLG-100", "haikus/a\rb": "lorelog/LLG-100", "haikus/a\nb": "lorelog/LLG-100"}}
     ;
     const policy_path = try writePolicyJson(io, a, root, policy);
 
     const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
     try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
-    try std.testing.expectEqual(@as(usize, 4), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 6), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
     const md_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_all}), a);
     try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/cafe\\u0301\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/caf\\u00e9\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/a\\u007fb\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/ab\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/a\\rb\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/a\\nb\"") != null);
+
+    const html_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/exceptions.html", .{out_all}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "&quot;haikus/a\\rb&quot;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "&quot;haikus/a\\nb&quot;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "\r") == null);
+}
+
+test "json evidence escaping distinguishes invalid bytes from unicode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+
+    try util.appendJsonEvidenceString(&buf, a, "lorelog/\xff.md");
+    try std.testing.expectEqualStrings("\"lorelog/\\udcff.md\"", buf.items);
+
+    buf.clearRetainingCapacity();
+    try util.appendJsonEvidenceString(&buf, a, "lorelog/\xc3\xbf.md");
+    try std.testing.expectEqualStrings("\"lorelog/\\u00ff.md\"", buf.items);
 }
 
 test "exception scope uses the originating record before path fallback" {

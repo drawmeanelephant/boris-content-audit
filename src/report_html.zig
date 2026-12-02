@@ -318,12 +318,19 @@ fn emitAlignment(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *c
     return try b.toOwnedSlice(gpa);
 }
 
+fn appendHtmlJsonEvidence(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(gpa);
+    try util.appendJsonEvidenceString(&json, gpa, s);
+    try util.appendHtmlEscaped(buf, gpa, json.items);
+}
+
 fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const EmitOptions) ![]u8 {
     var b: std.ArrayList(u8) = .empty;
     errdefer b.deinit(gpa);
     try pageHeader(&b, gpa, "exceptions.html", "Exceptions");
 
-    try b.appendSlice(gpa, "<section><table><caption>Exceptions</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Severity</th><th scope=\"col\">Record</th><th scope=\"col\">Detail</th></tr></thead><tbody>");
+    try b.appendSlice(gpa, "<section><table><caption>Exceptions</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Severity</th><th scope=\"col\">Record (JSON string)</th><th scope=\"col\">Detail (JSON string)</th></tr></thead><tbody>");
     for (audit.exceptions) |e| {
         if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
         try b.appendSlice(gpa, "<tr><td><code>");
@@ -331,9 +338,9 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
         try b.appendSlice(gpa, "</code></td><td>");
         try util.appendHtmlEscaped(&b, gpa, e.severity.jsonName());
         try b.appendSlice(gpa, "</td><td><code>");
-        try util.appendHtmlEscaped(&b, gpa, e.record_id);
+        try appendHtmlJsonEvidence(&b, gpa, e.record_id);
         try b.appendSlice(gpa, "</code></td><td>");
-        try util.appendHtmlEscaped(&b, gpa, e.detail);
+        try appendHtmlJsonEvidence(&b, gpa, e.detail);
         try b.appendSlice(gpa, "</td></tr>");
     }
     try b.appendSlice(gpa, "</tbody></table></section>");
