@@ -26,13 +26,14 @@
 
 const std = @import("std");
 const util = @import("util.zig");
+const identity = @import("identity.zig");
 
 pub const max_source_bytes: usize = 1_048_576; // 1 MiB, mirrors product bound
 pub const max_frontmatter_bytes: usize = 64 * 1024; // inside fences, excluding fence lines
 pub const max_frontmatter_fields: usize = 32; // non-blank field lines
 pub const max_title_bytes: usize = 512;
 pub const max_summary_bytes: usize = 1024;
-pub const max_entity_id_bytes: usize = 255;
+pub const max_entity_id_bytes = identity.max_entity_id_bytes;
 pub const max_tag_count: usize = 32;
 pub const max_tag_bytes: usize = 64;
 /// Must stay aligned with the product frontmatter contract's semantic
@@ -106,23 +107,6 @@ fn isFenceLine(line: []const u8) bool {
     if (line.len == 3 and util.eql(line, "---")) return true;
     if (line.len == 4 and util.eql(line[0..3], "---") and line[3] == '\r') return true;
     return false;
-}
-
-/// Entity id / parent shape rules (Boris identity-and-paths contract, pinned in README.md):
-/// never absolute, never `\`, never empty/`.`/`..` segments, and no
-/// URL-significant `#`, `?`, or `%`. Length is checked separately.
-fn validEntityIdShape(value: []const u8) bool {
-    if (value.len == 0 or value.len > max_entity_id_bytes) return false;
-    if (value[0] == '/') return false;
-    for (value) |c| {
-        if (c == '\\' or c == '#' or c == '?' or c == '%') return false;
-    }
-    var parts = std.mem.splitScalar(u8, value, '/');
-    while (parts.next()) |part| {
-        if (part.len == 0) return false;
-        if (util.eql(part, ".") or util.eql(part, "..")) return false;
-    }
-    return true;
 }
 
 fn isValidStatus(value: []const u8) bool {
@@ -309,13 +293,13 @@ pub fn parse(gpa: std.mem.Allocator, src: []const u8) error{OutOfMemory}!ParseRe
             }
 
             if (util.eql(key, "id")) {
-                if (!validEntityIdShape(value)) return .{ .err = .invalid_entity_id };
+                if (!identity.validateEntityId(value)) return .{ .err = .invalid_entity_id };
                 parsed.id = value;
             } else if (util.eql(key, "title")) {
                 if (value.len == 0 or value.len > max_title_bytes) return .{ .err = .{ .malformed_field = line } };
                 parsed.title = value;
             } else if (util.eql(key, "parent")) {
-                if (!validEntityIdShape(value)) return .{ .err = .invalid_entity_id };
+                if (!identity.validateEntityId(value)) return .{ .err = .invalid_entity_id };
                 parsed.parent = value;
             } else if (util.eql(key, "status")) {
                 if (!isValidStatus(value)) return .{ .err = .invalid_status };
@@ -596,6 +580,8 @@ test "conformance matrix: rejected forms" {
         .{ .src = "---\nid: a//b\n---\n", .tag = .invalid_entity_id },
         .{ .src = "---\nid: a#b\n---\n", .tag = .invalid_entity_id },
         .{ .src = "---\nid: a\\b\n---\n", .tag = .invalid_entity_id },
+        .{ .src = "---\nid: a b\n---\n", .tag = .invalid_entity_id },
+        .{ .src = "---\nid: a\u{00A0}b\n---\n", .tag = .invalid_entity_id },
         .{ .src = "---\nparent: guides/./intro\n---\n", .tag = .invalid_entity_id },
         // Empty value on a required scalar key
         .{ .src = "---\nid:\n---\n", .tag = .invalid_entity_id },

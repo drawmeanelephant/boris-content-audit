@@ -945,7 +945,7 @@ test "fail-on exit codes" {
     try std.testing.expectEqual(@as(u8, 0), c2);
 }
 
-test "no-id poetry, fence-at-eof, and trailing-slash out are safe" {
+test "path-derived poetry, fence-at-eof, and trailing-slash out are safe" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -970,10 +970,143 @@ test "no-id poetry, fence-at-eof, and trailing-slash out are safe" {
     const policy_path = try writePolicyJson(io, a, root, bare_policy);
     const out_dir = try std.fmt.allocPrint(a, "{s}/out/", .{root}); // trailing slash
     const code = try runAudit(io, a, root, policy_path, out_dir, null, &.{});
-    try std.testing.expectEqual(@as(u8, 1), code); // missing_id record -> structural
-    // The report tree must exist despite the trailing-slash --out.
+    try std.testing.expectEqual(@as(u8, 0), code);
+    // The report tree must exist despite the trailing-slash --out, and the
+    // no-id record must carry its path-derived canonical identity.
     const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}report.json", .{out_dir}), a);
-    try std.testing.expect(std.mem.indexOf(u8, json_bytes, "malformed_records") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_bytes, "\"id\": \"haikus/hai-noid\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_bytes, "missing_id") == null);
+}
+
+test "path-derived identity, explicit override, duplicates, and changelog dates" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "identity-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/path-derived.md", .data = "# Path derived\n" },
+        .{ .path = "lorelog/explicit.md", .data = "---\nid: lorelog/EXPLICIT-OVERRIDE\n---\n# Explicit\n" },
+        .{ .path = "changelog/2026-04-22-init.md", .data = "# Init\n" },
+        .{ .path = "haikus/hai-100.md", .data = "# Path haiku\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/override-collider.md", .data = "---\nid: haikus/hai-100\n---\n# Override collider\n" },
+    });
+
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    const policy = try policy_mod.parse(a, bare_policy);
+    const audit = try audit_mod.run(io, a, root_dir, .{
+        .root_dir = root,
+        .content_root = "content",
+        .out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root}),
+        .content_root_abs = content,
+        .policy = policy,
+        .policy_digest = try util.sha256Hex(a, bare_policy),
+    });
+
+    var saw_path_derived = false;
+    var saw_explicit = false;
+    var saw_changelog = false;
+    var saw_path_haiku = false;
+    for (audit.records) |rec| {
+        if (util.eql(rec.source_path, "lorelog/path-derived.md")) {
+            saw_path_derived = true;
+            try std.testing.expectEqualStrings("lorelog/path-derived", rec.id.?);
+            try std.testing.expect(rec.malformed_reason == null);
+        } else if (util.eql(rec.source_path, "lorelog/explicit.md")) {
+            saw_explicit = true;
+            try std.testing.expectEqualStrings("lorelog/EXPLICIT-OVERRIDE", rec.id.?);
+            try std.testing.expect(rec.malformed_reason == null);
+        } else if (util.eql(rec.source_path, "changelog/2026-04-22-init.md")) {
+            saw_changelog = true;
+            try std.testing.expectEqualStrings("changelog/2026-04-22-init", rec.id.?);
+            try std.testing.expect(rec.malformed_reason == null);
+        } else if (util.eql(rec.source_path, "haikus/hai-100.md")) {
+            saw_path_haiku = true;
+            try std.testing.expectEqualStrings("haikus/hai-100", rec.id.?);
+            try std.testing.expect(rec.malformed_reason == null);
+        }
+    }
+    try std.testing.expect(saw_path_derived);
+    try std.testing.expect(saw_explicit);
+    try std.testing.expect(saw_changelog);
+    try std.testing.expect(saw_path_haiku);
+
+    var duplicate_count: usize = 0;
+    for (audit.exceptions) |e| {
+        try std.testing.expectEqualStrings("duplicate_id", e.kind);
+        try std.testing.expectEqualStrings("haikus/hai-100", e.record_id);
+        try std.testing.expect(std.mem.indexOf(u8, e.detail, "missing_id") == null);
+        duplicate_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), duplicate_count);
+}
+
+test "invalid explicit ids and invalid source paths remain malformed" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "invalid-identity-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/bad-explicit.md", .data = "---\nid: lorelog/bad id\n---\n# Bad explicit\n" },
+        .{ .path = "lorelog/bad path.md", .data = "# Bad path\n" },
+    });
+
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    const policy = try policy_mod.parse(a, bare_policy);
+    const audit = try audit_mod.run(io, a, root_dir, .{
+        .root_dir = root,
+        .content_root = "content",
+        .out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root}),
+        .content_root_abs = content,
+        .policy = policy,
+        .policy_digest = try util.sha256Hex(a, bare_policy),
+    });
+
+    var saw_bad_explicit = false;
+    var saw_bad_path = false;
+    for (audit.records) |rec| {
+        if (util.eql(rec.source_path, "lorelog/bad-explicit.md")) {
+            saw_bad_explicit = true;
+            try std.testing.expectEqualStrings("lorelog/bad-explicit", rec.id.?);
+            try std.testing.expect(rec.malformed_reason.? == .malformed_field);
+        } else if (util.eql(rec.source_path, "lorelog/bad path.md")) {
+            saw_bad_path = true;
+            try std.testing.expect(rec.id == null);
+            try std.testing.expect(rec.malformed_reason.? == .invalid_path);
+        }
+    }
+    try std.testing.expect(saw_bad_explicit);
+    try std.testing.expect(saw_bad_path);
+
+    var saw_invalid_path = false;
+    var saw_malformed_field = false;
+    for (audit.exceptions) |e| {
+        try std.testing.expectEqualStrings("malformed_record", e.kind);
+        try std.testing.expect(std.mem.indexOf(u8, e.detail, "missing_id") == null);
+        if (std.mem.indexOf(u8, e.detail, "invalid_path") != null) saw_invalid_path = true;
+        if (std.mem.indexOf(u8, e.detail, "malformed_field") != null) saw_malformed_field = true;
+    }
+    try std.testing.expect(saw_invalid_path);
+    try std.testing.expect(saw_malformed_field);
 }
 
 test "oversized source file is classified oversized and not analyzed" {

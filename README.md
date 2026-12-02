@@ -163,10 +163,14 @@ Field semantics:
 
 ## Identity and mapping
 
-One canonical index is built keyed by exact frontmatter `id`. Never used:
-substring filename matching, punctuation-stripped fuzzy matching,
-case-insensitive path aliasing, title similarity, numeric-prefix guessing, or
-reverse relationships invented by the audit.
+One canonical index is built keyed by canonical entity id. An explicit
+frontmatter `id` is an override; when it is absent, the id is derived from the
+content-root-relative source path using the pinned Boris rule (exactly one
+selected page extension removed, case preserved). Invalid explicit ids,
+invalid source paths, and duplicate canonical ids produce structural identity
+diagnostics. Never used: substring filename matching, punctuation-stripped fuzzy
+matching, case-insensitive path aliasing, title similarity, numeric-prefix
+guessing, or reverse relationships invented by the audit.
 
 Poetry ownership is resolved only from explicit current-Boris graph evidence,
 in this precedence order:

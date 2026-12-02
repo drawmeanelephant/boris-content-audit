@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const util = @import("util.zig");
+const identity = @import("identity.zig");
 const frontmatter = @import("frontmatter.zig");
 const policy_mod = @import("policy.zig");
 const verse = @import("verse.zig");
@@ -52,7 +53,7 @@ pub const MalformedReason = enum {
     unclosed_frontmatter,
     malformed_field,
     duplicate_key,
-    missing_id,
+    invalid_path,
     invalid_status,
 
     pub fn jsonName(self: MalformedReason) []const u8 {
@@ -63,7 +64,7 @@ pub const MalformedReason = enum {
             .unclosed_frontmatter => "unclosed_frontmatter",
             .malformed_field => "malformed_field",
             .duplicate_key => "duplicate_key",
-            .missing_id => "missing_id",
+            .invalid_path => "invalid_path",
             .invalid_status => "invalid_status",
         };
     }
@@ -509,7 +510,13 @@ fn appendRecord(
         .source_path = rel,
     };
 
-    if (oversized) {
+    rec.id = identity.canonicalEntityId(gpa, rel) catch |err| blk: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        rec.malformed_reason = .invalid_path;
+        break :blk null;
+    };
+
+    if (oversized and rec.malformed_reason == null) {
         rec.malformed_reason = .oversized;
     }
 
@@ -522,10 +529,7 @@ fn appendRecord(
             rec.tags = p.tags;
             rec.relations = p.relations;
             rec.unknown_keys = p.unknown_keys;
-            rec.id = p.id;
-            if (rec.id == null) {
-                rec.malformed_reason = .missing_id;
-            }
+            if (p.id) |explicit_id| rec.id = explicit_id;
             // Verse analysis for poetry-collection records.
             if (audit.policy.poetryTypeOfCollection(collection)) |ptype| {
                 rec.kind = .poetry;
@@ -563,18 +567,19 @@ fn appendRecord(
             }
         },
         .err => |issue| {
-            rec.malformed_reason = switch (issue) {
-                .invalid_utf8 => .invalid_utf8,
-                .bom_rejected => .bom_rejected,
-                .oversized => .oversized,
-                .frontmatter_too_large => .oversized,
-                .unclosed_frontmatter => .unclosed_frontmatter,
-                .malformed_field => .malformed_field,
-                .duplicate_key => .duplicate_key,
-                .invalid_status => .invalid_status,
-                .too_many_fields, .too_many_tags, .tag_too_long, .summary_too_long, .invalid_entity_id, .unsupported_form => .malformed_field,
-            };
-            rec.id = null;
+            if (rec.malformed_reason == null) {
+                rec.malformed_reason = switch (issue) {
+                    .invalid_utf8 => .invalid_utf8,
+                    .bom_rejected => .bom_rejected,
+                    .oversized => .oversized,
+                    .frontmatter_too_large => .oversized,
+                    .unclosed_frontmatter => .unclosed_frontmatter,
+                    .malformed_field => .malformed_field,
+                    .duplicate_key => .duplicate_key,
+                    .invalid_status => .invalid_status,
+                    .too_many_fields, .too_many_tags, .tag_too_long, .summary_too_long, .invalid_entity_id, .unsupported_form => .malformed_field,
+                };
+            }
         },
     }
 
@@ -596,7 +601,7 @@ fn recordLess(_: void, a: Record, b: Record) bool {
 }
 
 fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
-    // Sort records by canonical id (missing-id records sort first deterministically).
+    // Sort records by canonical id (records without a valid identity sort first deterministically).
     std.mem.sort(Record, audit.records, {}, recordLess);
 
     audit.index = try buildIndex(gpa, audit.records);
@@ -623,7 +628,7 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
     }
 
     // Malformed records are structural failures (malformed frontmatter,
-    // invalid UTF-8, missing identity, oversized files).
+    // invalid UTF-8, invalid identity paths, oversized files).
     for (audit.records) |*rec| {
         if (rec.malformed_reason) |reason| {
             try addException(audit, gpa, .{
