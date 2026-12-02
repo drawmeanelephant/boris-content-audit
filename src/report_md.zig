@@ -282,7 +282,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     var exceptions_found = false;
     for (audit.exceptions) |e| {
         if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
-        if (!exceptions_found) try b.appendSlice(gpa, "Record IDs and details are JSON string literals so whitespace and control characters remain reversible.\n\n");
+        if (!exceptions_found) try b.appendSlice(gpa, "Record IDs and details are ASCII-only JSON string literals so whitespace, Unicode, and control characters remain reversible.\n\n");
         exceptions_found = true;
         try b.appendSlice(gpa, "### ");
         try util.appendMarkdownInlineCode(&b, gpa, e.kind);
@@ -347,10 +347,72 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     return try b.toOwnedSlice(gpa);
 }
 
+fn appendAsciiJsonString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(gpa, '"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        switch (c) {
+            '"' => {
+                try buf.appendSlice(gpa, "\\\"");
+                i += 1;
+                continue;
+            },
+            '\\' => {
+                try buf.appendSlice(gpa, "\\\\");
+                i += 1;
+                continue;
+            },
+            '\n' => {
+                try buf.appendSlice(gpa, "\\n");
+                i += 1;
+                continue;
+            },
+            '\r' => {
+                try buf.appendSlice(gpa, "\\r");
+                i += 1;
+                continue;
+            },
+            '\t' => {
+                try buf.appendSlice(gpa, "\\t");
+                i += 1;
+                continue;
+            },
+            else => {},
+        }
+        if (c < 0x20) {
+            try buf.print(gpa, "\\u{x:0>4}", .{c});
+            i += 1;
+        } else if (c < 0x80) {
+            try buf.append(gpa, c);
+            i += 1;
+        } else {
+            var len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            var cp: u21 = c;
+            var valid = false;
+            if (i + len <= s.len) {
+                if (std.unicode.utf8Decode(s[i .. i + len])) |decoded| {
+                    cp = decoded;
+                    valid = true;
+                } else |_| {}
+            }
+            if (!valid) len = 1;
+            if (cp <= 0xffff) {
+                try buf.print(gpa, "\\u{x:0>4}", .{cp});
+            } else {
+                const shifted = cp - 0x10000;
+                try buf.print(gpa, "\\u{x:0>4}\\u{x:0>4}", .{ 0xd800 + (shifted >> 10), 0xdc00 + (shifted & 0x3ff) });
+            }
+            i += len;
+        }
+    }
+    try buf.append(gpa, '"');
+}
+
 fn appendJsonEvidenceBlock(b: *std.ArrayList(u8), gpa: std.mem.Allocator, label: []const u8, value: []const u8) !void {
     var json: std.ArrayList(u8) = .empty;
     defer json.deinit(gpa);
-    try util.appendJsonString(&json, gpa, value);
+    try appendAsciiJsonString(&json, gpa, value);
 
     var max_run: usize = 0;
     var cur: usize = 0;

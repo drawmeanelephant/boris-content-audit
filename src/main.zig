@@ -1183,6 +1183,35 @@ test "unresolved exact mapping target does not scope by path prefix" {
     try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_policy_target"));
 }
 
+test "markdown exception evidence ascii escapes unicode" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "unicode-evidence-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/cafe\u0301": "lorelog/LLG-100", "haikus/caf\u00e9": "lorelog/LLG-100"}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
+    try std.testing.expectEqual(@as(usize, 2), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+    const md_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_all}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/cafe\\u0301\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/caf\\u00e9\"") != null);
+}
+
 test "absent exact mapping keys do not scope by key path prefix" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
