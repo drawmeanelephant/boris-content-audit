@@ -418,7 +418,7 @@ fn countFindings(audit: *const audit_mod.Audit, collections: []const []const u8)
     // selected source collections plus their mapped poetry (never a physical
     // poetry-collection filter).
     for (audit.exceptions) |e| {
-        if (!audit_mod.recordIdInScope(audit, e.record_id, collections)) continue;
+        if (!audit_mod.exceptionInScope(audit, &e, collections)) continue;
         f.exceptions += 1;
         if (e.severity != .structural) continue;
         f.structural += 1;
@@ -1457,6 +1457,249 @@ test "duplicate source ids do not validate multiple coverage owners" {
             }
         }
     }
+}
+
+fn scanExceptionTotal(io: std.Io, a: std.mem.Allocator, out_dir: []const u8) !usize {
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_dir}), a);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    return parsed.value.object.get("exceptions").?.array.items.len;
+}
+
+fn runParsedAudit(io: std.Io, a: std.mem.Allocator, root: []const u8, policy_json: []const u8) !audit_mod.Audit {
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    const policy = try policy_mod.parse(a, policy_json);
+    return audit_mod.run(io, a, root_dir, .{
+        .root_dir = root,
+        .content_root = "content",
+        .out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root}),
+        .content_root_abs = content,
+        .policy = policy,
+        .policy_digest = try util.sha256Hex(a, policy_json),
+    });
+}
+
+fn alignmentForPath(audit: *const audit_mod.Audit, source_path: []const u8) ?audit_mod.AlignmentStatus {
+    for (audit.records) |rec| {
+        if (util.eql(rec.source_path, source_path)) return rec.alignment;
+    }
+    return null;
+}
+
+fn coverageForPathType(audit: *const audit_mod.Audit, source_path: []const u8, type_name: []const u8) ?audit_mod.CoverageClass {
+    for (audit.records) |rec| {
+        if (!util.eql(rec.source_path, source_path)) continue;
+        for (rec.coverage_types, rec.coverage_classes) |t, cls| {
+            if (util.eql(t, type_name)) return cls;
+        }
+    }
+    return null;
+}
+
+test "record-authored exception scope survives canonical path collision" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "origin-scoped-malformed-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/Bad.md", .data = "---\nid: bad%value\n---\n# Bad\n" },
+        .{ .path = "other/OK.md", .data = "---\nid: lorelog/Bad.md\n---\n# OK\n" },
+    });
+    const policy_json = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"]}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {}}";
+    const policy_path = try writePolicyJson(io, a, root, policy_json);
+
+    const lorelog_out = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, lorelog_out, null, &.{"--collection=lorelog"}));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, lorelog_out, "malformed_record"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptionTotal(io, a, lorelog_out));
+
+    const other_out = try std.fmt.allocPrint(a, "{s}/out-other", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, other_out, null, &.{"--collection=other"}));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, other_out, "malformed_record"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptionTotal(io, a, other_out));
+}
+
+test "ambiguous poem identities never validate reverse relations or exact keys" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    const base_policy = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\", \"limerick\"]}, \"poetry_collections\": {\"haikus\": \"haiku\", \"limericks\": \"limerick\"}, \"exact_mappings\": {}}";
+    const exact_policy = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\", \"limerick\"]}, \"poetry_collections\": {\"haikus\": \"haiku\", \"limericks\": \"limerick\"}, \"exact_mappings\": {\"haikus/Poem\": \"lorelog/Src\"}}";
+    for (0..2) |variant| {
+        const root = try tmpPath(a, tmp, try std.fmt.allocPrint(a, "ambiguous-poem-key-{d}-root", .{variant}));
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+        const reverse = variant == 0;
+        try makeTree(io, a, content, &.{
+            .{ .path = "lorelog/Src.md", .data = if (reverse) "---\nrelations: [relates_to=haikus/Poem]\n---\n# Source\n" else "# Source\n" },
+            .{ .path = "haikus/Poem.md", .data = "# Haiku\n\none\ntwo\nthree\n" },
+            .{ .path = "limericks/Poem.md", .data = "---\nid: haikus/Poem\n---\n# Limerick\n\none\ntwo\nthree\nfour\nfive\n" },
+        });
+        var audit = try runParsedAudit(io, a, root, if (reverse) base_policy else exact_policy);
+        try std.testing.expectEqual(@as(usize, 1), countAuditExceptions(&audit, "duplicate_id"));
+        try std.testing.expect(countAuditExceptions(&audit, "ambiguous_mapping") >= 1);
+        try std.testing.expect(alignmentForPath(&audit, "haikus/Poem.md").? == .ambiguous);
+        try std.testing.expect(alignmentForPath(&audit, "limericks/Poem.md").? == .ambiguous);
+        try std.testing.expect(coverageForPathType(&audit, "lorelog/Src.md", "haiku").? == .ambiguous_mapping);
+        try std.testing.expect(coverageForPathType(&audit, "lorelog/Src.md", "limerick").? == .ambiguous_mapping);
+        for (audit.records) |rec| {
+            if (rec.kind == .source) {
+                for (rec.coverage_classes) |cls| try std.testing.expect(cls != .present_substantive);
+            }
+        }
+    }
+}
+
+test "ambiguous owner identities never validate parent relation or policy targets" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    const base_policy = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"]}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {}}";
+    const exact_policy = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"]}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {\"haikus/Poem\": \"lorelog/Source\"}}";
+    for (0..3) |variant| {
+        const root = try tmpPath(a, tmp, try std.fmt.allocPrint(a, "ambiguous-owner-{d}-root", .{variant}));
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+        const poem_data = switch (variant) {
+            0 => "---\nparent: lorelog/Source\n---\n# Haiku\n\none\ntwo\nthree\n",
+            1 => "---\nrelations: [relates_to=lorelog/Source]\n---\n# Haiku\n\none\ntwo\nthree\n",
+            else => "# Haiku\n\none\ntwo\nthree\n",
+        };
+        try makeTree(io, a, content, &.{
+            .{ .path = "lorelog/Source.md", .data = "# Source\n" },
+            .{ .path = "other/Shadow.md", .data = "---\nid: lorelog/Source\n---\n# Shadow\n" },
+            .{ .path = "haikus/Poem.md", .data = poem_data },
+        });
+        var audit = try runParsedAudit(io, a, root, if (variant == 2) exact_policy else base_policy);
+        try std.testing.expectEqual(@as(usize, 1), countAuditExceptions(&audit, "duplicate_id"));
+        try std.testing.expect(countAuditExceptions(&audit, "ambiguous_mapping") >= 1);
+        try std.testing.expect(alignmentForPath(&audit, "haikus/Poem.md").? == .ambiguous);
+        try std.testing.expect(coverageForPathType(&audit, "lorelog/Source.md", "haiku").? == .ambiguous_mapping);
+        try std.testing.expect(coverageForPathType(&audit, "lorelog/Source.md", "haiku").? != .present_substantive);
+    }
+}
+
+test "valid evidence maps without validating ambiguous claims to other sources" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "mixed-valid-ambiguous-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/Valid.md", .data = "# Valid\n" },
+        .{ .path = "lorelog/Other.md", .data = "---\nrelations: [relates_to=haikus/Poem]\n---\n# Other\n" },
+        .{ .path = "haikus/Poem.md", .data = "---\nparent: lorelog/Valid\n---\n# Haiku\n\none\ntwo\nthree\n" },
+        .{ .path = "limericks/Poem.md", .data = "---\nid: haikus/Poem\n---\n# Limerick\n\none\ntwo\nthree\nfour\nfive\n" },
+    });
+    const policy_json = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\", \"limerick\"]}, \"poetry_collections\": {\"haikus\": \"haiku\", \"limericks\": \"limerick\"}, \"exact_mappings\": {}}";
+    var audit = try runParsedAudit(io, a, root, policy_json);
+    try std.testing.expect(alignmentForPath(&audit, "haikus/Poem.md").? == .mapped);
+    try std.testing.expect(alignmentForPath(&audit, "limericks/Poem.md").? == .ambiguous);
+    try std.testing.expect(coverageForPathType(&audit, "lorelog/Valid.md", "haiku").? == .present_substantive);
+    try std.testing.expect(coverageForPathType(&audit, "lorelog/Other.md", "haiku").? == .ambiguous_mapping);
+    try std.testing.expect(coverageForPathType(&audit, "lorelog/Other.md", "limerick").? == .ambiguous_mapping);
+}
+
+test "filtered deltas suppress globally duplicated canonical identities" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "filtered-duplicate-delta-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/Source.md", .data = "# Source\n" },
+        .{ .path = "haikus/Poem.md", .data = "# Haiku\n\none\ntwo\nthree\n" },
+        .{ .path = "other/Dupe.md", .data = "---\nid: haikus/Poem\n---\n# Duplicate\n" },
+    });
+    const policy_json = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"]}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {\"haikus/Poem\": \"lorelog/Source\"}}";
+    const policy_path = try writePolicyJson(io, a, root, policy_json);
+    const baseline_out = try std.fmt.allocPrint(a, "{s}/out-baseline", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, baseline_out, null, &.{ "--collection=lorelog", "--fail-on=none" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, baseline_out, "duplicate_id"));
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/Poem.md", .{content}), .data = "# Haiku\n\none\ntwo\nthree\n\nfour\nfive\nsix\n" });
+    const current_out = try std.fmt.allocPrint(a, "{s}/out-current", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, current_out, try std.fmt.allocPrint(a, "{s}/report.json", .{baseline_out}), &.{ "--collection=lorelog", "--fail-on=none" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, current_out, "duplicate_id"));
+
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{current_out}), a);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    const changes = parsed.value.object.get("delta").?.object.get("changes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 0), changes.len);
+}
+
+test "duplicate participant scope does not leak record-authored dead references" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "duplicate-dead-reference-scope-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/First.md", .data = "---\nrelations: [relates_to=missing/Target]\n---\n# First\n" },
+        .{ .path = "other/Second.md", .data = "---\nid: lorelog/First\n---\n# Second\n" },
+    });
+    const policy_json = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"], \"other\": [\"haiku\"]}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {}}";
+    const policy_path = try writePolicyJson(io, a, root, policy_json);
+
+    const other_out = try std.fmt.allocPrint(a, "{s}/out-other", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, other_out, null, &.{"--collection=other"}));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, other_out, "duplicate_id"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, other_out, "dead_reference"));
+
+    const lorelog_out = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, lorelog_out, null, &.{"--collection=lorelog"}));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, lorelog_out, "duplicate_id"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, lorelog_out, "dead_reference"));
 }
 
 test "discovery skips reserved trees and non-regular files" {
