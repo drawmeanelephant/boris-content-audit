@@ -59,7 +59,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     } else {
         try b.appendSlice(gpa, "- Scope: `all` (whole tree; no collection filter).\n");
     }
-    try b.appendSlice(gpa, "- Display encoding: valid UTF-8 remains readable; invalid bytes appear as `\\udc80`–`\\udcff`, literal backslashes as `\\u005c`, and ASCII whitespace in machine identity values as `\\u0020`-style escapes so copying cannot collapse distinct identities.\n");
+    try b.appendSlice(gpa, "- Display encoding: machine identity values use reversible ASCII escape text. Printable ASCII except backslash remains readable; non-ASCII Unicode scalar values appear as `\\uXXXX` escapes (surrogate pairs outside the BMP), ASCII control/whitespace bytes and DEL as `\\u0000`-style escapes, invalid bytes as `\\udc80`–`\\udcff`, and literal backslashes as `\\u005c`, so rendering or copying cannot collapse distinct identities.\n");
     try b.appendSlice(gpa, "- This is **operational telemetry**. It is not publication output, does not\n  alter Boris graph semantics, never writes to the source content tree, and a\n  missing poem is not a compiler error.\n\n");
 
     var source_count: usize = 0;

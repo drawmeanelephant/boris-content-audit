@@ -157,12 +157,7 @@ pub fn appendJsonEvidenceString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator,
             } else {
                 len = 1;
             }
-            if (cp <= 0xffff) {
-                try buf.print(gpa, "\\u{x:0>4}", .{cp});
-            } else {
-                const shifted = cp - 0x10000;
-                try buf.print(gpa, "\\u{x:0>4}\\u{x:0>4}", .{ 0xd800 + (shifted >> 10), 0xdc00 + (shifted & 0x3ff) });
-            }
+            try appendUnicodeScalarEscape(buf, gpa, cp);
             i += len;
         }
     }
@@ -204,6 +199,18 @@ fn parseHex4(hex: []const u8) ?u21 {
 
 fn appendUnicodeEscape(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, cp: u21) !void {
     try buf.print(gpa, "\\u{x:0>4}", .{cp});
+}
+
+/// Append one Unicode scalar value as explicit ASCII escape text. Non-BMP
+/// scalar values use the JSON/JavaScript surrogate-pair spelling, while
+/// surrogateescape byte values (U+DC80 through U+DCFF) remain one escape.
+fn appendUnicodeScalarEscape(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, cp: u21) !void {
+    if (cp <= 0xffff) {
+        try appendUnicodeEscape(buf, gpa, cp);
+    } else {
+        const shifted = cp - 0x10000;
+        try buf.print(gpa, "\\u{x:0>4}\\u{x:0>4}", .{ 0xd800 + (shifted >> 10), 0xdc00 + (shifted & 0x3ff) });
+    }
 }
 
 /// Rewrite a schema-v1 JSON document so std.json can parse documented
@@ -391,11 +398,30 @@ test "identity display escaping is reversible for escapes whitespace and invalid
     defer buf.deinit(a);
 
     try appendMarkdownIdentityEscaped(&buf, a, "bad\xff literal\\udcff a  b \xc3\xbf");
-    try std.testing.expectEqualStrings("bad\\udcff\\u0020literal\\u005cudcff\\u0020a\\u0020\\u0020b\\u0020\xc3\xbf", buf.items);
+    try std.testing.expectEqualStrings("bad\\udcff\\u0020literal\\u005cudcff\\u0020a\\u0020\\u0020b\\u0020\\u00ff", buf.items);
 
     buf.clearRetainingCapacity();
     try appendHtmlIdentityEscaped(&buf, a, "bad\xff literal\\udcff a  b \xc3\xbf");
-    try std.testing.expectEqualStrings("bad\\udcff\\u0020literal\\u005cudcff\\u0020a\\u0020\\u0020b\\u0020\xc3\xbf", buf.items);
+    try std.testing.expectEqualStrings("bad\\udcff\\u0020literal\\u005cudcff\\u0020a\\u0020\\u0020b\\u0020\\u00ff", buf.items);
+}
+
+test "machine identity display escapes controls unicode and escape-shaped text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+
+    try appendUtf8Display(&buf, a, "a\x00b\x01c\x7fd");
+    try std.testing.expectEqualStrings("a\\u0000b\\u0001c\\u007fd", buf.items);
+
+    buf.clearRetainingCapacity();
+    try appendUtf8Display(&buf, a, "caf\xc3\xa9 cafe\xcc\x81 \xf0\x9f\x98\x80");
+    try std.testing.expectEqualStrings("caf\\u00e9 cafe\\u0301 \\ud83d\\ude00", buf.items);
+
+    buf.clearRetainingCapacity();
+    try appendUtf8Display(&buf, a, "literal\\u00ff");
+    try std.testing.expectEqualStrings("literal\\u005cu00ff", buf.items);
 }
 
 pub fn appendJsonBool(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, v: bool) !void {
@@ -446,44 +472,55 @@ fn isPlainShellWord(s: []const u8) bool {
     return true;
 }
 
-fn validUtf8SequenceLen(s: []const u8, i: usize) usize {
-    const c = s[i];
-    if (c < 0x80) return 1;
-    const len = std.unicode.utf8ByteSequenceLength(c) catch return 1;
-    if (len == 1 or i + len > s.len) return 1;
-    if (std.unicode.utf8Decode(s[i .. i + len])) |_| return len else |_| return 1;
-}
-
 fn appendInvalidByteDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, c: u8) !void {
     try buf.print(gpa, "\\u{x:0>4}", .{@as(u21, 0xdc00) + c});
 }
 
-fn appendIdentityWhitespaceDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, c: u8) !void {
+fn appendAsciiDisplayEscape(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, c: u8) !void {
     try buf.print(gpa, "\\u{x:0>4}", .{@as(u21, c)});
 }
 
-fn isIdentityEscapedWhitespace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+/// Bytes that cannot be emitted raw in a machine identity display without
+/// losing exactness: the escape introducer, every ASCII control byte, DEL,
+/// and whitespace (including space, which renderers may collapse or trim).
+fn isIdentityEscapedByte(c: u8) bool {
+    return c == '\\' or c == ' ' or c < 0x20 or c == 0x7f;
 }
 
-/// Append untrusted bytes as UTF-8 display text: valid UTF-8 remains
-/// byte-for-byte readable, while each invalid byte becomes the documented
+fn appendNonAsciiDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8, i: *usize, encode_scalars: bool) !void {
+    const c = s[i.*];
+    if (utf8SequenceAt(s, i.*)) |seq| {
+        if (encode_scalars) {
+            try appendUnicodeScalarEscape(buf, gpa, seq.cp);
+        } else {
+            try buf.appendSlice(gpa, s[i.* .. i.* + seq.len]);
+        }
+        i.* += seq.len;
+    } else {
+        try appendInvalidByteDisplay(buf, gpa, c);
+        i.* += 1;
+    }
+}
+
+/// Append untrusted bytes as ASCII-only reversible display text. Printable
+/// ASCII except backslash remains readable; ASCII control bytes and DEL are
+/// explicit `\u0000`-style escapes, valid non-ASCII UTF-8 is encoded by
+/// Unicode scalar value, and each invalid byte becomes the documented
 /// surrogateescape escape text `\udc80` through `\udcff`.
 pub fn appendUtf8Display(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
     var i: usize = 0;
     while (i < s.len) {
-        if (s[i] == '\\') {
-            try appendIdentityWhitespaceDisplay(buf, gpa, s[i]);
+        const c = s[i];
+        if (c < 0x80) {
+            if (c == '\\' or c < 0x20 or c == 0x7f) {
+                try appendAsciiDisplayEscape(buf, gpa, c);
+            } else {
+                try buf.append(gpa, c);
+            }
             i += 1;
             continue;
         }
-        const len = validUtf8SequenceLen(s, i);
-        if (len == 1 and s[i] >= 0x80) {
-            try appendInvalidByteDisplay(buf, gpa, s[i]);
-        } else {
-            try buf.appendSlice(gpa, s[i .. i + len]);
-        }
-        i += len;
+        try appendNonAsciiDisplay(buf, gpa, s, &i, true);
     }
 }
 
@@ -492,10 +529,8 @@ fn appendHtmlEscapedDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: 
     while (i < s.len) {
         const c = s[i];
         if (c < 0x80) {
-            if (identity_whitespace and c == '\\') {
-                try appendIdentityWhitespaceDisplay(buf, gpa, c);
-            } else if (identity_whitespace and isIdentityEscapedWhitespace(c)) {
-                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            if (identity_whitespace and isIdentityEscapedByte(c)) {
+                try appendAsciiDisplayEscape(buf, gpa, c);
             } else switch (c) {
                 '&' => try buf.appendSlice(gpa, "&amp;"),
                 '<' => try buf.appendSlice(gpa, "&lt;"),
@@ -507,13 +542,7 @@ fn appendHtmlEscapedDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: 
             i += 1;
             continue;
         }
-        const len = validUtf8SequenceLen(s, i);
-        if (len == 1) {
-            try appendInvalidByteDisplay(buf, gpa, c);
-        } else {
-            try buf.appendSlice(gpa, s[i .. i + len]);
-        }
-        i += len;
+        try appendNonAsciiDisplay(buf, gpa, s, &i, identity_whitespace);
     }
 }
 
@@ -535,10 +564,8 @@ fn appendMarkdownEscapedDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator,
     while (i < s.len) {
         const c = s[i];
         if (c < 0x80) {
-            if (identity_whitespace and c == '\\') {
-                try appendIdentityWhitespaceDisplay(buf, gpa, c);
-            } else if (identity_whitespace and isIdentityEscapedWhitespace(c)) {
-                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            if (identity_whitespace and isIdentityEscapedByte(c)) {
+                try appendAsciiDisplayEscape(buf, gpa, c);
             } else switch (c) {
                 '|', '`', '\\', '[', ']', '*', '~', '!', ':', '$' => {
                     try buf.append(gpa, '\\');
@@ -559,13 +586,7 @@ fn appendMarkdownEscapedDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocator,
             i += 1;
             continue;
         }
-        const len = validUtf8SequenceLen(s, i);
-        if (len == 1) {
-            try appendInvalidByteDisplay(buf, gpa, c);
-        } else {
-            try buf.appendSlice(gpa, s[i .. i + len]);
-        }
-        i += len;
+        try appendNonAsciiDisplay(buf, gpa, s, &i, identity_whitespace);
     }
 }
 
@@ -619,10 +640,8 @@ fn appendMarkdownInlineCodeDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocat
     while (i < s.len) {
         const c = s[i];
         if (c < 0x80) {
-            if (identity_whitespace and c == '\\') {
-                try appendIdentityWhitespaceDisplay(buf, gpa, c);
-            } else if (identity_whitespace and isIdentityEscapedWhitespace(c)) {
-                try appendIdentityWhitespaceDisplay(buf, gpa, c);
+            if (identity_whitespace and isIdentityEscapedByte(c)) {
+                try appendAsciiDisplayEscape(buf, gpa, c);
             } else if (c == '\n' or c == '\r') {
                 try buf.append(gpa, ' ');
             } else {
@@ -631,13 +650,7 @@ fn appendMarkdownInlineCodeDisplay(buf: *std.ArrayList(u8), gpa: std.mem.Allocat
             i += 1;
             continue;
         }
-        const len = validUtf8SequenceLen(s, i);
-        if (len == 1) {
-            try appendInvalidByteDisplay(buf, gpa, c);
-        } else {
-            try buf.appendSlice(gpa, s[i .. i + len]);
-        }
-        i += len;
+        try appendNonAsciiDisplay(buf, gpa, s, &i, identity_whitespace);
     }
     if (needs_pad) try buf.append(gpa, ' ');
     for (0..fence_len) |_| try buf.append(gpa, '`');

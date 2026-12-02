@@ -71,7 +71,7 @@ fn pageHeader(b: *std.ArrayList(u8), gpa: std.mem.Allocator, current: []const u8
 }
 
 fn pageFooter(b: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
-    try b.appendSlice(gpa, "</main><footer><p>Operational telemetry only. Not publication output. The audit never writes to the source content tree.</p><p>Machine identity display: valid UTF-8 remains readable; invalid bytes appear as <code>\\udc80</code>–<code>\\udcff</code>, literal backslashes as <code>\\u005c</code>, and ASCII whitespace as <code>\\u0020</code>-style escapes.</p></footer></body></html>");
+    try b.appendSlice(gpa, "</main><footer><p>Operational telemetry only. Not publication output. The audit never writes to the source content tree.</p><p>Machine identity display: non-ASCII Unicode scalar values appear as <code>\\uXXXX</code> escapes (surrogate pairs outside the BMP), ASCII control/whitespace bytes and DEL as <code>\\u0000</code>-style escapes, invalid bytes as <code>\\udc80</code>–<code>\\udcff</code>, and literal backslashes as <code>\\u005c</code>.</p></footer></body></html>");
 }
 
 pub fn emitAll(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const EmitOptions, site_dir: std.Io.Dir, io: std.Io) !void {

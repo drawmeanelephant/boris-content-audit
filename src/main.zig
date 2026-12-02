@@ -2482,6 +2482,72 @@ test "whitespace-distinct machine values use reversible rendered escapes" {
     try std.testing.expect(std.mem.indexOf(u8, html, "bad\\u0020\\u0020\\u0020x") != null);
 }
 
+test "control-byte machine identities remain distinct in markdown and html" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "identity-control-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/nul.md", .data = "---\nid: haikus/P\x00B\ntitle: Nul\n---\n# Nul\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/plain.md", .data = "---\nid: haikus/PB\ntitle: Plain\n---\n# Plain\n\none\ntwo\nthree\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--fail-on=none"}));
+
+    const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/P\\u0000B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/PB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/P\x00B") == null);
+
+    const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/alignment.html", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/P\\u0000B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/PB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/P\x00B") == null);
+}
+
+test "unicode normalization forms remain distinct in machine identity display" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "identity-normalization-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/nfd.md", .data = "---\nid: haikus/cafe\xcc\x81\ntitle: NFD\n---\n# NFD\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/nfc.md", .data = "---\nid: haikus/caf\xc3\xa9\ntitle: NFC\n---\n# NFC\n\none\ntwo\nthree\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--fail-on=none"}));
+
+    const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/cafe\\u0301") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/caf\\u00e9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/cafe\xcc\x81") == null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/caf\xc3\xa9") == null);
+
+    const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/alignment.html", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/cafe\\u0301") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/caf\\u00e9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/cafe\xcc\x81") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/caf\xc3\xa9") == null);
+}
+
 test "exception scope uses the originating record before path fallback" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
