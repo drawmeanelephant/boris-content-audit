@@ -1338,11 +1338,16 @@ fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []const [
 /// record to map back to, but the policy still declares which source
 /// collection owns the mapping.
 pub fn exceptionInScope(audit: *const Audit, e: *const Exception, filter: []const []const u8) bool {
-    if (recordIdInScope(audit, e.record_id, filter)) return true;
+    if (filter.len == 0) return true;
     if (e.scope_target) |target| {
-        if (exactMappingTargetInScope(audit, target, filter)) return true;
+        if (audit.index.get(e.record_id)) |hits| {
+            for (hits) |i| {
+                if (recordInScope(audit, &audit.records[i], filter)) return true;
+            }
+        }
+        return exactMappingTargetInScope(audit, target, filter);
     }
-    return false;
+    return recordIdInScope(audit, e.record_id, filter);
 }
 
 // ---------------------------------------------------------------------------

@@ -1183,6 +1183,44 @@ test "unresolved exact mapping target does not scope by path prefix" {
     try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_policy_target"));
 }
 
+test "absent exact mapping keys do not scope by key path prefix" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "stale-key-prefix-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+        .{ .path = "mascots/mas-100.md", .data = "---\nid: mascots/MAS-100\nparent: mascots\nstatus: published\n---\n# M\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"], "mascots": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"lorelog/GHOST": "lorelog/MISSING", "lorelog/GHOST-MAS": "mascots/MAS-100"}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
+    try std.testing.expectEqual(@as(usize, 2), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "missing_policy_target"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_policy_target"));
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--format=all", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_mascots, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "missing_policy_target"));
+}
+
 test "valid evidence plus one dead evidence target resolves owner and fails the structural gate" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
