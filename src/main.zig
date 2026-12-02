@@ -848,6 +848,68 @@ test "report v2 duplicate coverage exception carries structured participants" {
     try std.testing.expectEqualStrings("haikus/HAI-002", participants[2].object.get("id").?.string);
 }
 
+test "report v2 structural exceptions include duplicate paths targets and configured owners" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "v2-structural-participants-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-a.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# A\n" },
+        .{ .path = "lorelog/llg-b.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# B\n" },
+        .{ .path = "lorelog/llg-200.md", .data = "---\nid: lorelog/LLG-200\nparent: lorelog\nstatus: published\n---\n# 200\n" },
+        .{ .path = "haikus/hai-100.md", .data = "---\nid: haikus/HAI-100\nparent: lorelog/LLG-100\nstatus: published\n---\n# H\n\na\nb\nc\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/GHOST": "lorelog/LLG-200"}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--fail-on=none"}));
+
+    const v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out_dir}), a);
+    var v2 = try std.json.parseFromSlice(std.json.Value, a, v2_bytes, .{});
+    var duplicate_record: ?std.json.Value = null;
+    var ambiguous_parent: ?std.json.Value = null;
+    var stale_key: ?std.json.Value = null;
+    for (v2.value.object.get("exceptions").?.array.items) |e| {
+        const rule = e.object.get("rule_id").?.string;
+        const subject = e.object.get("subject").?.string;
+        if (util.eql(rule, "duplicate_id") and util.eql(subject, "lorelog/LLG-100")) duplicate_record = e;
+        if (util.eql(rule, "duplicate_id") and util.eql(subject, "haikus/HAI-100")) ambiguous_parent = e;
+        if (util.eql(rule, "stale_exact_mapping_key")) stale_key = e;
+    }
+
+    const duplicate_participants = duplicate_record.?.object.get("participants").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), duplicate_participants.len);
+    try std.testing.expectEqualStrings("path", duplicate_participants[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("lorelog/llg-a.md", duplicate_participants[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("path", duplicate_participants[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("lorelog/llg-b.md", duplicate_participants[1].object.get("id").?.string);
+
+    const parent_participants = ambiguous_parent.?.object.get("participants").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), parent_participants.len);
+    try std.testing.expectEqualStrings("poetry", parent_participants[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("haikus/HAI-100", parent_participants[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("target", parent_participants[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("lorelog/LLG-100", parent_participants[1].object.get("id").?.string);
+
+    const stale_participants = stale_key.?.object.get("participants").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), stale_participants.len);
+    try std.testing.expectEqualStrings("poetry", stale_participants[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("haikus/GHOST", stale_participants[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("owner", stale_participants[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("lorelog/LLG-200", stale_participants[1].object.get("id").?.string);
+}
+
 test "summary lists exactly the emitted report artifacts per format" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1080,6 +1142,88 @@ test "delta mode reports changes with policy identity check" {
     const out3 = try std.fmt.allocPrint(a, "{s}/out3", .{root});
     const code3 = try runAudit(io, a, root, other_policy, out3, prev_report, &.{});
     try std.testing.expectEqual(@as(u8, 4), code3);
+}
+
+test "schema v2 coverage deltas decode empty prior coverage and preserve schema v1 bytes" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const draft_golden = try output.readFileAlloc(io, std.Io.Dir.cwd(), "fixtures/v1-byte-compat/draft-report.json", a);
+    const publish_delta_golden = try output.readFileAlloc(io, std.Io.Dir.cwd(), "fixtures/v1-byte-compat/publish-delta-report.json", a);
+    const published_golden = try output.readFileAlloc(io, std.Io.Dir.cwd(), "fixtures/v1-byte-compat/published-report.json", a);
+    const unpublish_delta_golden = try output.readFileAlloc(io, std.Io.Dir.cwd(), "fixtures/v1-byte-compat/unpublish-delta-report.json", a);
+    const status_policy = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"excluded_statuses\":[\"draft\"],\"exact_mappings\":{}}\n";
+    const haiku_data = "---\nid: haikus/HAI-100\nparent: lorelog/LLG-100\nstatus: published\n---\n# H\n\none\ntwo\nthree\n";
+
+    const Case = struct {
+        name: []const u8,
+        initial_status: []const u8,
+        final_status: []const u8,
+        initial_golden: []const u8,
+        delta_golden: []const u8,
+        from_len: usize,
+        to_len: usize,
+    };
+    const cases = [_]Case{
+        .{ .name = "publish", .initial_status = "draft", .final_status = "published", .initial_golden = draft_golden, .delta_golden = publish_delta_golden, .from_len = 0, .to_len = 1 },
+        .{ .name = "unpublish", .initial_status = "published", .final_status = "draft", .initial_golden = published_golden, .delta_golden = unpublish_delta_golden, .from_len = 1, .to_len = 0 },
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    for (cases) |case| {
+        const suffix = try std.fmt.allocPrint(a, "{s}-status-root", .{case.name});
+        const root = try tmpPath(a, tmp, suffix);
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+        const initial_source = try std.fmt.allocPrint(a, "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: {s}\n---\n# 100\n", .{case.initial_status});
+        try makeTree(io, a, content, &.{
+            .{ .path = "lorelog/llg-100.md", .data = initial_source },
+            .{ .path = "haikus/hai-100.md", .data = haiku_data },
+        });
+        const policy_path = try writePolicyJson(io, a, root, status_policy);
+        const out1 = try std.fmt.allocPrint(a, "{s}/out1", .{root});
+        const out2 = try std.fmt.allocPrint(a, "{s}/out2", .{root});
+
+        try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out1, null, &.{"--format=json"}));
+        const initial_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out1}), a);
+        try std.testing.expectEqualStrings(case.initial_golden, initial_bytes);
+
+        const final_source = try std.fmt.allocPrint(a, "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: {s}\n---\n# 100\n", .{case.final_status});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/lorelog/llg-100.md", .{content}), .data = final_source });
+        const previous_report = try std.fmt.allocPrint(a, "{s}/report.json", .{out1});
+        try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out2, previous_report, &.{"--format=json"}));
+
+        const delta_v1_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out2}), a);
+        try std.testing.expectEqualStrings(case.delta_golden, delta_v1_bytes);
+
+        const v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out2}), a);
+        var v2 = try std.json.parseFromSlice(std.json.Value, a, v2_bytes, .{});
+        const changes = v2.value.object.get("delta").?.object.get("changes").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), changes.len);
+        const change = changes[0].object;
+        try std.testing.expectEqualStrings("coverage_changed", change.get("kind").?.string);
+        try std.testing.expect(change.get("from") == null);
+        try std.testing.expect(change.get("to") == null);
+        const from_rows = change.get("from_coverage").?.array.items;
+        const to_rows = change.get("to_coverage").?.array.items;
+        try std.testing.expectEqual(case.from_len, from_rows.len);
+        try std.testing.expectEqual(case.to_len, to_rows.len);
+        if (from_rows.len == 1) {
+            try std.testing.expectEqualStrings("haiku", from_rows[0].object.get("type").?.string);
+            try std.testing.expectEqualStrings("present_substantive", from_rows[0].object.get("state").?.string);
+        }
+        if (to_rows.len == 1) {
+            try std.testing.expectEqualStrings("haiku", to_rows[0].object.get("type").?.string);
+            try std.testing.expectEqualStrings("present_substantive", to_rows[0].object.get("state").?.string);
+        }
+    }
 }
 
 test "fail-on exit codes" {

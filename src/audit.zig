@@ -641,11 +641,13 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
     for (audit.records, 0..) |rec, i| {
         const id = rec.id orelse continue;
         if (seen.contains(id)) {
+            const first_path = audit.records[first_indexes.get(id).?].source_path;
             try addException(audit, gpa, .{
                 .kind = "duplicate_id",
                 .severity = .structural,
                 .record_id = id,
-                .detail = try std.fmt.allocPrint(gpa, "canonical id '{s}' appears more than once (paths include '{s}')", .{ id, audit.records[first_indexes.get(id).?].source_path }),
+                .detail = try std.fmt.allocPrint(gpa, "canonical id '{s}' appears more than once (paths include '{s}')", .{ id, first_path }),
+                .participants = try dupeParticipants(gpa, &.{ .{ .role = "path", .id = first_path }, .{ .role = "path", .id = rec.source_path } }),
             });
         } else {
             try seen.put(gpa, id, {});
@@ -730,6 +732,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = "policy exact_mappings key names a poetry id that does not exist in the canonical index",
+                .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = poetry_key }, .{ .role = "owner", .id = owner } }),
             });
         } else {
             var is_poetry = false;
@@ -742,6 +745,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = "policy exact_mappings key does not resolve to a poetry record",
+                    .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = poetry_key }, .{ .role = "owner", .id = owner } }),
                 });
             }
         }
@@ -869,6 +873,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                             .severity = .structural,
                             .record_id = id,
                             .detail = "parent resolves to multiple source records with the same canonical id",
+                            .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = id }, .{ .role = "target", .id = parent_id } }),
                         });
                     } else {
                         // Existing target that is not a source record: an
@@ -1207,6 +1212,7 @@ fn coverageStatesForRecord(gpa: std.mem.Allocator, rec: *const Record) ![]const 
 /// type itself contains a comma or colon.
 fn parseCoverageSummaryForTypes(gpa: std.mem.Allocator, summary: []const u8, types: []const []const u8) !?[]const CoverageState {
     var states: std.ArrayList(CoverageState) = .empty;
+    if (summary.len == 0) return try states.toOwnedSlice(gpa);
     var pos: usize = 0;
     for (types) |type_name| {
         if (!std.mem.startsWith(u8, summary[pos..], type_name)) return null;
@@ -1472,16 +1478,17 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
         else => return error.MalformedPreviousReport,
     } else return error.MalformedPreviousReport;
 
-    var prev_map: std.StringHashMapUnmanaged(struct { coverage: []const u8, verse: usize, alignment: []const u8, placeholder: usize, substantive: usize }) = .{};
+    var prev_map: std.StringHashMapUnmanaged(struct { coverage: []const u8, collection: []const u8, verse: usize, alignment: []const u8, placeholder: usize, substantive: usize }) = .{};
     defer prev_map.deinit(gpa);
     for (prev_records) |rv| {
         const id = jsonGetString(rv, "id") orelse continue;
         const cov = jsonGetString(rv, "coverage") orelse "";
+        const collection = jsonGetString(rv, "collection") orelse "";
         const align_status = jsonGetString(rv, "alignment") orelse "";
         const verse_n = jsonGetInteger(rv, "verse_units") orelse 0;
         const ph = jsonGetInteger(rv, "placeholder_units") orelse 0;
         const sub = jsonGetInteger(rv, "substantive_units") orelse 0;
-        try prev_map.put(gpa, id, .{ .coverage = cov, .verse = verse_n, .alignment = align_status, .placeholder = ph, .substantive = sub });
+        try prev_map.put(gpa, id, .{ .coverage = cov, .collection = collection, .verse = verse_n, .alignment = align_status, .placeholder = ph, .substantive = sub });
     }
 
     var changes: std.ArrayList(DeltaChange) = .empty;
@@ -1500,12 +1507,13 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
             if (rec.kind == .source) {
                 const cur = try coverageSummary(gpa, &rec);
                 if (!util.eql(p.coverage, cur)) {
+                    const prior_types = audit.policy.expectedTypesForCollection(p.collection) orelse &.{};
                     try changes.append(gpa, .{
                         .kind = "coverage_changed",
                         .record_id = id,
                         .from = p.coverage,
                         .to = cur,
-                        .coverage_from = try parseCoverageSummaryForTypes(gpa, p.coverage, rec.coverage_types),
+                        .coverage_from = try parseCoverageSummaryForTypes(gpa, p.coverage, prior_types),
                         .coverage_to = try coverageStatesForRecord(gpa, &rec),
                     });
                 }
