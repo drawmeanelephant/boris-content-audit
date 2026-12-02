@@ -152,6 +152,7 @@ pub const Exception = struct {
     record_id: []const u8,
     detail: []const u8,
     scope_target: ?[]const u8 = null,
+    scope_collection: ?[]const u8 = null,
     origin_path: ?[]const u8 = null,
 };
 
@@ -466,6 +467,7 @@ pub fn run(
                 .kind = "collection_role_overlap",
                 .severity = .structural,
                 .record_id = pc.key_ptr.*,
+                .scope_collection = pc.key_ptr.*,
                 .detail = "collection is listed in both eligible_collections and poetry_collections",
             });
         }
@@ -1365,6 +1367,9 @@ pub fn exceptionInScope(audit: *const Audit, e: *const Exception, filter: []cons
             }
         }
         return exactMappingTargetInScope(audit, target, filter);
+    }
+    if (e.scope_collection) |collection| {
+        return physicalInScope(collection, filter);
     }
     if (e.origin_path) |path| {
         for (audit.records) |*rec| {
