@@ -1032,6 +1032,88 @@ fn scanExceptions(io: std.Io, a: std.mem.Allocator, out_dir: []const u8, kind: [
     return count;
 }
 
+fn markdownRenderedTextForTest(a: std.mem.Allocator, escaped: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < escaped.len) {
+        const c = escaped[i];
+        if (std.mem.startsWith(u8, escaped[i..], "&amp;")) {
+            try out.append(a, '&');
+            i += "&amp;".len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, escaped[i..], "&lt;")) {
+            try out.append(a, '<');
+            i += "&lt;".len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, escaped[i..], "&gt;")) {
+            try out.append(a, '>');
+            i += "&gt;".len;
+            continue;
+        }
+        if (c == '\\' and i + 1 < escaped.len) {
+            const next = escaped[i + 1];
+            const punctuation = (next >= '!' and next <= '/') or (next >= ':' and next <= '@') or (next >= '[' and next <= '`') or (next >= '{' and next <= '~');
+            if (punctuation) {
+                try out.append(a, next);
+                i += 2;
+                continue;
+            }
+        }
+        try out.append(a, c);
+        i += 1;
+    }
+    return out.items;
+}
+
+fn markdownExceptionCellsForTest(a: std.mem.Allocator, md: []const u8, kind: []const u8) ![][]const u8 {
+    var lines = std.mem.splitScalar(u8, md, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "| ")) continue;
+        if (std.mem.indexOf(u8, line, kind) == null) continue;
+
+        var cells: std.ArrayList([]const u8) = .empty;
+        var cell: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < line.len) {
+            const c = line[i];
+            if (c == '\\' and i + 1 < line.len) {
+                try cell.append(a, c);
+                try cell.append(a, line[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (c == '|') {
+                try cells.append(a, try a.dupe(u8, util.trim(cell.items)));
+                cell.clearRetainingCapacity();
+            } else {
+                try cell.append(a, c);
+            }
+            i += 1;
+        }
+        try cells.append(a, try a.dupe(u8, util.trim(cell.items)));
+        return cells.items;
+    }
+    return error.MissingMarkdownExceptionRow;
+}
+
+fn expectMarkdownExceptionMatchesJson(io: std.Io, a: std.mem.Allocator, out_dir: []const u8, md: []const u8, kind: []const u8) !void {
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_dir}), a);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    const exceptions = parsed.value.object.get("exceptions").?.array.items;
+    for (exceptions) |e| {
+        if (!util.eql(e.object.get("kind").?.string, kind)) continue;
+        const cells = try markdownExceptionCellsForTest(a, md, kind);
+        try std.testing.expect(cells.len >= 5);
+        try std.testing.expectEqualStrings(kind, try markdownRenderedTextForTest(a, cells[1]));
+        try std.testing.expectEqualStrings(e.object.get("record_id").?.string, try markdownRenderedTextForTest(a, cells[3]));
+        try std.testing.expectEqualStrings(e.object.get("detail").?.string, try markdownRenderedTextForTest(a, cells[4]));
+        return;
+    }
+    return error.MissingJsonException;
+}
+
 test "stale mapping key and non-source mapping target are structural" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1134,7 +1216,7 @@ test "unresolved exact mapping target does not scope by path prefix" {
         .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
     });
     const policy =
-        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/HAI-[GHOST](notes)": "lorelog/[MISSING](notes)"}}
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/HAI-[GHOST](notes):smile:$x^2$": "lorelog/[MISSING](notes):smile:$x^2$"}}
     ;
     const policy_path = try writePolicyJson(io, a, root, policy);
 
@@ -1143,8 +1225,10 @@ test "unresolved exact mapping target does not scope by path prefix" {
     try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
     try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "missing_policy_target"));
     const md_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_all}), a);
-    try std.testing.expect(std.mem.indexOf(u8, md_all, "haikus/HAI-\\[GHOST\\](notes)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, md_all, "lorelog/\\[MISSING\\](notes)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "haikus/HAI-\\[GHOST\\](notes)\\:smile\\:\\$x^2\\$") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "lorelog/\\[MISSING\\](notes)\\:smile\\:\\$x^2\\$") != null);
+    try expectMarkdownExceptionMatchesJson(io, a, out_all, md_all, "stale_exact_mapping_key");
+    try expectMarkdownExceptionMatchesJson(io, a, out_all, md_all, "missing_policy_target");
 
     const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
     try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));

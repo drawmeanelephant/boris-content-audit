@@ -129,11 +129,12 @@ pub fn appendHtmlEscaped(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []c
 
 /// Escape untrusted text for Markdown table cells and plain prose.
 /// Neutralizes `|` (column breakout), inline code, links/images, emphasis,
-/// strikethrough, `\` (escape prefix), line breaks (row breakout), and HTML
-/// (`<`, `>`, `&`) which GitHub renders inside Markdown (including tables).
+/// strikethrough, emoji aliases, math spans, `\` (escape prefix), line breaks
+/// (row breakout), and HTML (`<`, `>`, `&`) which GitHub renders inside
+/// Markdown (including tables).
 pub fn appendMarkdownEscaped(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
     for (s, 0..) |c, i| switch (c) {
-        '|', '`', '\\', '[', ']', '*', '~', '!' => {
+        '|', '`', '\\', '[', ']', '*', '~', '!', ':', '$' => {
             try buf.append(gpa, '\\');
             try buf.append(gpa, c);
         },
@@ -158,8 +159,8 @@ test "markdown escaping neutralizes inline syntax" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
 
-    try appendMarkdownEscaped(&buf, a, "haikus/HAI-[GHOST](notes) *em* _em_ `code` ~strike~ ![img](x) stale_exact_mapping_key");
-    try std.testing.expectEqualStrings("haikus/HAI-\\[GHOST\\](notes) \\*em\\* \\_em\\_ \\`code\\` \\~strike\\~ \\!\\[img\\](x) stale_exact_mapping_key", buf.items);
+    try appendMarkdownEscaped(&buf, a, "haikus/HAI-[GHOST](notes) *em* _em_ `code` ~strike~ ![img](x) :smile: $x^2$ stale_exact_mapping_key");
+    try std.testing.expectEqualStrings("haikus/HAI-\\[GHOST\\](notes) \\*em\\* \\_em\\_ \\`code\\` \\~strike\\~ \\!\\[img\\](x) \\:smile\\: \\$x^2\\$ stale_exact_mapping_key", buf.items);
 }
 
 /// Append `s` as a Markdown inline-code span with a fence that cannot be
