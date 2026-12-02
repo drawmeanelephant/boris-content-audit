@@ -37,7 +37,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
 
     // 1. Executive summary
     try b.appendSlice(gpa, "# Poetry content audit\n\n");
-    try b.print(gpa, "- Tool: `{s}` (schema {d})\n", .{ util.format_id, util.report_schema_version });
+    try b.print(gpa, "- Tool: `{s}` audit version `{s}` (release `{s}`; Boris grammar pin `{s}`; JSON schemas v1 `report.json` and v2 `report.v2.json`)\n", .{ util.format_id, util.audit_tool_version, util.release_id, util.boris_grammar_pin });
     try b.print(gpa, "- Mode: `poetry`\n", .{});
     try b.appendSlice(gpa, "- Source root label: ");
     try util.appendMarkdownInlineCode(&b, gpa, audit.source_root_label);

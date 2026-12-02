@@ -37,9 +37,12 @@ The tool has **no Boris build dependency**: it parses a bounded frontmatter
 grammar of its own that mirrors those rules (see
 [`src/frontmatter.zig`](src/frontmatter.zig)), and it never imports or spawns
 Boris. The pins name the Boris release whose grammar those rules were last
-reconciled with; bump them in the same change that adopts a newer grammar, and
-keep [`src/cli.zig`](src/cli.zig)'s tool id in lockstep with the pinned
-release.
+reconciled with; bump them in the same change that adopts a newer grammar.
+`--version` prints the compatibility release id `boris-content-audit/0.8.2`,
+whose numeric component currently advances in lockstep with that pin. The
+audit implementation itself is versioned separately as `0.1.0`. Report schema
+v2 keeps those facts explicit as `tool.version`, `tool.release_id`, and
+`tool.boris_grammar_pin`.
 
 ## Build and test
 
@@ -77,7 +80,7 @@ boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [o
 | `--content-root=RELATIVE_DIR` | Content root relative to `--root` (default `content`). |
 | `--out=DIR` | Output directory (required). Tool-owned, atomic, never inside the content root. |
 | `--policy=FILE` | Optional versioned JSON policy defining editorial expectations. |
-| `--previous-report=FILE` | Optional earlier `report.json` for delta comparison. |
+| `--previous-report=FILE` | Optional earlier schema-v1 `report.json` for delta comparison. |
 | `--collection=NAME` | Repeatable scope: eligible **source collections** plus their mapped poetry (see “Collection scoping” below). |
 | `--format=json\|markdown\|html\|all` | Report formats to emit (default `all`). |
 | `--quiet` | Suppress the summary line. |
@@ -218,7 +221,8 @@ An atomically replaced, tool-owned output tree:
 ```
 <out>/
 ├── .boris-content-audit-output   # ownership marker
-├── report.json                   # canonical output
+├── report.json                   # byte-stable schema-v1 compatibility output
+├── report.v2.json                # structured schema-v2 machine-readable output
 ├── REPORT.md
 └── site/
     ├── index.html
@@ -230,12 +234,41 @@ An atomically replaced, tool-owned output tree:
     └── audit.css
 ```
 
-`report.json` is canonical. It includes: schema version, an explicit source
-root label (never an absolute host path), policy digest, totals by source
-collection and poetry type, structural/substantive/placeholder-only/missing
-coverage, verse-unit totals, density statistics, every mapping with its
-evidence, every exception, deterministic per-record results, and optional
-comparison with a previous report.
+`report.json` is the byte-stable schema-v1 compatibility contract. Existing
+consumers can keep reading it unchanged, including its historically ambiguous
+`tool_version` value and comma-encoded per-record coverage string. It includes:
+schema version, an explicit source root label (never an absolute host path),
+policy digest, totals by source collection and poetry type,
+structural/substantive/placeholder-only/missing coverage, verse-unit totals,
+density statistics, every mapping with its evidence, every exception,
+deterministic per-record results, and optional comparison with a previous
+report.
+
+`report.v2.json` is the schema-v2 machine-readable contract. It is emitted
+side-by-side whenever JSON output is selected and is deterministic in the same
+way. Its deliberate breaking changes are:
+
+- top-level `tool` provenance replaces `tool_version` with explicit `id`,
+  audit implementation `version`, compatibility `release_id`, and
+  `boris_grammar_pin` fields;
+- source-record `coverage` is an array of `{ "type", "state" }` objects rather
+  than a comma-encoded string;
+- exceptions use stable `rule_id` and `subject` fields rather than `kind` and
+  `record_id`, and carry structured `participants` (`role` plus `id`) when the
+  engine knows the implicated records or targets;
+- top-level `missing_coverage` is a worklist of `{ "owner", "type", "state",
+  "collection", "source_path" }` rows for coverage whose state is `missing`;
+- delta `coverage_changed` rows replace the legacy comma-encoded `from` and
+  `to` strings with structured `from_coverage` and `to_coverage` arrays (other
+  delta kinds keep scalar `from`/`to` values);
+- poetry records carry `malformed_unit_details` entries with `source_path`,
+  zero-based `unit_index`, one-based `start_line` and `end_line`, expected and
+  observed line-block shapes, and a bounded excerpt from the first line.
+  Unregistered poetry shapes are never analyzed as verse, so their synthetic
+  unsupported-shape count has no unit-location entry.
+
+Schema v2 otherwise preserves the schema-v1 totals, rollups, scoping labels,
+alignment data, record ordering, and deterministic byte stability.
 
 Never emitted: absolute filesystem paths (the `REPORT.md` reproduction
 command renders `--root=<project-root>`, `--policy=<policy-file>`, and
@@ -284,11 +317,13 @@ incompatible population (see Delta mode).
 With `--previous-report`, the audit verifies schema and policy identity, then
 reports: coverage-state changes, added/removed records, newly orphaned or
 newly resolved poetry, verse-count changes, and placeholder-to-substantive
-transitions. Reordered source files are not treated as changes.
+transitions. Reordered source files are not treated as changes. Delta input is
+the schema-v1 `report.json` compatibility contract; pass that file, not
+`report.v2.json`.
 
 Delta compatibility is strict and rejects missing fields rather than
 defaulting them: the previous report must carry `format_id ==
-boris-content-audit`, the exact supported `schema_version`, `mode == poetry`,
+boris-content-audit`, schema version 1 exactly, `mode == poetry`,
 a compatible `source_root_label`, an identical `policy_digest`, and an
 identical `collection_filter` (empty ↔ empty). A filtered run can only be
 delted against a previous report produced with the same filter, and vice

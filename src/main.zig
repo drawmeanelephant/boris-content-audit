@@ -276,6 +276,20 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
             output.cleanupPath(io, stage_path);
             return @intFromEnum(ExitCode.io_error);
         };
+
+        // Schema v2 is emitted side-by-side so report.json remains the
+        // byte-stable v1 compatibility contract for existing consumers.
+        const json_v2 = report_json.emit(gpa, &audit, &.{ .collections = options.collections, .schema = .v2 }) catch |err| {
+            diag("boris-content-audit: json v2 emit failed: {s}\n", .{@errorName(err)});
+            output.cleanupPath(io, stage_path);
+            return @intFromEnum(ExitCode.io_error);
+        };
+        defer gpa.free(json_v2);
+        output.writeBytes(io, stage_dir, "report.v2.json", json_v2) catch |err| {
+            diag("boris-content-audit: report.v2.json write failed: {s}\n", .{@errorName(err)});
+            output.cleanupPath(io, stage_path);
+            return @intFromEnum(ExitCode.io_error);
+        };
     }
     if (options.format.includeMarkdown()) {
         const md = report_md.emit(gpa, &audit, &.{ .collections = options.collections, .reproduction = repro }) catch |err| {
@@ -346,14 +360,14 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
 }
 
 /// The "wrote ..." summary lists only the report artifacts the selected
-/// format actually emits (report.json / REPORT.md / site/).
+/// format actually emits (report.json plus report.v2.json / REPORT.md / site/).
 fn buildSummaryList(gpa: std.mem.Allocator, final_path: []const u8, format: cli.Format) ![]u8 {
     var artifacts: std.ArrayList(u8) = .empty;
     errdefer artifacts.deinit(gpa);
     var first = true;
     if (format.includeJson()) {
         if (!first) try artifacts.appendSlice(gpa, ", ");
-        try artifacts.print(gpa, "{s}/report.json", .{final_path});
+        try artifacts.print(gpa, "{s}/report.json, {s}/report.v2.json", .{ final_path, final_path });
         first = false;
     }
     if (format.includeMarkdown()) {
@@ -704,12 +718,134 @@ test "byte-identical second run" {
     const code2 = try runAudit(io, a, root, policy_path, out2, null, &.{});
     try std.testing.expectEqual(@as(u8, 0), code2);
 
-    const rels = [_][]const u8{ "report.json", "REPORT.md", "site/index.html", "site/coverage.html", "site/density.html", "site/alignment.html", "site/exceptions.html", "site/changes.html", "site/audit.css" };
+    const rels = [_][]const u8{ "report.json", "report.v2.json", "REPORT.md", "site/index.html", "site/coverage.html", "site/density.html", "site/alignment.html", "site/exceptions.html", "site/changes.html", "site/audit.css" };
     for (rels) |rel| {
         const b1 = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/{s}", .{ out1, rel }), a);
         const b2 = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/{s}", .{ out2, rel }), a);
         try std.testing.expectEqualStrings(b1, b2);
     }
+}
+
+test "report v2 exposes structured provenance coverage worklist and malformed evidence" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "v2-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+        .{ .path = "haikus/hai-100.md", .data = "---\nid: haikus/HAI-100\nparent: lorelog/LLG-100\nstatus: published\n---\n# H\n\none\ntwo\nthree\nfour\n\nfive\nsix\nseven\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku", "limerick"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{}));
+
+    const v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out_dir}), a);
+    var v2 = try std.json.parseFromSlice(std.json.Value, a, v2_bytes, .{});
+    try std.testing.expectEqual(@as(i64, 2), v2.value.object.get("schema_version").?.integer);
+    try std.testing.expect(v2.value.object.get("tool_version") == null);
+    const tool = v2.value.object.get("tool").?.object;
+    try std.testing.expectEqualStrings("boris-content-audit", tool.get("id").?.string);
+    try std.testing.expectEqualStrings("0.1.0", tool.get("version").?.string);
+    try std.testing.expectEqualStrings("boris-content-audit/0.8.2", tool.get("release_id").?.string);
+    try std.testing.expectEqualStrings("0.8.2", tool.get("boris_grammar_pin").?.string);
+
+    const missing = v2.value.object.get("missing_coverage").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), missing.len);
+    try std.testing.expectEqualStrings("lorelog/LLG-100", missing[0].object.get("owner").?.string);
+    try std.testing.expectEqualStrings("limerick", missing[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("missing", missing[0].object.get("state").?.string);
+    try std.testing.expectEqualStrings("lorelog/llg-100.md", missing[0].object.get("source_path").?.string);
+
+    var source: ?std.json.Value = null;
+    var poetry: ?std.json.Value = null;
+    for (v2.value.object.get("records").?.array.items) |rec| {
+        const id = rec.object.get("id").?.string;
+        if (util.eql(id, "lorelog/LLG-100")) source = rec;
+        if (util.eql(id, "haikus/HAI-100")) poetry = rec;
+    }
+    const coverage = source.?.object.get("coverage").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), coverage.len);
+    try std.testing.expectEqualStrings("haiku", coverage[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("present_substantive", coverage[0].object.get("state").?.string);
+    try std.testing.expectEqualStrings("limerick", coverage[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("missing", coverage[1].object.get("state").?.string);
+
+    const malformed = poetry.?.object.get("malformed_unit_details").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), malformed.len);
+    try std.testing.expectEqualStrings("haikus/hai-100.md", malformed[0].object.get("source_path").?.string);
+    try std.testing.expectEqual(@as(i64, 0), malformed[0].object.get("unit_index").?.integer);
+    try std.testing.expectEqual(@as(i64, 8), malformed[0].object.get("start_line").?.integer);
+    try std.testing.expectEqual(@as(i64, 11), malformed[0].object.get("end_line").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), malformed[0].object.get("expected_shape").?.object.get("lines").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), malformed[0].object.get("observed_shape").?.object.get("lines").?.integer);
+    try std.testing.expectEqualStrings("one", malformed[0].object.get("excerpt").?.string);
+
+    const v1_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_dir}), a);
+    var v1 = try std.json.parseFromSlice(std.json.Value, a, v1_bytes, .{});
+    try std.testing.expectEqual(@as(i64, 1), v1.value.object.get("schema_version").?.integer);
+    try std.testing.expectEqualStrings("0.1.0", v1.value.object.get("tool_version").?.string);
+    for (v1.value.object.get("records").?.array.items) |rec| {
+        if (!util.eql(rec.object.get("id").?.string, "lorelog/LLG-100")) continue;
+        try std.testing.expectEqualStrings("haiku:present_substantive,limerick:missing", rec.object.get("coverage").?.string);
+    }
+}
+
+test "report v2 duplicate coverage exception carries structured participants" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "v2-participants-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+        .{ .path = "haikus/hai-001.md", .data = "---\nid: haikus/HAI-001\nparent: lorelog/LLG-100\nstatus: published\n---\n# H1\n\na\nb\nc\n" },
+        .{ .path = "haikus/hai-002.md", .data = "---\nid: haikus/HAI-002\nparent: lorelog/LLG-100\nstatus: published\n---\n# H2\n\nd\ne\nf\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--fail-on=none"}));
+
+    const v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out_dir}), a);
+    var v2 = try std.json.parseFromSlice(std.json.Value, a, v2_bytes, .{});
+    var duplicate: ?std.json.Value = null;
+    for (v2.value.object.get("exceptions").?.array.items) |e| {
+        if (util.eql(e.object.get("rule_id").?.string, "duplicate_coverage")) duplicate = e;
+    }
+    const e = duplicate.?.object;
+    try std.testing.expect(e.get("kind") == null);
+    try std.testing.expect(e.get("record_id") == null);
+    try std.testing.expectEqualStrings("lorelog/LLG-100", e.get("subject").?.string);
+    const participants = e.get("participants").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), participants.len);
+    try std.testing.expectEqualStrings("owner", participants[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("lorelog/LLG-100", participants[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("poetry", participants[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("haikus/HAI-001", participants[1].object.get("id").?.string);
+    try std.testing.expectEqualStrings("poetry", participants[2].object.get("role").?.string);
+    try std.testing.expectEqualStrings("haikus/HAI-002", participants[2].object.get("id").?.string);
 }
 
 test "summary lists exactly the emitted report artifacts per format" {
@@ -755,6 +891,10 @@ test "summary lists exactly the emitted report artifacts per format" {
             try std.testing.expectError(
                 error.FileNotFound,
                 std.Io.Dir.cwd().statFile(io, try std.fmt.allocPrint(a, "{s}/report.json", .{out}), .{}),
+            );
+            try std.testing.expectError(
+                error.FileNotFound,
+                std.Io.Dir.cwd().statFile(io, try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out}), .{}),
             );
         }
         if (!format.includeMarkdown()) {
@@ -889,7 +1029,7 @@ test "delta mode reports changes with policy identity check" {
     // Make the placeholder substantive with a different verse count (3 -> 2),
     // proving both the transition and verse-count delta are reported.
     const hai = try std.fmt.allocPrint(a, "{s}/haikus/hai-100.md", .{content});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = hai, .data = "---\nid: haikus/HAI-100\nparent: haikus\ntitle: For 100\n---\n# For 100\n\nreal one\nreal two\nreal three\n\nsecond unit\nsecond two\nsecond three\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = hai, .data = "---\nid: haikus/HAI-100\nparent: lorelog/LLG-100\ntitle: For 100\n---\n# For 100\n\nreal one\nreal two\nreal three\n\nsecond unit\nsecond two\nsecond three\n" });
 
     const prev_report = try std.fmt.allocPrint(a, "{s}/report.json", .{out1});
     const code2 = try runAudit(io, a, root, policy_path, out2, prev_report, &.{});
@@ -909,6 +1049,30 @@ test "delta mode reports changes with policy identity check" {
     }
     try std.testing.expect(found_transition);
     try std.testing.expect(found_verse);
+
+    const v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out2}), a);
+    var v2_parsed = try std.json.parseFromSlice(std.json.Value, a, v2_bytes, .{});
+    const v2_changes = v2_parsed.value.object.get("delta").?.object.get("changes").?.array.items;
+    var found_structured_coverage = false;
+    for (v2_changes) |c| {
+        const kind = c.object.get("kind").?.string;
+        if (!util.eql(kind, "coverage_changed")) continue;
+        found_structured_coverage = true;
+        try std.testing.expect(c.object.get("from") == null);
+        try std.testing.expect(c.object.get("to") == null);
+        const from_coverage = c.object.get("from_coverage").?.array.items;
+        const to_coverage = c.object.get("to_coverage").?.array.items;
+        try std.testing.expectEqual(from_coverage.len, to_coverage.len);
+        var found_haiku = false;
+        for (from_coverage, to_coverage) |from_row, to_row| {
+            if (!util.eql(from_row.object.get("type").?.string, "haiku")) continue;
+            found_haiku = true;
+            try std.testing.expectEqualStrings("present_placeholder", from_row.object.get("state").?.string);
+            try std.testing.expectEqualStrings("present_substantive", to_row.object.get("state").?.string);
+        }
+        try std.testing.expect(found_haiku);
+    }
+    try std.testing.expect(found_structured_coverage);
 
     // Policy identity mismatch refuses delta.
     const other_policy = try std.fmt.allocPrint(a, "{s}/other-policy.json", .{root});
@@ -1640,7 +1804,7 @@ test "reversed collection filter order produces byte-identical output" {
     // Duplicated values deduplicate to the same canonical filter.
     try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dup, null, &.{ "--collection=lorelog", "--collection=mascots", "--collection=lorelog" }));
 
-    const rels = [_][]const u8{ "report.json", "REPORT.md", "site/index.html", "site/coverage.html", "site/density.html", "site/alignment.html", "site/exceptions.html", "site/changes.html" };
+    const rels = [_][]const u8{ "report.json", "report.v2.json", "REPORT.md", "site/index.html", "site/coverage.html", "site/density.html", "site/alignment.html", "site/exceptions.html", "site/changes.html" };
     for (rels) |rel| {
         const b_ab = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/{s}", .{ out_ab, rel }), a);
         const b_ba = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/{s}", .{ out_ba, rel }), a);

@@ -112,7 +112,7 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
     try pageHeader(&b, gpa, "index.html", "Overview");
 
     try b.appendSlice(gpa, "<section><table><caption>Run metadata</caption><tbody>");
-    try b.print(gpa, "<tr><th scope=\"row\">Tool</th><td><code>{s}</code> (schema {d})</td></tr>", .{ util.format_id, util.report_schema_version });
+    try b.print(gpa, "<tr><th scope=\"row\">Tool</th><td><code>{s}</code> audit version <code>{s}</code> (release <code>{s}</code>; Boris grammar pin <code>{s}</code>; JSON schemas v1 <code>report.json</code> and v2 <code>report.v2.json</code>)</td></tr>", .{ util.format_id, util.audit_tool_version, util.release_id, util.boris_grammar_pin });
     try b.print(gpa, "<tr><th scope=\"row\">Mode</th><td>poetry</td></tr>", .{});
     try b.appendSlice(gpa, "<tr><th scope=\"row\">Source root label</th><td><code>");
     try util.appendHtmlEscaped(&b, gpa, audit.source_root_label);
@@ -323,7 +323,7 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
     errdefer b.deinit(gpa);
     try pageHeader(&b, gpa, "exceptions.html", "Exceptions");
 
-    try b.appendSlice(gpa, "<section><table><caption>Exceptions</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Severity</th><th scope=\"col\">Record</th><th scope=\"col\">Detail</th></tr></thead><tbody>");
+    try b.appendSlice(gpa, "<section><table><caption>Exceptions</caption><thead><tr><th scope=\"col\">Kind</th><th scope=\"col\">Severity</th><th scope=\"col\">Record</th><th scope=\"col\">Participants</th><th scope=\"col\">Detail</th></tr></thead><tbody>");
     for (audit.exceptions) |e| {
         if (!audit_mod.recordIdInScope(audit, e.record_id, opts.collections)) continue;
         try b.appendSlice(gpa, "<tr><td><code>");
@@ -333,6 +333,14 @@ fn emitExceptions(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *
         try b.appendSlice(gpa, "</td><td><code>");
         try util.appendHtmlEscaped(&b, gpa, e.record_id);
         try b.appendSlice(gpa, "</code></td><td>");
+        for (e.participants, 0..) |participant, i| {
+            if (i > 0) try b.appendSlice(gpa, ", ");
+            try util.appendHtmlEscaped(&b, gpa, participant.role);
+            try b.appendSlice(gpa, "=<code>");
+            try util.appendHtmlEscaped(&b, gpa, participant.id);
+            try b.appendSlice(gpa, "</code>");
+        }
+        try b.appendSlice(gpa, "</td><td>");
         try util.appendHtmlEscaped(&b, gpa, e.detail);
         try b.appendSlice(gpa, "</td></tr>");
     }

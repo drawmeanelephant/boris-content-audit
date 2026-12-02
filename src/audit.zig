@@ -146,11 +146,20 @@ pub const Severity = enum {
     }
 };
 
+pub const ExceptionParticipant = struct {
+    /// Rule-specific participant role (for example owner, poetry, or target).
+    role: []const u8,
+    /// Canonical id when one exists; otherwise the stable id/path string the
+    /// audit engine was already using as evidence.
+    id: []const u8,
+};
+
 pub const Exception = struct {
     kind: []const u8,
     severity: Severity,
     record_id: []const u8,
     detail: []const u8,
+    participants: []const ExceptionParticipant = &.{},
 };
 
 pub const Record = struct {
@@ -236,6 +245,11 @@ pub const CoverageRow = struct {
     }
 };
 
+pub const CoverageState = struct {
+    type_name: []const u8,
+    state: CoverageClass,
+};
+
 pub const DeltaChange = struct {
     /// added_record | removed_record | coverage_changed | verse_changed |
     /// mapping_changed | placeholder_to_substantive | newly_orphaned |
@@ -245,6 +259,10 @@ pub const DeltaChange = struct {
     type_name: []const u8 = "",
     from: []const u8 = "",
     to: []const u8 = "",
+    /// Structured form populated for coverage_changed rows. The legacy
+    /// comma-encoded from/to strings remain for schema-v1 output only.
+    coverage_from: ?[]const CoverageState = null,
+    coverage_to: ?[]const CoverageState = null,
 };
 
 pub const Audit = struct {
@@ -493,6 +511,15 @@ pub fn run(
     return audit;
 }
 
+fn lineNumberAtOffset(bytes: []const u8, offset: usize) usize {
+    var line: usize = 1;
+    const end = @min(offset, bytes.len);
+    for (bytes[0..end]) |c| {
+        if (c == '\n') line += 1;
+    }
+    return line;
+}
+
 fn appendRecord(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -546,7 +573,7 @@ fn appendRecord(
                         });
                     } else {
                         const shape = verse.shapeForType(ptype);
-                        rec.verse = verse.analyze(gpa, bytes[p.body_offset..], shape, audit.policy.placeholder, p.title) catch null;
+                        rec.verse = verse.analyzeAt(gpa, bytes[p.body_offset..], shape, audit.policy.placeholder, p.title, lineNumberAtOffset(bytes, p.body_offset)) catch null;
                     }
                 }
             } else if (audit.policy.isEligibleSourceCollection(collection)) {
@@ -579,6 +606,10 @@ fn appendRecord(
     }
 
     try records.append(gpa, rec);
+}
+
+fn dupeParticipants(gpa: std.mem.Allocator, entries: []const ExceptionParticipant) ![]const ExceptionParticipant {
+    return try gpa.dupe(ExceptionParticipant, entries);
 }
 
 fn addException(audit: *Audit, gpa: std.mem.Allocator, e: Exception) !void {
@@ -721,6 +752,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' does not exist in the canonical index", .{owner}),
+                .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = poetry_key }, .{ .role = "target", .id = owner } }),
             });
         } else {
             var source_hits: usize = 0;
@@ -737,6 +769,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' exists but is not a source record", .{owner}),
+                    .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = poetry_key }, .{ .role = "target", .id = owner } }),
                 });
             } else if (!audit.policy.isEligibleSourceCollection(audit.records[first_source.?].collection)) {
                 try addException(audit, gpa, .{
@@ -744,6 +777,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' is a source record but its collection is not an eligible source collection", .{owner}),
+                    .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = poetry_key }, .{ .role = "target", .id = owner } }),
                 });
             }
         }
@@ -776,6 +810,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = rec.id orelse rec.source_path,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' targets a record not present in the canonical index", .{ rel.kind, rel.target }),
+                    .participants = try dupeParticipants(gpa, &.{ .{ .role = "source", .id = rec.id orelse rec.source_path }, .{ .role = "target", .id = rel.target } }),
                 });
             }
         }
@@ -814,6 +849,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                         .severity = .structural,
                         .record_id = id,
                         .detail = try std.fmt.allocPrint(gpa, "parent '{s}' does not exist in the canonical index", .{parent_id}),
+                        .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = id }, .{ .role = "target", .id = parent_id } }),
                     });
                 } else {
                     var source_hits: usize = 0;
@@ -843,6 +879,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                             .severity = .structural,
                             .record_id = id,
                             .detail = try std.fmt.allocPrint(gpa, "parent '{s}' exists but is not a source record", .{parent_id}),
+                            .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = id }, .{ .role = "target", .id = parent_id } }),
                         });
                     }
                 }
@@ -860,6 +897,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = id,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' targets a record not present in the canonical index", .{ rel.kind, rel.target }),
+                    .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = id }, .{ .role = "target", .id = rel.target } }),
                 });
                 continue;
             }
@@ -877,6 +915,7 @@ fn resolveMappings(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = id,
                     .detail = try std.fmt.allocPrint(gpa, "relation '{s}={s}' target exists but is not a source record", .{ rel.kind, rel.target }),
+                    .participants = try dupeParticipants(gpa, &.{ .{ .role = "poetry", .id = id }, .{ .role = "target", .id = rel.target } }),
                 });
             }
         }
@@ -980,11 +1019,15 @@ fn resolveOwner(audit: *Audit, gpa: std.mem.Allocator, rec: *Record, claims: []c
         if (oi > 0) try detail.appendSlice(gpa, ", ");
         try detail.appendSlice(gpa, o);
     }
+    var participants: std.ArrayList(ExceptionParticipant) = .empty;
+    try participants.append(gpa, .{ .role = "poetry", .id = rec.id.? });
+    for (owners.items) |owner| try participants.append(gpa, .{ .role = "owner", .id = owner });
     try addException(audit, gpa, .{
         .kind = flavor.jsonName(),
         .severity = .structural,
         .record_id = rec.id.?,
         .detail = try std.fmt.allocPrint(gpa, "poetry record is claimed by multiple source records: {s}", .{try detail.toOwnedSlice(gpa)}),
+        .participants = try participants.toOwnedSlice(gpa),
     });
 }
 
@@ -1022,6 +1065,7 @@ fn computeCoverage(audit: *Audit, gpa: std.mem.Allocator) !void {
             var mapped_candidates: usize = 0;
             var contested = false;
             var unsupported_claim = false;
+            var mapped_poetry_ids: std.ArrayList([]const u8) = .empty;
             if (poetry_by_type.get(t)) |list| {
                 for (list.items) |pi| {
                     const p = audit.records[pi];
@@ -1036,6 +1080,7 @@ fn computeCoverage(audit: *Audit, gpa: std.mem.Allocator) !void {
                     if (!claims_this) continue;
                     if (p.alignment == .mapped) {
                         mapped_candidates += 1;
+                        if (p.id) |poetry_id| try mapped_poetry_ids.append(gpa, poetry_id);
                         if (best == null) best = pi;
                     } else if (p.unsupported_shape) {
                         // An unsupported-shape record claiming this source:
@@ -1050,11 +1095,15 @@ fn computeCoverage(audit: *Audit, gpa: std.mem.Allocator) !void {
                 // Multiple poetry records of the same type mapped to the same
                 // source record: a structural duplicate-coverage finding. The
                 // first record is never selected as the answer.
+                var participants: std.ArrayList(ExceptionParticipant) = .empty;
+                try participants.append(gpa, .{ .role = "owner", .id = id });
+                for (mapped_poetry_ids.items) |poetry_id| try participants.append(gpa, .{ .role = "poetry", .id = poetry_id });
                 try addException(audit, gpa, .{
                     .kind = "duplicate_coverage",
                     .severity = .structural,
                     .record_id = id,
                     .detail = try std.fmt.allocPrint(gpa, "multiple {s} poetry records are mapped to this source record", .{t}),
+                    .participants = try participants.toOwnedSlice(gpa),
                 });
                 try classes.append(gpa, .ambiguous_mapping);
             } else if (best) |pi| {
@@ -1136,6 +1185,42 @@ pub fn coverageSummary(gpa: std.mem.Allocator, rec: *const Record) ![]const u8 {
         try buf.appendSlice(gpa, cls.jsonName());
     }
     return try buf.toOwnedSlice(gpa);
+}
+
+fn coverageClassFromName(name: []const u8) ?CoverageClass {
+    inline for (@typeInfo(CoverageClass).@"enum".fields) |field| {
+        if (util.eql(name, field.name)) return @enumFromInt(field.value);
+    }
+    return null;
+}
+
+fn coverageStatesForRecord(gpa: std.mem.Allocator, rec: *const Record) ![]const CoverageState {
+    var states: std.ArrayList(CoverageState) = .empty;
+    for (rec.coverage_types, rec.coverage_classes) |type_name, class| {
+        try states.append(gpa, .{ .type_name = type_name, .state = class });
+    }
+    return try states.toOwnedSlice(gpa);
+}
+
+/// Parse the legacy summary using the ordered type list from the identical
+/// policy. Matching full type names makes the parse unambiguous even when a
+/// type itself contains a comma or colon.
+fn parseCoverageSummaryForTypes(gpa: std.mem.Allocator, summary: []const u8, types: []const []const u8) !?[]const CoverageState {
+    var states: std.ArrayList(CoverageState) = .empty;
+    var pos: usize = 0;
+    for (types) |type_name| {
+        if (!std.mem.startsWith(u8, summary[pos..], type_name)) return null;
+        pos += type_name.len;
+        if (pos >= summary.len or summary[pos] != ':') return null;
+        pos += 1;
+        const start = pos;
+        while (pos < summary.len and summary[pos] != ',') pos += 1;
+        const state = coverageClassFromName(summary[start..pos]) orelse return null;
+        try states.append(gpa, .{ .type_name = type_name, .state = state });
+        if (pos < summary.len) pos += 1;
+    }
+    if (pos != summary.len) return null;
+    return try states.toOwnedSlice(gpa);
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,7 +1500,14 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
             if (rec.kind == .source) {
                 const cur = try coverageSummary(gpa, &rec);
                 if (!util.eql(p.coverage, cur)) {
-                    try changes.append(gpa, .{ .kind = "coverage_changed", .record_id = id, .from = p.coverage, .to = cur });
+                    try changes.append(gpa, .{
+                        .kind = "coverage_changed",
+                        .record_id = id,
+                        .from = p.coverage,
+                        .to = cur,
+                        .coverage_from = try parseCoverageSummaryForTypes(gpa, p.coverage, rec.coverage_types),
+                        .coverage_to = try coverageStatesForRecord(gpa, &rec),
+                    });
                 }
             } else if (rec.kind == .poetry) {
                 if (p.alignment.len > 0 and rec.alignment != null and !util.eql(p.alignment, rec.alignment.?.jsonName())) {
@@ -1474,4 +1566,16 @@ fn jsonGetInteger(v: std.json.Value, key: []const u8) ?usize {
         .integer => |i| if (i >= 0) @intCast(i) else null,
         else => null,
     };
+}
+
+test "legacy coverage summary parse uses ordered policy type names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const types = [_][]const u8{ "haiku,experimental", "limerick:weird" };
+    const parsed = (try parseCoverageSummaryForTypes(a, "haiku,experimental:missing,limerick:weird:present_substantive", &types)).?;
+    try std.testing.expectEqual(@as(usize, 2), parsed.len);
+    try std.testing.expectEqual(CoverageClass.missing, parsed[0].state);
+    try std.testing.expectEqual(CoverageClass.present_substantive, parsed[1].state);
+    try std.testing.expect((try parseCoverageSummaryForTypes(a, "haiku,experimental:unknown", &types)) == null);
 }
