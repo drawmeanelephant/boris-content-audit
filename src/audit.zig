@@ -303,6 +303,7 @@ pub const Audit = struct {
     policy_digest: []const u8,
     source_root_label: []const u8,
     source_revision: ?[]const u8,
+    page_family: identity.PageFamily = .markdown,
     exceptions: []Exception = &.{},
     /// sorted canonical ids (for report ordering)
     sorted_ids: [][]const u8 = &.{},
@@ -335,6 +336,7 @@ const walk_ctx = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     out_rel: ?[]const u8, // root-relative output path ("" if not under root)
+    page_family: identity.PageFamily,
 };
 
 const WalkEntry = struct {
@@ -393,7 +395,7 @@ fn walkDir(ctx: *const walk_ctx, dir: std.Io.Dir, rel: []const u8, out: *std.Arr
                 try walkDir(ctx, child, child_rel, out);
             },
             .file => {
-                if (identity.pageExtensionLen(entry.name) != null) {
+                if (identity.pageExtensionLen(entry.name, ctx.page_family) != null) {
                     try out.append(ctx.gpa, child_rel);
                 }
             },
@@ -405,8 +407,8 @@ fn walkDir(ctx: *const walk_ctx, dir: std.Io.Dir, rel: []const u8, out: *std.Arr
     }
 }
 
-/// Discover `.md` and `.mdx` files under the content root. Sorted, symlinks skipped,
-/// generated/cache dirs skipped, and the explicit output dir skipped when it
+/// Discover files in the selected page family under the content root. Sorted,
+/// symlinks skipped, generated/cache dirs skipped, and the explicit output dir skipped when it
 /// would otherwise fall inside the walked tree (defense in depth; overlap is
 /// refused earlier at the CLI layer).
 pub fn discoverFiles(
@@ -416,6 +418,7 @@ pub fn discoverFiles(
     content_root: []const u8,
     content_abs: []const u8,
     out_abs: ?[]const u8,
+    page_family: identity.PageFamily,
 ) DiscoveryError![][]const u8 {
     if (util.hasSymlinkComponent(io, root_dir, content_root)) return error.ContentRootSymlink;
     // `.iterate = true` is required on Linux for the walk below to list the
@@ -433,7 +436,7 @@ pub fn discoverFiles(
         }
     }
 
-    const ctx = walk_ctx{ .gpa = gpa, .io = io, .out_rel = out_rel };
+    const ctx = walk_ctx{ .gpa = gpa, .io = io, .out_rel = out_rel, .page_family = page_family };
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
     walkDir(&ctx, content_dir, "", &out) catch |err| {
@@ -462,6 +465,7 @@ pub const RunOptions = struct {
     policy_digest: []const u8 = "",
     previous_report_bytes: ?[]const u8 = null,
     source_revision: ?[]const u8 = null,
+    page_family: identity.PageFamily = .markdown,
     quiet: bool = false,
 };
 
@@ -534,6 +538,7 @@ pub fn run(
         .policy_digest = options.policy_digest,
         .source_root_label = options.content_root,
         .source_revision = options.source_revision,
+        .page_family = options.page_family,
     };
     // When no policy was supplied, digest of the empty policy.
     if (audit.policy_digest.len == 0) {
@@ -554,7 +559,7 @@ pub fn run(
         }
     }
 
-    const files = try discoverFiles(io, gpa, root_dir_handle, options.content_root, options.content_root_abs, options.out_abs);
+    const files = try discoverFiles(io, gpa, root_dir_handle, options.content_root, options.content_root_abs, options.out_abs, options.page_family);
     var records: std.ArrayList(Record) = .empty;
     errdefer records.deinit(gpa);
 
@@ -571,7 +576,7 @@ pub fn run(
             });
             continue;
         };
-        try appendRecord(io, gpa, &audit, &records, rel, read.bytes, read.oversized);
+        try appendRecord(io, gpa, &audit, &records, rel, read.bytes, read.oversized, options.page_family);
     }
 
     audit.records = try records.toOwnedSlice(gpa);
@@ -596,6 +601,7 @@ fn appendRecord(
     rel: []const u8,
     bytes: []const u8,
     oversized: bool,
+    page_family: identity.PageFamily,
 ) !void {
     _ = io;
     const collection = collectionOfPath(rel);
@@ -604,7 +610,7 @@ fn appendRecord(
         .source_path = rel,
     };
 
-    const derived_id = identity.canonicalEntityId(gpa, rel) catch |err| blk: {
+    const derived_id = identity.canonicalEntityId(gpa, rel, page_family) catch |err| blk: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         rec.malformed_reason = .invalid_path;
         break :blk null;
@@ -1506,8 +1512,8 @@ pub fn coverageSummary(gpa: std.mem.Allocator, rec: *const Record) ![]const u8 {
 }
 
 fn coverageClassFromName(name: []const u8) ?CoverageClass {
-    inline for (@typeInfo(CoverageClass).@"enum".fields) |field| {
-        if (util.eql(name, field.name)) return @enumFromInt(field.value);
+    inline for (@typeInfo(CoverageClass).@"enum".field_names, 0..) |field_name, i| {
+        if (util.eql(name, field_name)) return @fromBackingInt(@intCast(@typeInfo(CoverageClass).@"enum".field_values[i]));
     }
     return null;
 }
@@ -1858,8 +1864,8 @@ fn validEvidenceName(name: []const u8) bool {
 }
 
 fn validAlignmentName(name: []const u8) bool {
-    inline for (@typeInfo(AlignmentStatus).@"enum".fields) |field| {
-        if (util.eql(name, field.name)) return true;
+    inline for (@typeInfo(AlignmentStatus).@"enum".field_names) |field_name| {
+        if (util.eql(name, field_name)) return true;
     }
     return false;
 }

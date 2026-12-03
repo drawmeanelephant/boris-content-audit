@@ -23,6 +23,7 @@ const output = @import("output.zig");
 const report_json = @import("report_json.zig");
 const report_md = @import("report_md.zig");
 const report_html = @import("report_html.zig");
+const build_info = @import("build_info");
 
 const ExitCode = enum(u8) {
     success = 0,
@@ -46,10 +47,10 @@ pub fn main(init: std.process.Init) u8 {
 
     const args_z = init.minimal.args.toSlice(a) catch {
         diag("boris-content-audit: failed to read process arguments\n", .{});
-        return @intFromEnum(ExitCode.usage);
+        return @backingInt(ExitCode.usage);
     };
     var args_list: std.ArrayList([]const u8) = .empty;
-    for (args_z) |arg| args_list.append(a, arg) catch return @intFromEnum(ExitCode.usage);
+    for (args_z) |arg| args_list.append(a, arg) catch return @backingInt(ExitCode.usage);
     return runTool(io, a, args_list.items);
 }
 
@@ -90,29 +91,58 @@ fn readFileCwd(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     return output.readFileAlloc(io, std.Io.Dir.cwd(), path, gpa);
 }
 
+fn buildInfoJson(gpa: std.mem.Allocator) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "{\"format\": ");
+    try util.appendJsonString(&buf, gpa, "boris-content-audit-build-info");
+    try buf.appendSlice(gpa, ", \"schemaVersion\": ");
+    try util.appendJsonString(&buf, gpa, "1");
+    try buf.appendSlice(gpa, ", \"version\": ");
+    try util.appendJsonString(&buf, gpa, util.release_id);
+    try buf.appendSlice(gpa, ", \"vcsRevision\": ");
+    try util.appendJsonString(&buf, gpa, build_info.vcs_revision);
+    try buf.appendSlice(gpa, "}");
+    return try buf.toOwnedSlice(gpa);
+}
+
+fn writeStdoutLine(io: std.Io, line: []const u8) void {
+    var stdout_buffer: [512]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    stdout_writer.interface.writeAll(line) catch {};
+    stdout_writer.interface.writeAll("\n") catch {};
+    stdout_writer.interface.flush() catch {};
+}
+
 fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     const options = cli.parseOptions(gpa, args) catch |err| {
         diag("boris-content-audit: usage error: {s}\n\n", .{@errorName(err)});
         diag("{s}", .{cli.help_text});
-        return @intFromEnum(ExitCode.usage);
+        return @backingInt(ExitCode.usage);
     };
 
     if (options.help) {
         diag("{s}", .{cli.help_text});
-        return @intFromEnum(ExitCode.success);
+        return @backingInt(ExitCode.success);
     }
 
     if (options.version) {
-        var stdout_buffer: [128]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
-        stdout_writer.interface.writeAll(cli.tool_id ++ "\n") catch {};
-        stdout_writer.interface.flush() catch {};
-        return @intFromEnum(ExitCode.success);
+        writeStdoutLine(io, cli.tool_id);
+        return @backingInt(ExitCode.success);
+    }
+
+    if (options.build_info) {
+        const line = buildInfoJson(gpa) catch {
+            diag("boris-content-audit: out of memory building build-info output\n", .{});
+            return @backingInt(ExitCode.io_error);
+        };
+        writeStdoutLine(io, line);
+        return @backingInt(ExitCode.success);
     }
 
     if (options.out_dir == null) {
         diag("boris-content-audit: --out=DIR is required\n\n{s}", .{cli.help_text});
-        return @intFromEnum(ExitCode.usage);
+        return @backingInt(ExitCode.usage);
     }
     // Normalize --out by stripping trailing slashes so the sibling stage and
     // backup paths are truly siblings (never nested inside the output dir).
@@ -123,36 +153,36 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     // content-root must be a relative dir beneath root.
     if (options.content_root.len == 0 or options.content_root[0] == '/') {
         diag("boris-content-audit: --content-root must be a relative directory\n", .{});
-        return @intFromEnum(ExitCode.usage);
+        return @backingInt(ExitCode.usage);
     }
     if (options.content_root[0] == '.' and (options.content_root.len == 1 or options.content_root[1] == '/')) {
         if (util.eql(options.content_root, ".") or std.mem.startsWith(u8, options.content_root, "./")) {
             diag("boris-content-audit: --content-root must not be '.' or './...' (use a named relative dir)\n", .{});
-            return @intFromEnum(ExitCode.usage);
+            return @backingInt(ExitCode.usage);
         }
     }
 
     const cwd_abs = getCwdAlloc(io, gpa) catch |err| {
         diag("boris-content-audit: getcwd failed: {s}\n", .{@errorName(err)});
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
     const root_abs = normalizeAbs(gpa, cwd_abs, options.root_dir) catch {
         diag("boris-content-audit: invalid --root path\n", .{});
-        return @intFromEnum(ExitCode.usage);
+        return @backingInt(ExitCode.usage);
     };
     const content_abs = normalizeAbs(gpa, root_abs, options.content_root) catch {
         diag("boris-content-audit: --content-root escapes --root\n", .{});
-        return @intFromEnum(ExitCode.usage);
+        return @backingInt(ExitCode.usage);
     };
     const out_abs = normalizeAbs(gpa, cwd_abs, out_dir) catch {
         diag("boris-content-audit: invalid --out path\n", .{});
-        return @intFromEnum(ExitCode.usage);
+        return @backingInt(ExitCode.usage);
     };
 
     // Safety: refuse source/output overlap (either direction).
     if (pathsOverlap(out_abs, content_abs) or pathsOverlap(content_abs, out_abs)) {
         diag("boris-content-audit: refused: output dir overlaps the content root\n", .{});
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     }
     // Safety: refuse symlink traversal on the output path. The check runs on
     // the canonical absolute output path, so absolute and relative `--out`
@@ -160,7 +190,7 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     // component is probed for symlinks starting at the filesystem root.
     if (util.hasSymlinkComponentAbs(io, out_abs)) {
         diag("boris-content-audit: refused: output path contains a symlink component\n", .{});
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     }
 
     // Policy.
@@ -169,15 +199,15 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     if (options.policy_path) |p| {
         const bytes = readFileCwd(io, gpa, p) catch {
             diag("boris-content-audit: could not read policy file '{s}'\n", .{p});
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.contract);
         };
         policy_opt = policy_mod.parse(gpa, bytes) catch |err| {
             diag("boris-content-audit: malformed policy '{s}': {s}\n", .{ p, @errorName(err) });
-            return @intFromEnum(ExitCode.contract);
+            return @backingInt(ExitCode.contract);
         };
         policy_digest = util.sha256Hex(gpa, bytes) catch |err| {
             diag("boris-content-audit: policy digest failed: {s}\n", .{@errorName(err)});
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
     }
 
@@ -186,13 +216,13 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     if (options.previous_report_path) |p| {
         previous_bytes = readFileCwd(io, gpa, p) catch {
             diag("boris-content-audit: could not read previous report '{s}'\n", .{p});
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.contract);
         };
     }
 
     var root_dir = std.Io.Dir.cwd().openDir(io, options.root_dir, .{}) catch {
         diag("boris-content-audit: cannot open --root '{s}'\n", .{options.root_dir});
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
     defer root_dir.close(io);
 
@@ -205,12 +235,13 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         .policy = policy_opt,
         .policy_digest = policy_digest,
         .source_revision = options.source_revision,
+        .page_family = options.page_family,
         .quiet = options.quiet,
     }) catch |err| {
         diag("boris-content-audit: audit failed: {s}\n", .{@errorName(err)});
         return switch (err) {
-            error.ContentRootMissing, error.ContentRootSymlink, error.OutputPathSymlink, error.OutputInsideContentRoot, error.ContentRootInsideOutput, error.UnreadableContent => @intFromEnum(ExitCode.io_error),
-            error.OutOfMemory => @intFromEnum(ExitCode.io_error),
+            error.ContentRootMissing, error.ContentRootSymlink, error.OutputPathSymlink, error.OutputInsideContentRoot, error.ContentRootInsideOutput, error.UnreadableContent => @backingInt(ExitCode.io_error),
+            error.OutOfMemory => @backingInt(ExitCode.io_error),
         };
     };
 
@@ -221,41 +252,41 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     if (previous_bytes) |prev| {
         const parser_input = util.encodeJsonSurrogateescapeInput(gpa, prev) catch {
             diag("boris-content-audit: out of memory decoding previous report\n", .{});
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
         var prev_root = std.json.parseFromSliceLeaky(std.json.Value, gpa, parser_input, .{}) catch {
             diag("boris-content-audit: previous report is not valid JSON\n", .{});
-            return @intFromEnum(ExitCode.contract);
+            return @backingInt(ExitCode.contract);
         };
         util.decodeJsonSurrogateescapeStrings(gpa, &prev_root) catch {
             diag("boris-content-audit: out of memory decoding previous report\n", .{});
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
         audit_mod.compareDelta(&audit, gpa, prev_root, options.collections) catch |err| {
             diag("boris-content-audit: previous report incompatible: {s}\n", .{@errorName(err)});
-            return @intFromEnum(ExitCode.contract);
+            return @backingInt(ExitCode.contract);
         };
     }
 
     // Stage + emit.
     const stage_path = std.fmt.allocPrint(gpa, "{s}{s}", .{ out_dir, util.stage_suffix }) catch {
         diag("boris-content-audit: out of memory building stage path\n", .{});
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
     const backup_path = std.fmt.allocPrint(gpa, "{s}{s}", .{ out_dir, util.backup_suffix }) catch {
         diag("boris-content-audit: out of memory building backup path\n", .{});
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
     const final_path = out_dir;
 
     output.prepareOwnedStage(io, final_path, stage_path) catch |err| {
         diag("boris-content-audit: output ownership refusal: {s}\n", .{@errorName(err)});
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
     var stage_dir = std.Io.Dir.cwd().openDir(io, stage_path, .{}) catch |err| {
         diag("boris-content-audit: cannot open stage dir: {s}\n", .{@errorName(err)});
         output.cleanupPath(io, stage_path);
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
     defer stage_dir.close(io);
 
@@ -263,26 +294,26 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     output.writeBytes(io, stage_dir, util.output_owner_marker, util.output_owner_marker_content) catch |err| {
         diag("boris-content-audit: marker write failed: {s}\n", .{@errorName(err)});
         output.cleanupPath(io, stage_path);
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
 
     // Reproduction command.
     const repro = buildRepro(gpa, &options) catch |err| {
         diag("boris-content-audit: repro build failed: {s}\n", .{@errorName(err)});
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
 
     if (options.format.includeJson()) {
         const json = report_json.emit(gpa, &audit, &.{ .collections = options.collections }) catch |err| {
             diag("boris-content-audit: json emit failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(json);
         output.writeBytes(io, stage_dir, "report.json", json) catch |err| {
             diag("boris-content-audit: report.json write failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
 
         // Schema v2 is emitted side-by-side so report.json remains the
@@ -290,44 +321,44 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         const json_v2 = report_json.emit(gpa, &audit, &.{ .collections = options.collections, .schema = .v2 }) catch |err| {
             diag("boris-content-audit: json v2 emit failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(json_v2);
         output.writeBytes(io, stage_dir, "report.v2.json", json_v2) catch |err| {
             diag("boris-content-audit: report.v2.json write failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
     }
     if (options.format.includeMarkdown()) {
         const md = report_md.emit(gpa, &audit, &.{ .collections = options.collections, .reproduction = repro }) catch |err| {
             diag("boris-content-audit: md emit failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(md);
         output.writeBytes(io, stage_dir, "REPORT.md", md) catch |err| {
             diag("boris-content-audit: REPORT.md write failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
     }
     if (options.format.includeHtml()) {
         stage_dir.createDirPath(io, "site") catch |err| {
             diag("boris-content-audit: site dir create failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
         var site_dir = stage_dir.openDir(io, "site", .{}) catch |err| {
             diag("boris-content-audit: site dir open failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
         defer site_dir.close(io);
         report_html.emitAll(gpa, &audit, &.{ .collections = options.collections }, site_dir, io) catch |err| {
             diag("boris-content-audit: html emit failed: {s}\n", .{@errorName(err)});
             output.cleanupPath(io, stage_path);
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
     }
 
@@ -340,7 +371,7 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
             diag("boris-content-audit: publish failed: {s}\n", .{@errorName(err)});
         }
         output.cleanupPath(io, stage_path);
-        return @intFromEnum(ExitCode.io_error);
+        return @backingInt(ExitCode.io_error);
     };
 
     // Findings.
@@ -356,15 +387,15 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         // format: a json-only run must not claim REPORT.md or site/.
         const artifacts = buildSummaryList(gpa, final_path, options.format) catch {
             diag("boris-content-audit: out of memory building summary\n", .{});
-            return @intFromEnum(ExitCode.io_error);
+            return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(artifacts);
         diag(
             "boris-content-audit: wrote {s} · {d} source records, {d} poetry records, {d} exceptions, exit {d}\n",
-            .{ artifacts, findings.source_count, findings.poetry_count, findings.exceptions, @intFromEnum(exit_code) },
+            .{ artifacts, findings.source_count, findings.poetry_count, findings.exceptions, @backingInt(exit_code) },
         );
     }
-    return @intFromEnum(exit_code);
+    return @backingInt(exit_code);
 }
 
 /// The "wrote ..." summary lists only the report artifacts the selected
@@ -429,6 +460,11 @@ fn buildRepro(gpa: std.mem.Allocator, options: *const cli.Options) ![]u8 {
     if (options.format != .all) {
         try repro.appendSlice(gpa, " --format=");
         try util.appendShellQuoted(&repro, gpa, options.format.cliName());
+    }
+    switch (options.page_family) {
+        .markdown => {},
+        .textile => try repro.appendSlice(gpa, " --textile"),
+        .cooklang => try repro.appendSlice(gpa, " --cooklang"),
     }
     if (options.fail_on != .structural) {
         try repro.appendSlice(gpa, " --fail-on=");
@@ -776,9 +812,10 @@ test "report v2 exposes structured provenance coverage worklist and malformed ev
     try std.testing.expect(v2.value.object.get("tool_version") == null);
     const tool = v2.value.object.get("tool").?.object;
     try std.testing.expectEqualStrings("boris-content-audit", tool.get("id").?.string);
-    try std.testing.expectEqualStrings("0.1.0", tool.get("version").?.string);
-    try std.testing.expectEqualStrings("boris-content-audit/0.8.2", tool.get("release_id").?.string);
-    try std.testing.expectEqualStrings("0.8.2", tool.get("boris_grammar_pin").?.string);
+    try std.testing.expectEqualStrings("0.2.0", tool.get("version").?.string);
+    try std.testing.expectEqualStrings("boris-content-audit/0.2.0", tool.get("release_id").?.string);
+    try std.testing.expectEqualStrings("v2026.11.0", tool.get("boris_grammar_pin").?.string);
+    try std.testing.expectEqualStrings("markdown", v2.value.object.get("page_family").?.string);
 
     const missing = v2.value.object.get("missing_coverage").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), missing.len);
@@ -814,7 +851,7 @@ test "report v2 exposes structured provenance coverage worklist and malformed ev
     const v1_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_dir}), a);
     var v1 = try std.json.parseFromSlice(std.json.Value, a, v1_bytes, .{});
     try std.testing.expectEqual(@as(i64, 1), v1.value.object.get("schema_version").?.integer);
-    try std.testing.expectEqualStrings("0.1.0", v1.value.object.get("tool_version").?.string);
+    try std.testing.expectEqualStrings("0.2.0", v1.value.object.get("tool_version").?.string);
     for (v1.value.object.get("records").?.array.items) |rec| {
         if (!util.eql(rec.object.get("id").?.string, "lorelog/LLG-100")) continue;
         try std.testing.expectEqualStrings("haiku:present_substantive,limerick:missing", rec.object.get("coverage").?.string);
@@ -2577,7 +2614,7 @@ fn coverageForPathType(audit: *const audit_mod.Audit, source_path: []const u8, t
     return null;
 }
 
-test "record-authored exception scope survives canonical path collision" {
+test "record-authored exception scope survives canonical path prefix collision" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2593,7 +2630,7 @@ test "record-authored exception scope survives canonical path collision" {
     const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
     try makeTree(io, a, content, &.{
         .{ .path = "lorelog/Bad.md", .data = "---\nid: bad%value\n---\n# Bad\n" },
-        .{ .path = "other/OK.md", .data = "---\nid: lorelog/Bad.md\n---\n# OK\n" },
+        .{ .path = "other/OK.md", .data = "---\nid: lorelog/Bad.md/child\n---\n# OK\n" },
     });
     const policy_json = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"]}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {}}";
     const policy_path = try writePolicyJson(io, a, root, policy_json);
@@ -3634,7 +3671,7 @@ test "exception scope uses the originating record before path fallback" {
     try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "legacy_field"));
 }
 
-test "canonical id matching another path does not capture exception scope" {
+test "canonical id containing another path prefix does not capture exception scope" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3649,7 +3686,7 @@ test "canonical id matching another path does not capture exception scope" {
     const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
     try makeTree(io, a, content, &.{
         .{ .path = "lorelog/shadow.md", .data = "---\nid: lorelog/L\nparent: lorelog\nstatus: published\n---\n# L\n" },
-        .{ .path = "haikus/trigger.md", .data = "---\nid: lorelog/shadow.md\nparent: lorelog/MISSING\ntitle: Trigger\n---\n# Trigger\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/trigger.md", .data = "---\nid: lorelog/shadow.md/child\nparent: lorelog/MISSING\ntitle: Trigger\n---\n# Trigger\n\none\ntwo\nthree\n" },
     });
     const policy =
         \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
@@ -4510,6 +4547,154 @@ test "unsupported-shape accounting is consistent across every report surface" {
     try std.testing.expect(std.mem.indexOf(u8, align_html, "sonnets/SON-100") != null);
 }
 
+test "ids ending in page extensions are malformed under the current Boris identity contract" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "page-extension-id-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "posts/hello.md", .data = "---\nid: posts/hello.md\nparent: posts\nstatus: published\n---\n# Hello\n" },
+    });
+    const policy = "{\"schema_version\":1,\"eligible_collections\":{\"posts\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{}}";
+    const policy_path = try writePolicyJson(io, a, root, policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--format=json"}));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_dir, "malformed_record"));
+}
+
+test "textile and cooklang page families are explicit and reported" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_]struct { ext: []const u8, flag: []const u8, family: []const u8 }{
+        .{ .ext = ".textile", .flag = "--textile", .family = "textile" },
+        .{ .ext = ".cook", .flag = "--cooklang", .family = "cooklang" },
+    };
+    for (cases, 0..) |case, case_index| {
+        var tmp = std.testing.tmpDir(.{});
+        defer {
+            tmp.dir.close(io);
+            tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+            tmp.parent_dir.close(io);
+        }
+        const root = try tmpPath(a, tmp, try std.fmt.allocPrint(a, "family-{d}-root", .{case_index}));
+        const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+        const source_path = try std.fmt.allocPrint(a, "lorelog/item{s}", .{case.ext});
+        const poetry_path = try std.fmt.allocPrint(a, "haikus/verse{s}", .{case.ext});
+        try makeTree(io, a, content, &.{
+            .{ .path = source_path, .data = "---\nid: lorelog/ITEM\nparent: lorelog\nstatus: published\n---\n# Item\n" },
+            .{ .path = poetry_path, .data = "---\nid: haikus/VERSE\nparent: lorelog/ITEM\nstatus: published\n---\n# Verse\n\none\ntwo\nthree\n" },
+            .{ .path = "lorelog/ignored.md", .data = "---\nid: lorelog/IGNORED\nparent: lorelog\nstatus: published\n---\n# Ignored\n" },
+        });
+        const policy = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{}}";
+        const policy_path = try writePolicyJson(io, a, root, policy);
+
+        const default_out = try std.fmt.allocPrint(a, "{s}/out-default", .{root});
+        try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, default_out, null, &.{"--format=json"}));
+        const default_json = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{default_out}), a);
+        try std.testing.expect(std.mem.indexOf(u8, default_json, source_path) == null);
+
+        const family_out = try std.fmt.allocPrint(a, "{s}/out-family", .{root});
+        try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, family_out, null, &.{ "--format=json", case.flag }));
+        const family_json = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{family_out}), a);
+        try std.testing.expect(std.mem.indexOf(u8, family_json, source_path) != null);
+        try std.testing.expect(std.mem.indexOf(u8, family_json, poetry_path) != null);
+        try std.testing.expect(std.mem.indexOf(u8, family_json, "lorelog/ignored.md") == null);
+        const family_needle = try std.fmt.allocPrint(a, "\"page_family\": \"{s}\"", .{case.family});
+        try std.testing.expect(std.mem.indexOf(u8, family_json, family_needle) != null);
+
+        const v1_json = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{family_out}), a);
+        try std.testing.expect(std.mem.indexOf(u8, v1_json, "\"page_family\"") == null);
+    }
+}
+
+test "textile and cooklang modes are mutually exclusive" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const code = runTool(io, a, &.{ "boris-content-audit", "--textile", "--cooklang" });
+    try std.testing.expectEqual(@as(u8, 2), code);
+}
+
+test "unreadable policy and previous-report inputs are contract errors" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "missing-contract-input-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg.md", .data = "---\nid: lorelog/LLG\nparent: lorelog\nstatus: published\n---\n" },
+    });
+    const missing_policy = try std.fmt.allocPrint(a, "{s}/missing-policy.json", .{root});
+    const missing_previous = try std.fmt.allocPrint(a, "{s}/missing-previous.json", .{root});
+    const out_policy = try std.fmt.allocPrint(a, "{s}/out-policy", .{root});
+    try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, missing_policy, out_policy, null, &.{}));
+
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_previous = try std.fmt.allocPrint(a, "{s}/out-previous", .{root});
+    try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, policy_path, out_previous, missing_previous, &.{}));
+}
+
+test "build-info document carries release and compile-time revision provenance" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const options = try cli.parseOptions(a, &.{ "boris-content-audit", "--build-info" });
+    try std.testing.expect(options.build_info);
+    try std.testing.expect(!options.version);
+
+    const line = try buildInfoJson(a);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("boris-content-audit-build-info", obj.get("format").?.string);
+    try std.testing.expectEqualStrings("1", obj.get("schemaVersion").?.string);
+    try std.testing.expectEqualStrings(util.release_id, obj.get("version").?.string);
+    try std.testing.expectEqualStrings(build_info.vcs_revision, obj.get("vcsRevision").?.string);
+}
+
+test "help version and build-info are first-query short circuits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const version = try cli.parseOptions(a, &.{ "boris-content-audit", "--version", "--not-a-real-flag" });
+    try std.testing.expect(version.version);
+    try std.testing.expect(!version.build_info);
+    try std.testing.expect(!version.help);
+
+    const build = try cli.parseOptions(a, &.{ "boris-content-audit", "--build-info", "--version" });
+    try std.testing.expect(build.build_info);
+    try std.testing.expect(!build.version);
+    try std.testing.expect(!build.help);
+
+    const help = try cli.parseOptions(a, &.{ "boris-content-audit", "--help", "--build-info" });
+    try std.testing.expect(help.help);
+    try std.testing.expect(!help.version);
+    try std.testing.expect(!help.build_info);
+}
+
 test "version flag parses and precedes required-argument validation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -4518,5 +4703,5 @@ test "version flag parses and precedes required-argument validation" {
     try std.testing.expect(!options.help);
     const short = try cli.parseOptions(arena.allocator(), &.{ "boris-content-audit", "-V", "--quiet" });
     try std.testing.expect(short.version);
-    try std.testing.expectEqualStrings("boris-content-audit/0.8.2", cli.tool_id);
+    try std.testing.expectEqualStrings("boris-content-audit/0.2.0", cli.tool_id);
 }

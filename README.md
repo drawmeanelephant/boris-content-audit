@@ -30,28 +30,47 @@ copied** — a copy would drift, and the closed grammar has exactly one owner:
 
 | Reference | Pinned at |
 |---|---|
-| [Frontmatter grammar](https://github.com/drawmeanelephant/boris/blob/v0.8.2/docs/contracts/frontmatter.md) | Boris `v0.8.2` |
-| [Identity and paths](https://github.com/drawmeanelephant/boris/blob/v0.8.2/docs/contracts/identity-and-paths.md) | Boris `v0.8.2` |
+| [Frontmatter grammar](https://github.com/drawmeanelephant/boris/blob/v2026.11.0/docs/contracts/frontmatter.md) | Boris `v2026.11.0` |
+| [Identity and paths](https://github.com/drawmeanelephant/boris/blob/v2026.11.0/docs/contracts/identity-and-paths.md) | Boris `v2026.11.0` |
 
 The tool has **no Boris build dependency**: it parses a bounded frontmatter
 grammar of its own that mirrors those rules (see
 [`src/frontmatter.zig`](src/frontmatter.zig)), and it never imports or spawns
 Boris. The pins name the Boris release whose grammar those rules were last
 reconciled with; bump them in the same change that adopts a newer grammar.
-`--version` prints the compatibility release id `boris-content-audit/0.8.2`,
-whose numeric component currently advances in lockstep with that pin. The
-audit implementation itself is versioned separately as `0.1.0`. Report schema
-v2 keeps those facts explicit as `tool.version`, `tool.release_id`, and
-`tool.boris_grammar_pin`.
+`--version` prints the audit implementation release id
+`boris-content-audit/0.2.0`. That semver belongs to this repository and does
+not advance in lockstep with Boris's calendar-versioned product releases. The
+Boris grammar pin remains provenance rather than a compatibility semver.
+Report schema v2 keeps the facts explicit as `tool.version`,
+`tool.release_id`, and `tool.boris_grammar_pin`; schema v1's legacy
+`tool_version` string is retained only for consumers that already tolerate its
+historically ambiguous meaning.
+
+`--build-info` prints exactly one line of build-provenance JSON and exits 0:
+
+```json
+{"format": "boris-content-audit-build-info", "schemaVersion": "1", "version": "boris-content-audit/0.2.0", "vcsRevision": "5e56a06.dirty"}
+```
+
+Field order and the single trailing newline are part of the document shape.
+`version` is the audit release id, while `vcsRevision` is selected at compile
+time from `-Dvcs-revision` when packaging; otherwise it is the short Git
+revision, with `.dirty` appended when the worktree is dirty. It is not read
+from the audit target, the environment, or the host at run time.
 
 ## Build and test
 
-Requires Zig **0.16** and nothing else — no Node, no package manager, no
+Requires Zig **0.17** and nothing else — no Node, no package manager, no
 network at build or run time.
 
 ```sh
 zig build            # builds zig-out/bin/boris-content-audit
 zig build test       # unit + fixture tests
+
+# Packagers can pin provenance explicitly; otherwise a Git checkout supplies
+# the short revision and `.dirty` is appended for a dirty worktree.
+zig build -Dvcs-revision=PACKAGED_REVISION
 ```
 
 Run against a project:
@@ -86,6 +105,10 @@ boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [o
 | `--quiet` | Suppress the summary line. |
 | `--fail-on=none\|structural\|policy` | Failure class that makes exit code 1 (default `structural`). |
 | `--revision=STRING` | Optional explicit source revision (never host-derived). |
+| `--textile` | Audit lowercase `.textile` pages instead of the default `.md`/`.mdx` family. Mutually exclusive with `--cooklang`. |
+| `--cooklang` | Audit lowercase `.cook` pages instead of the default `.md`/`.mdx` family. Mutually exclusive with `--textile`. |
+| `--version` | Print the audit implementation release id and exit 0. |
+| `--build-info` | Print one-line build-provenance JSON and exit 0. |
 | `--help` | Show help. |
 
 ### Exit codes
@@ -96,12 +119,32 @@ boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [o
 | `1` | Findings selected by `--fail-on` were present. |
 | `2` | Usage error. |
 | `3` | I/O or output-ownership error. |
-| `4` | Malformed policy or previous-report contract. Malformed source files are reported as findings and can trigger exit 1. |
+| `4` | Missing/unreadable or malformed policy or previous-report contract input. Malformed source files are reported as findings and can trigger exit 1. |
 
 By default: missing poetry is a report finding, not a failure; placeholder
 poetry is a finding, not a failure; density extremes are informational.
 Duplicate IDs, impossible mappings, malformed frontmatter, and deterministic
 output failures are **structural** failures.
+
+### Page source families and identity
+
+Extension matching is lowercase and case-sensitive. The default family is
+`.md` and `.mdx`. Boris does not mix page families in one compile, so
+`--textile` selects only `.textile` files and `--cooklang` selects only
+`.cook` files; the flags are mutually exclusive. Files in non-selected page
+families are outside the audit input rather than partially audited or
+surfaced as false unmapped poetry. Schema v2 records the selected family in
+top-level `page_family`; schema v1 remains byte-compatible and does not gain
+the field.
+
+Canonicalization strips exactly one selected source extension. A Boris entity
+id itself must never end in `.md`, `.mdx`, `.textile`, or `.cook`, regardless
+of which family is selected. Consequently both `id: posts/hello.md` in
+frontmatter and the canonical stem `posts/hello.md` produced by a file named
+`posts/hello.md.md` are malformed. Uppercase suffixes are not recognized page
+extensions. The closed Cooklang grammar accepts the `servings`, `serves`, and
+`yield` aliases as one duplicate-sensitive field; this audit validates that
+shape but does not use serving counts in poetry metrics.
 
 ## Policy file
 
@@ -268,7 +311,8 @@ byte is represented with the surrogateescape escape `\udc80` through
 `report.v2.json` is the schema-v2 machine-readable contract. It is emitted
 side-by-side whenever JSON output is selected and is deterministic in the same
 way. Schema v2 always carries global `identity.duplicate_canonical_ids`
-metadata. Its deliberate breaking changes are:
+metadata and top-level `page_family` (`markdown`, `textile`, or `cooklang`).
+Its deliberate breaking changes are:
 
 - top-level `tool` provenance replaces `tool_version` with explicit `id`,
   audit implementation `version`, compatibility `release_id`, and
@@ -388,7 +432,10 @@ reports: coverage-state changes, added/removed records, newly orphaned or
 newly resolved poetry, verse-count changes, and placeholder-to-substantive
 transitions. Reordered source files are not treated as changes. Delta input is
 the schema-v1 `report.json` compatibility contract; pass that file, not
-`report.v2.json`.
+`report.v2.json`. Schema v1 has no page-family metadata, so the caller must
+delta only against a baseline produced with the same `--textile`,
+`--cooklang`, or default Markdown/MDX mode; the tool cannot prove that
+mismatch from the legacy report.
 
 Delta compatibility is strict and rejects missing fields rather than
 defaulting them: the previous report must carry `format_id ==

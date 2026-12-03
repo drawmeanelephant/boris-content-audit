@@ -1,13 +1,51 @@
 //! Canonical path-derived entity identity for boris-content-audit.
 //!
 //! Mirrors the Boris identity-and-paths contract pinned in README.md for the
-//! Markdown/MDX pages this audit discovers: canonicalize the content-root-relative
-//! source path, strip exactly one selected page extension, preserve case, and
-//! validate the resulting entity id shape.
+//! selected page family: canonicalize the content-root-relative source path,
+//! strip exactly one selected page extension, preserve case, and validate the
+//! resulting entity id shape.
 
 const std = @import("std");
 
 pub const max_entity_id_bytes: usize = 255;
+
+/// Page source family selected for one audit run. Boris never mixes page
+/// families in one compile: lowercase `.md`/`.mdx` are the default family,
+/// while `.textile` and `.cook` require their explicit modes.
+pub const PageFamily = enum {
+    markdown,
+    textile,
+    cooklang,
+
+    pub fn jsonName(self: PageFamily) []const u8 {
+        return switch (self) {
+            .markdown => "markdown",
+            .textile => "textile",
+            .cooklang => "cooklang",
+        };
+    }
+
+    pub fn extensionLen(self: PageFamily, source_path: []const u8) ?usize {
+        return switch (self) {
+            .markdown => markdownExtensionLen(source_path),
+            .textile => if (std.mem.endsWith(u8, source_path, ".textile")) ".textile".len else null,
+            .cooklang => if (std.mem.endsWith(u8, source_path, ".cook")) ".cook".len else null,
+        };
+    }
+};
+
+fn markdownExtensionLen(source_path: []const u8) ?usize {
+    // Match `.mdx` first so it is never interpreted as a trailing `.md`.
+    if (std.mem.endsWith(u8, source_path, ".mdx")) return ".mdx".len;
+    if (std.mem.endsWith(u8, source_path, ".md")) return ".md".len;
+    return null;
+}
+
+fn endsWithPageExtension(id: []const u8) bool {
+    return markdownExtensionLen(id) != null or
+        std.mem.endsWith(u8, id, ".textile") or
+        std.mem.endsWith(u8, id, ".cook");
+}
 
 pub const PathError = error{
     EmptyPath,
@@ -24,9 +62,11 @@ fn isSep(c: u8) bool {
 
 /// True when `id` is a well-formed Boris entity id: relative, `/`-separated,
 /// non-empty segments only, no `.`/`..` segments, no URL-significant bytes,
-/// no whitespace, valid UTF-8, and at most 255 UTF-8 bytes.
+/// no whitespace, valid UTF-8, at most 255 UTF-8 bytes, and no trailing page
+/// extension in the final segment.
 pub fn validateEntityId(id: []const u8) bool {
     if (id.len == 0 or id.len > max_entity_id_bytes) return false;
+    if (endsWithPageExtension(id)) return false;
     if (id[0] == '/') return false;
     if (id[id.len - 1] == '/' or id[id.len - 1] == '\\') return false;
 
@@ -106,14 +146,12 @@ pub fn canonicalize(allocator: std.mem.Allocator, raw: []const u8) PathError![]u
     return try buf.toOwnedSlice(allocator);
 }
 
-pub fn pageExtensionLen(source_path: []const u8) ?usize {
-    if (std.mem.endsWith(u8, source_path, ".mdx")) return ".mdx".len;
-    if (std.mem.endsWith(u8, source_path, ".md")) return ".md".len;
-    return null;
+pub fn pageExtensionLen(source_path: []const u8, family: PageFamily) ?usize {
+    return family.extensionLen(source_path);
 }
 
-fn stemFromSourcePath(source_path: []const u8) PathError![]const u8 {
-    const ext_len = pageExtensionLen(source_path) orelse return error.UnsupportedExtension;
+fn stemFromSourcePath(source_path: []const u8, family: PageFamily) PathError![]const u8 {
+    const ext_len = pageExtensionLen(source_path, family) orelse return error.UnsupportedExtension;
     const stem = source_path[0 .. source_path.len - ext_len];
     if (stem.len == 0) return error.EmptyId;
     if (stem[stem.len - 1] == '/' or stem[stem.len - 1] == '\\') return error.EmptyId;
@@ -121,12 +159,13 @@ fn stemFromSourcePath(source_path: []const u8) PathError![]const u8 {
 }
 
 /// Derive the canonical entity id from a content-root-relative source path.
-/// Exactly one trailing lowercase `.md` or `.mdx` extension is stripped.
-pub fn canonicalEntityId(allocator: std.mem.Allocator, source_path: []const u8) PathError![]u8 {
+/// Exactly one trailing lowercase extension from the selected page family is
+/// stripped.
+pub fn canonicalEntityId(allocator: std.mem.Allocator, source_path: []const u8, family: PageFamily) PathError![]u8 {
     const canon = try canonicalize(allocator, source_path);
     defer allocator.free(canon);
 
-    const stem = try stemFromSourcePath(canon);
+    const stem = try stemFromSourcePath(canon, family);
     if (stem.len > max_entity_id_bytes) return error.IdTooLong;
     if (!validateEntityId(stem)) return error.IllegalSegment;
     return try allocator.dupe(u8, stem);
@@ -137,10 +176,10 @@ test "canonical entity id strips one page extension and preserves case" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    try std.testing.expectEqualStrings("Guides/Intro", try canonicalEntityId(a, "Guides/Intro.md"));
-    try std.testing.expectEqualStrings("Guides/Intro", try canonicalEntityId(a, "Guides/Intro.mdx"));
-    try std.testing.expectEqualStrings("my.notes", try canonicalEntityId(a, "my.notes.md"));
-    try std.testing.expectError(error.UnsupportedExtension, canonicalEntityId(a, "Guides/Intro.MDX"));
+    try std.testing.expectEqualStrings("Guides/Intro", try canonicalEntityId(a, "Guides/Intro.md", .markdown));
+    try std.testing.expectEqualStrings("Guides/Intro", try canonicalEntityId(a, "Guides/Intro.mdx", .markdown));
+    try std.testing.expectEqualStrings("my.notes", try canonicalEntityId(a, "my.notes.md", .markdown));
+    try std.testing.expectError(error.UnsupportedExtension, canonicalEntityId(a, "Guides/Intro.MDX", .markdown));
 }
 
 test "canonical entity id normalizes separators after validating segments" {
@@ -148,10 +187,35 @@ test "canonical entity id normalizes separators after validating segments" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    try std.testing.expectEqualStrings("a/b/c", try canonicalEntityId(a, "a\\b\\c.md"));
-    try std.testing.expectError(error.IllegalSegment, canonicalEntityId(a, "guides//intro.md"));
-    try std.testing.expectError(error.IllegalSegment, canonicalEntityId(a, "guides/../intro.md"));
-    try std.testing.expectError(error.AbsolutePath, canonicalEntityId(a, "/guides/intro.md"));
+    try std.testing.expectEqualStrings("a/b/c", try canonicalEntityId(a, "a\\b\\c.md", .markdown));
+    try std.testing.expectError(error.IllegalSegment, canonicalEntityId(a, "guides//intro.md", .markdown));
+    try std.testing.expectError(error.IllegalSegment, canonicalEntityId(a, "guides/../intro.md", .markdown));
+    try std.testing.expectError(error.AbsolutePath, canonicalEntityId(a, "/guides/intro.md", .markdown));
+}
+
+test "selected page families strip exactly their selected extension" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectEqualStrings("guides/intro", try canonicalEntityId(a, "guides/intro.textile", .textile));
+    try std.testing.expectEqualStrings("recipes/carbonara", try canonicalEntityId(a, "recipes/carbonara.cook", .cooklang));
+    try std.testing.expectError(error.UnsupportedExtension, canonicalEntityId(a, "guides/intro.textile", .markdown));
+    try std.testing.expectError(error.UnsupportedExtension, canonicalEntityId(a, "recipes/carbonara.cook", .textile));
+}
+
+test "entity ids never end in any page extension" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expect(!validateEntityId("posts/hello.md"));
+    try std.testing.expect(!validateEntityId("posts/hello.mdx"));
+    try std.testing.expect(!validateEntityId("posts/hello.textile"));
+    try std.testing.expect(!validateEntityId("posts/hello.cook"));
+    try std.testing.expect(validateEntityId("posts/hello.MD"));
+    try std.testing.expect(validateEntityId("posts/hello.md/child"));
+    try std.testing.expectError(error.IllegalSegment, canonicalEntityId(a, "posts/hello.md.md", .markdown));
 }
 
 test "entity ids reject url-significant bytes and whitespace" {

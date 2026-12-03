@@ -33,3 +33,12 @@ Fixture mapping:
 The checked-in regression test recreates the same records and policy and
 compares these files byte for byte. Paths do not affect report bytes: the
 tool emits no host paths in `report.json`.
+
+## Deliberate version-identity amendment
+
+The original captures are unchanged except for the legacy `tool_version`
+scalar. As part of decoupling audit implementation versioning from the Boris
+grammar pin, that scalar advanced from `0.1.0` to `0.2.0`. No schema-v1
+field was added, removed, reordered, or otherwise re-encoded. The byte-fixture
+test proves that the current Zig 0.17.1 implementation reproduces the amended
+files exactly for the same inputs.

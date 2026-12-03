@@ -113,7 +113,7 @@ fn emitIndex(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const
 
     try b.appendSlice(gpa, "<section><table><caption>Run metadata</caption><tbody>");
     try b.print(gpa, "<tr><th scope=\"row\">Tool</th><td><code>{s}</code> audit version <code>{s}</code> (release <code>{s}</code>; Boris grammar pin <code>{s}</code>; JSON schemas v1 <code>report.json</code> and v2 <code>report.v2.json</code>)</td></tr>", .{ util.format_id, util.audit_tool_version, util.release_id, util.boris_grammar_pin });
-    try b.print(gpa, "<tr><th scope=\"row\">Mode</th><td>poetry</td></tr>", .{});
+    try b.print(gpa, "<tr><th scope=\"row\">Mode</th><td>poetry</td></tr><tr><th scope=\"row\">Page family</th><td><code>{s}</code></td></tr>", .{audit.page_family.jsonName()});
     try b.appendSlice(gpa, "<tr><th scope=\"row\">Source root label</th><td><code>");
     try util.appendHtmlIdentityEscaped(&b, gpa, audit.source_root_label);
     try b.appendSlice(gpa, "</code></td></tr>");

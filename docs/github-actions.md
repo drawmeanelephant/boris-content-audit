@@ -38,13 +38,13 @@ in [the README](README.md#boris-pins).
 - name: Install Zig (pinned)
   uses: mlugg/setup-zig@v2
   with:
-    version: 0.16.0
+    version: 0.17.1
 
 - name: Check out pinned boris-content-audit
   uses: actions/checkout@v4
   with:
     repository: drawmeanelephant/boris-content-audit
-    ref: v0.8.2              # pin the tool tag, not a moving branch
+    ref: v0.2.0              # pin the tool tag, not a moving branch
     path: content-audit
 
 - name: Build boris-content-audit from source
@@ -67,7 +67,7 @@ and verify it before use:
 - name: Download pinned binary kit
   uses: actions/download-artifact@v4
   with:
-    name: boris-content-audit-v0.8.2-linux-x86_64
+    name: boris-content-audit-v0.2.0-linux-x86_64
     path: /tmp/boris-kit
 
 - name: Verify and install binary kit
@@ -108,13 +108,13 @@ jobs:
       - name: Install Zig (pinned)
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       - name: Check out pinned boris-content-audit
         uses: actions/checkout@v4
         with:
           repository: drawmeanelephant/boris-content-audit
-          ref: v0.8.2
+          ref: v0.2.0
           path: content-audit
 
       - name: Build boris-content-audit from source
@@ -201,13 +201,13 @@ jobs:
       - name: Install Zig (pinned)
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       - name: Check out pinned boris-content-audit
         uses: actions/checkout@v4
         with:
           repository: drawmeanelephant/boris-content-audit
-          ref: v0.8.2
+          ref: v0.2.0
           path: content-audit
 
       - name: Build boris-content-audit from source

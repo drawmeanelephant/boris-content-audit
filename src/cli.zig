@@ -5,10 +5,10 @@
 
 const std = @import("std");
 const util = @import("util.zig");
+const identity = @import("identity.zig");
 
-/// Compatibility release id printed by `--version`/`-V`. Its numeric
-/// component currently advances with the Boris grammar pin; report schema v2
-/// exposes that pin and the audit-tool implementation version separately.
+/// Audit-tool release id printed by `--version`/`-V`. Report schema v2
+/// exposes the Boris grammar pin and implementation version separately.
 pub const tool_id = util.release_id;
 
 pub const Mode = enum {
@@ -84,6 +84,7 @@ pub const FailOn = enum {
 pub const Options = struct {
     help: bool = false,
     version: bool = false,
+    build_info: bool = false,
     quiet: bool = false,
     mode: Mode = .poetry,
     root_dir: []const u8 = ".",
@@ -95,6 +96,7 @@ pub const Options = struct {
     format: Format = .all,
     fail_on: FailOn = .structural,
     source_revision: ?[]const u8 = null,
+    page_family: identity.PageFamily = .markdown,
 };
 
 pub const ParseError = error{
@@ -119,8 +121,19 @@ pub fn parseOptions(gpa: std.mem.Allocator, args: []const []const u8) ParseError
         const arg = args[index];
         if (util.eql(arg, "--help") or util.eql(arg, "-h")) {
             options.help = true;
+            break;
         } else if (util.eql(arg, "--version") or util.eql(arg, "-V")) {
             options.version = true;
+            break;
+        } else if (util.eql(arg, "--build-info")) {
+            options.build_info = true;
+            break;
+        } else if (util.eql(arg, "--textile")) {
+            if (options.page_family == .cooklang) return error.InvalidValue;
+            options.page_family = .textile;
+        } else if (util.eql(arg, "--cooklang")) {
+            if (options.page_family == .textile) return error.InvalidValue;
+            options.page_family = .cooklang;
         } else if (util.eql(arg, "--quiet") or util.eql(arg, "-q")) {
             options.quiet = true;
         } else if (std.mem.startsWith(u8, arg, "--mode=")) {
@@ -234,6 +247,8 @@ pub const help_text =
     \\  --mode=poetry                 Audit mode (registry; poetry is the initial mode).
     \\  --root=DIR                    Project root (default "."). Never mutated.
     \\  --content-root=RELATIVE_DIR   Content root relative to --root (default "content").
+    \\  --textile                     Audit lowercase .textile pages instead of .md/.mdx.
+    \\  --cooklang                    Audit lowercase .cook pages instead of .md/.mdx.
     \\  --out=DIR                     Output directory (required). Tool-owned, atomic,
     \\                                never inside the content root.
     \\  --policy=FILE                 Optional versioned JSON policy defining editorial
@@ -248,14 +263,15 @@ pub const help_text =
     \\  --revision=STRING             Optional explicit source revision (never host-derived).
     \\  --help                        Show this help.
     \\  --version                     Print the audit-tool id and exit.
+    \\  --build-info                  Print one JSON provenance line and exit.
     \\
     \\Exit codes:
     \\  0  audit completed, no selected failure class triggered
     \\  1  findings selected by --fail-on were present
     \\  2  usage error
     \\  3  I/O or output-ownership error
-    \\  4  malformed policy or previous-report contract (malformed source files
-    \\     are reported as findings and can trigger exit 1)
+    \\  4  missing/unreadable or malformed policy/previous-report input
+    \\     (malformed source files are findings and can trigger exit 1)
     \\
     \\Examples:
     \\  zig build run -- \
