@@ -5,15 +5,15 @@
 
 const std = @import("std");
 
-/// Audit-tool implementation version. This is distinct from the compatibility
-/// release id printed by `--version`.
-pub const audit_tool_version = "0.1.0";
+/// Audit-tool implementation version. Bump this when audit behavior changes.
+pub const audit_tool_version = "0.2.0";
 /// Boris grammar release pin validated by this implementation.
-pub const boris_grammar_pin = "0.8.2";
+pub const boris_grammar_pin = "v2026.11.0";
 pub const format_id = "boris-content-audit";
-/// Compatibility release id printed by `--version`; its numeric component is
-/// currently kept in lockstep with the Boris grammar pin.
-pub const release_id = format_id ++ "/" ++ boris_grammar_pin;
+/// Audit-tool release id printed by `--version`. This intentionally tracks
+/// the audit implementation, never the Boris product version; the Boris
+/// grammar pin remains separate in report provenance.
+pub const release_id = format_id ++ "/" ++ audit_tool_version;
 pub const report_schema_version: u32 = 1;
 pub const report_schema_v2_version: u32 = 2;
 pub const output_owner_marker = ".boris-content-audit-output";

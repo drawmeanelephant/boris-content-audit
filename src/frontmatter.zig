@@ -33,6 +33,7 @@ pub const max_frontmatter_bytes: usize = 64 * 1024; // inside fences, excluding 
 pub const max_frontmatter_fields: usize = 32; // non-blank field lines
 pub const max_title_bytes: usize = 512;
 pub const max_summary_bytes: usize = 1024;
+pub const max_servings_bytes: usize = 64;
 pub const max_entity_id_bytes = identity.max_entity_id_bytes;
 pub const max_tag_count: usize = 32;
 pub const max_tag_bytes: usize = 64;
@@ -60,6 +61,7 @@ pub const Parsed = struct {
     relations: []const Relation = &.{},
     published_at: ?[]const u8 = null,
     summary: ?[]const u8 = null,
+    servings: ?[]const u8 = null,
     /// Unknown/legacy keys seen (never canonical).
     unknown_keys: []const []const u8 = &.{},
     /// Byte offset where the body begins (0 when no frontmatter).
@@ -205,6 +207,18 @@ fn checkScalarForm(value: []const u8) ScalarForm {
     return .ok;
 }
 
+fn isServingsKey(key: []const u8) bool {
+    return util.eql(key, "servings") or util.eql(key, "serves") or util.eql(key, "yield");
+}
+
+fn validServingsValue(value: []const u8) bool {
+    if (value.len == 0 or value.len > max_servings_bytes) return false;
+    if (value[0] < '1' or value[0] > '9') return false;
+    var end: usize = 1;
+    while (end < value.len and value[end] >= '0' and value[end] <= '9') end += 1;
+    return end == value.len or value[end] == ' ' or value[end] == '\t';
+}
+
 /// Parse frontmatter + capture the body offset. Views reference `src`.
 pub fn parse(gpa: std.mem.Allocator, src: []const u8) error{OutOfMemory}!ParseResult {
     // BOM policy: a leading UTF-8 BOM is rejected (never stripped, never
@@ -234,7 +248,7 @@ pub fn parse(gpa: std.mem.Allocator, src: []const u8) error{OutOfMemory}!ParseRe
         var field_count: usize = 0;
         // Known-key presence flags (bitmask) so duplicate detection covers
         // empty-list first occurrences too.
-        var seen: u8 = 0;
+        var seen: u16 = 0;
         while (index < lines.len) : (index += 1) {
             const raw = lines[index];
             if (isFenceLine(raw)) {
@@ -285,9 +299,9 @@ pub fn parse(gpa: std.mem.Allocator, src: []const u8) error{OutOfMemory}!ParseRe
             // quote is a malformed form (e.g. `title: "a" trailing`).
             if (value.len > 0 and value[value.len - 1] == '"' and value[0] != '"') return .{ .err = .{ .malformed_field = line } };
 
-            const key_index: ?u3 = if (util.eql(key, "id")) 0 else if (util.eql(key, "title")) 1 else if (util.eql(key, "parent")) 2 else if (util.eql(key, "status")) 3 else if (util.eql(key, "tags")) 4 else if (util.eql(key, "relations")) 5 else if (util.eql(key, "published_at")) 6 else if (util.eql(key, "summary")) 7 else null;
+            const key_index: ?u4 = if (util.eql(key, "id")) 0 else if (util.eql(key, "title")) 1 else if (util.eql(key, "parent")) 2 else if (util.eql(key, "status")) 3 else if (util.eql(key, "tags")) 4 else if (util.eql(key, "relations")) 5 else if (util.eql(key, "published_at")) 6 else if (util.eql(key, "summary")) 7 else if (isServingsKey(key)) 8 else null;
             if (key_index) |ki| {
-                const bit: u8 = @as(u8, 1) << @intCast(ki);
+                const bit: u16 = @as(u16, 1) << @intCast(ki);
                 if ((seen & bit) != 0) return .{ .err = .{ .duplicate_key = key } };
                 seen |= bit;
             }
@@ -319,6 +333,9 @@ pub fn parse(gpa: std.mem.Allocator, src: []const u8) error{OutOfMemory}!ParseRe
             } else if (util.eql(key, "summary")) {
                 if (value.len == 0 or value.len > max_summary_bytes) return .{ .err = .summary_too_long };
                 parsed.summary = value;
+            } else if (isServingsKey(key)) {
+                if (!validServingsValue(value)) return .{ .err = .{ .malformed_field = line } };
+                parsed.servings = value;
             } else {
                 // Legacy/unknown key: report, never canonical; its field
                 // syntax was already validated above. An empty value is a
@@ -372,6 +389,12 @@ fn expectOk(gpa: std.mem.Allocator, src: []const u8) !void {
             @panic("parse failed");
         },
     }
+}
+
+fn repeatedBytes(gpa: std.mem.Allocator, byte: u8, count: usize) ![]u8 {
+    const out = try gpa.alloc(u8, count);
+    @memset(out, byte);
+    return out;
 }
 
 fn expectIssue(gpa: std.mem.Allocator, src: []const u8, tag: std.meta.Tag(ParseIssue)) !void {
@@ -532,6 +555,9 @@ test "conformance matrix: accepted forms" {
         "# Just a page\n",
         // summary may occur without published_at
         "---\nsummary: short note\n---\n",
+        // Cooklang serving-count keys collapse to the same canonical field
+        "---\nservings: 2\n---\n",
+        "---\nyield: 15 cups worth\n---\n",
         // Parent naming a collection is just a value; shape still valid
         "---\nparent: haikus\n---\n",
     };
@@ -542,6 +568,9 @@ test "conformance matrix: rejected forms" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const oversized_id = try std.fmt.allocPrint(a, "---\nid: {s}\n---\n", .{try repeatedBytes(a, 'x', max_entity_id_bytes + 1)});
+    const oversized_title = try std.fmt.allocPrint(a, "---\ntitle: {s}\n---\n", .{try repeatedBytes(a, 'x', max_title_bytes + 1)});
+    const oversized_summary = try std.fmt.allocPrint(a, "---\nsummary: {s}\n---\n", .{try repeatedBytes(a, 'x', max_summary_bytes + 1)});
     // (source, expected issue tag)
     const cases = [_]struct { src: []const u8, tag: std.meta.Tag(ParseIssue) }{
         // Leading indentation => nested mapping form
@@ -571,6 +600,11 @@ test "conformance matrix: rejected forms" {
         .{ .src = "---\nid: a\nid: b\n---\n", .tag = .duplicate_key },
         .{ .src = "---\ntitle: a\ntitle: b\n---\n", .tag = .duplicate_key },
         .{ .src = "---\nstatus: draft\nstatus: published\n---\n", .tag = .duplicate_key },
+        .{ .src = "---\nservings: 2\nserves: 4\n---\n", .tag = .duplicate_key },
+        .{ .src = "---\nservings: 0\n---\n", .tag = .malformed_field },
+        .{ .src = "---\nservings: 01\n---\n", .tag = .malformed_field },
+        .{ .src = "---\nservings: many\n---\n", .tag = .malformed_field },
+        .{ .src = "---\nservings: 2.5\n---\n", .tag = .malformed_field },
         // Invalid status value (exact spellings only)
         .{ .src = "---\nstatus: live\n---\n", .tag = .invalid_status },
         .{ .src = "---\nstatus: Draft\n---\n", .tag = .invalid_status },
@@ -587,11 +621,11 @@ test "conformance matrix: rejected forms" {
         .{ .src = "---\nid:\n---\n", .tag = .invalid_entity_id },
         .{ .src = "---\ntitle:\n---\n", .tag = .malformed_field },
         // Oversized id
-        .{ .src = "---\nid: " ++ ("x" ** (max_entity_id_bytes + 1)) ++ "\n---\n", .tag = .invalid_entity_id },
+        .{ .src = oversized_id, .tag = .invalid_entity_id },
         // Oversized title
-        .{ .src = "---\ntitle: " ++ ("x" ** (max_title_bytes + 1)) ++ "\n---\n", .tag = .malformed_field },
+        .{ .src = oversized_title, .tag = .malformed_field },
         // Oversized summary
-        .{ .src = "---\nsummary: " ++ ("x" ** (max_summary_bytes + 1)) ++ "\n---\n", .tag = .summary_too_long },
+        .{ .src = oversized_summary, .tag = .summary_too_long },
     };
     for (cases) |c| try expectIssue(a, c.src, c.tag);
 }
@@ -616,7 +650,7 @@ test "conformance matrix: list limits" {
     }
     // Tag token longer than 64 bytes.
     {
-        const long = "x" ** (max_tag_bytes + 1);
+        const long = try repeatedBytes(a, 'x', max_tag_bytes + 1);
         const src = try std.fmt.allocPrint(a, "---\ntags: [{s}]\n---\n", .{long});
         try expectIssue(a, src, .tag_too_long);
     }
@@ -637,7 +671,7 @@ test "conformance matrix: list limits" {
     // Frontmatter block larger than 64 KiB (single field, so the field-count
     // and title bounds cannot trip first).
     {
-        const big = "x" ** (max_frontmatter_bytes + 1);
+        const big = try repeatedBytes(a, 'x', max_frontmatter_bytes + 1);
         const src = try std.fmt.allocPrint(a, "---\nlegacyfield: {s}\n---\n", .{big});
         try expectIssue(a, src, .frontmatter_too_large);
     }

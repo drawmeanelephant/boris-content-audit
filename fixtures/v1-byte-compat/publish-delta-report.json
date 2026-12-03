@@ -1,7 +1,7 @@
 {
   "format_id": "boris-content-audit",
   "schema_version": 1,
-  "tool_version": "0.1.0",
+  "tool_version": "0.2.0",
   "mode": "poetry",
   "source_root_label": "content",
   "source_revision": null,

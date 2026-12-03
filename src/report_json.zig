@@ -298,6 +298,10 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         try util.appendJsonString(&buf, gpa, util.boris_grammar_pin);
         try buf.appendSlice(gpa, "}");
     }
+    if (opts.schema == .v2) {
+        try buf.appendSlice(gpa, ",\n  \"page_family\": ");
+        try util.appendJsonString(&buf, gpa, audit.page_family.jsonName());
+    }
     try buf.appendSlice(gpa, ",\n  \"mode\": \"poetry\",\n  \"source_root_label\": ");
     try util.appendJsonString(&buf, gpa, audit.source_root_label);
     try buf.appendSlice(gpa, ",\n  \"source_revision\": ");
