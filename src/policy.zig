@@ -129,15 +129,6 @@ pub const PolicyError = error{
     OutOfMemory,
 };
 
-fn getBool(v: std.json.Value, key: []const u8) ?bool {
-    if (v != .object) return null;
-    const f = v.object.get(key) orelse return null;
-    return switch (f) {
-        .bool => |b| b,
-        else => null,
-    };
-}
-
 fn collectStrings(gpa: std.mem.Allocator, v: std.json.Value) PolicyError![]const []const u8 {
     if (v != .array) return error.InvalidShape;
     var out: std.ArrayList([]const u8) = .empty;
@@ -160,6 +151,23 @@ pub fn parse(gpa: std.mem.Allocator, json_bytes: []const u8) PolicyError!Policy 
 
     var policy: Policy = .{};
     errdefer policy.deinit(gpa);
+
+    const known_top_level = [_][]const u8{
+        "schema_version",    "eligible_collections", "poetry_collections",
+        "excluded_statuses", "excluded_ids",         "placeholder",
+        "density_bands",     "exact_mappings",       "mapping_relation_kinds",
+    };
+    var key_it = root.object.iterator();
+    while (key_it.next()) |entry| {
+        var known = false;
+        for (known_top_level) |name| {
+            if (util.eql(entry.key_ptr.*, name)) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) return error.InvalidShape;
+    }
 
     // schema_version must equal 1 exactly: omitted or zero versions are never
     // accepted as schema 1.
@@ -211,14 +219,21 @@ pub fn parse(gpa: std.mem.Allocator, json_bytes: []const u8) PolicyError!Policy 
 
     if (root.object.get("placeholder")) |ph| {
         if (ph != .object) return error.InvalidShape;
+        var ph_keys = ph.object.iterator();
+        while (ph_keys.next()) |entry| {
+            if (!util.eql(entry.key_ptr.*, "exact_lines") and
+                !util.eql(entry.key_ptr.*, "title_prefixes") and
+                !util.eql(entry.key_ptr.*, "case_sensitive")) return error.InvalidShape;
+        }
         if (ph.object.get("exact_lines")) |el| {
             policy.placeholder.exact_lines = try collectStrings(gpa, el);
         }
         if (ph.object.get("title_prefixes")) |tp| {
             policy.placeholder.title_prefixes = try collectStrings(gpa, tp);
         }
-        if (getBool(ph, "case_sensitive")) |cs| {
-            policy.placeholder.case_sensitive = cs;
+        if (ph.object.get("case_sensitive")) |cs| {
+            if (cs != .bool) return error.InvalidShape;
+            policy.placeholder.case_sensitive = cs.bool;
         }
     }
 
@@ -418,6 +433,16 @@ test "duplicate poetry types in one eligibility list are rejected" {
     const a = arena.allocator();
     const json = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\",\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"}}";
     try std.testing.expectError(error.InvalidShape, parse(a, json));
+}
+
+test "unknown policy keys and non-boolean case sensitivity are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = "{\"schema_version\":1,\"eligible_collections\":{},\"poetry_collections\":{},";
+    try std.testing.expectError(error.InvalidShape, parse(a, prefix ++ "\"unknown\":true}"));
+    try std.testing.expectError(error.InvalidShape, parse(a, prefix ++ "\"placeholder\":{\"case_sensitive\":\"yes\"}}"));
+    try std.testing.expectError(error.InvalidShape, parse(a, prefix ++ "\"placeholder\":{\"unknown\":true}}"));
 }
 
 test "missing eligible_collections is rejected" {

@@ -12,7 +12,8 @@ CI. This document shows a workflow for a consumer repository.
    downloading a pinned, verified binary kit published from this repository.
 3. Runs the poetry audit into a temporary output directory (never into the
    content tree), **capturing the exit status** so findings never lose the
-   report.
+   report. On `pull_request`, audit policy is read from the trusted base ref,
+   never from the untrusted PR head.
 4. Uploads the complete report as an Actions artifact **even when the audit
    fails** (`if: always()`).
 5. Writes the Markdown executive summary to `$GITHUB_STEP_SUMMARY`
@@ -81,6 +82,15 @@ Pick exactly one path and delete the other from the workflow you copy. The
 **echo-only placeholder is never an operative step** — the audit must run a
 real binary.
 
+## Trusted policy on pull requests
+
+`pull_request` workflows run with the PR head checked out. Treating
+`content-audit-policy.json` from that checkout as audit policy would let a PR
+weaken or erase the rules being enforced. The workflow therefore extracts the
+policy from `github.base_ref` for pull requests and only uses the working-copy
+policy on trusted `main` pushes or manual dispatch. The content itself remains
+the PR head content being audited; only the rulebook comes from the base.
+
 ## Workflow file
 
 `.github/workflows/content-audit.yml` in the consumer repository:
@@ -124,6 +134,15 @@ jobs:
             content-audit/zig-out/bin/boris-content-audit \
             /usr/local/bin/boris-content-audit
 
+      - name: Resolve trusted audit policy
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --depth=1 origin "${{ github.base_ref }}"
+            git show FETCH_HEAD:content-audit-policy.json > /tmp/trusted-policy.json
+          else
+            cp content-audit-policy.json /tmp/trusted-policy.json
+          fi
+
       # ---- Audit with exit capture ----
       - name: Run poetry audit
         id: audit
@@ -134,7 +153,7 @@ jobs:
             --mode=poetry \
             --root=. \
             --content-root=content \
-            --policy=content-audit-policy.json \
+            --policy=/tmp/trusted-policy.json \
             --out=/tmp/poetry-audit \
             --format=all \
             --fail-on=structural
