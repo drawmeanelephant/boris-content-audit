@@ -219,9 +219,17 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     // live in the process arena for the run's lifetime instead of pointing
     // into a tree that a `defer parsed.deinit()` would free.
     if (previous_bytes) |prev| {
-        const prev_root = std.json.parseFromSliceLeaky(std.json.Value, gpa, prev, .{}) catch {
+        const parser_input = util.encodeJsonSurrogateescapeInput(gpa, prev) catch {
+            diag("boris-content-audit: out of memory decoding previous report\n", .{});
+            return @intFromEnum(ExitCode.io_error);
+        };
+        var prev_root = std.json.parseFromSliceLeaky(std.json.Value, gpa, parser_input, .{}) catch {
             diag("boris-content-audit: previous report is not valid JSON\n", .{});
             return @intFromEnum(ExitCode.contract);
+        };
+        util.decodeJsonSurrogateescapeStrings(gpa, &prev_root) catch {
+            diag("boris-content-audit: out of memory decoding previous report\n", .{});
+            return @intFromEnum(ExitCode.io_error);
         };
         audit_mod.compareDelta(&audit, gpa, prev_root, options.collections) catch |err| {
             diag("boris-content-audit: previous report incompatible: {s}\n", .{@errorName(err)});
@@ -383,29 +391,40 @@ fn buildSummaryList(gpa: std.mem.Allocator, final_path: []const u8, format: cli.
     return try artifacts.toOwnedSlice(gpa);
 }
 
+/// Shell-quote the reversible display encoding of a caller-controlled value
+/// for REPORT.md. The displayed command therefore remains strict UTF-8 even
+/// when an argument contains non-UTF-8 bytes; decoding the documented `\u`
+/// byte escapes after shell dequoting recovers the original argument bytes.
+fn appendShellQuotedDisplayValue(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    var displayed: std.ArrayList(u8) = .empty;
+    defer displayed.deinit(gpa);
+    try util.appendUtf8Display(&displayed, gpa, s);
+    try util.appendShellQuoted(buf, gpa, displayed.items);
+}
+
 fn buildRepro(gpa: std.mem.Allocator, options: *const cli.Options) ![]u8 {
     // The reproduction command never echoes absolute host paths: --root,
     // --policy, and --out render as stable placeholders so the report tree is
     // byte-identical across hosts and output dirs. Every caller-controlled
     // value that survives (content root, explicit revision, collection
-    // filters, format, fail-on) is emitted through util.appendShellQuoted so
-    // it keeps its exact argument boundary under a POSIX shell even when it
-    // contains spaces, quotes, or shell metacharacters; plain values stay
-    // byte-identical.
+    // filters, format, fail-on) is first rendered with the reversible display
+    // encoding and then shell-quoted so it stays one shell argument even when
+    // the displayed value contains spaces, quotes, or shell metacharacters;
+    // plain values without escapes stay byte-identical.
     var repro: std.ArrayList(u8) = .empty;
     errdefer repro.deinit(gpa);
     try repro.appendSlice(gpa, "boris-content-audit --mode=poetry --root=<project-root>");
     try repro.appendSlice(gpa, " --content-root=");
-    try util.appendShellQuoted(&repro, gpa, options.content_root);
+    try appendShellQuotedDisplayValue(&repro, gpa, options.content_root);
     if (options.policy_path != null) try repro.appendSlice(gpa, " --policy=<policy-file>");
     try repro.appendSlice(gpa, " --out=<output-dir>");
     if (options.source_revision) |r| {
         try repro.appendSlice(gpa, " --revision=");
-        try util.appendShellQuoted(&repro, gpa, r);
+        try appendShellQuotedDisplayValue(&repro, gpa, r);
     }
     for (options.collections) |c| {
         try repro.appendSlice(gpa, " --collection=");
-        try util.appendShellQuoted(&repro, gpa, c);
+        try appendShellQuotedDisplayValue(&repro, gpa, c);
     }
     if (options.format != .all) {
         try repro.appendSlice(gpa, " --format=");
@@ -1360,8 +1379,8 @@ test "schema v2 detects structured coverage change hidden by legacy encoding" {
     try std.testing.expectEqualStrings("missing", to_rows[0].object.get("state").?.string);
 
     const md_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out2}), a);
-    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "[{\"type\":\"haiku\",\"state\":\"missing\"},{\"type\":\"limerick\",\"state\":\"missing\"}]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "[{\"type\":\"haiku:missing,limerick\",\"state\":\"missing\"}]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "\\[{\"type\"\\:\"haiku\",\"state\"\\:\"missing\"},{\"type\"\\:\"limerick\",\"state\"\\:\"missing\"}\\]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "\\[{\"type\"\\:\"haiku\\:missing,limerick\",\"state\"\\:\"missing\"}\\]") != null);
 
     const html_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/changes.html", .{out2}), a);
     try std.testing.expect(std.mem.indexOf(u8, html_bytes, "[{&quot;type&quot;:&quot;haiku&quot;,&quot;state&quot;:&quot;missing&quot;},{&quot;type&quot;:&quot;limerick&quot;,&quot;state&quot;:&quot;missing&quot;}]") != null);
@@ -2880,6 +2899,37 @@ fn scanExceptions(io: std.Io, a: std.mem.Allocator, out_dir: []const u8, kind: [
     return count;
 }
 
+fn markdownEvidenceStringForTest(a: std.mem.Allocator, md: []const u8, kind: []const u8, label: []const u8) ![]const u8 {
+    const heading = try std.fmt.allocPrint(a, "### `{s}`", .{kind});
+    const heading_pos = std.mem.indexOf(u8, md, heading) orelse return error.MissingMarkdownExceptionHeading;
+    const label_text = try std.fmt.allocPrint(a, "{s} (JSON string):", .{label});
+    const after_heading = md[heading_pos..];
+    const label_pos = std.mem.indexOf(u8, after_heading, label_text) orelse return error.MissingMarkdownEvidenceLabel;
+    const rest = after_heading[label_pos + label_text.len ..];
+
+    var lines = std.mem.splitScalar(u8, rest, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "```")) continue;
+        const json_line = lines.next() orelse return error.MissingMarkdownEvidenceJson;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json_line, .{});
+        return parsed.value.string;
+    }
+    return error.MissingMarkdownEvidenceFence;
+}
+
+fn expectMarkdownExceptionMatchesJson(io: std.Io, a: std.mem.Allocator, out_dir: []const u8, md: []const u8, kind: []const u8) !void {
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_dir}), a);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_bytes, .{});
+    const exceptions = parsed.value.object.get("exceptions").?.array.items;
+    for (exceptions) |e| {
+        if (!util.eql(e.object.get("kind").?.string, kind)) continue;
+        try std.testing.expectEqualStrings(e.object.get("record_id").?.string, try markdownEvidenceStringForTest(a, md, kind, "Record ID"));
+        try std.testing.expectEqualStrings(e.object.get("detail").?.string, try markdownEvidenceStringForTest(a, md, kind, "Detail"));
+        return;
+    }
+    return error.MissingJsonException;
+}
+
 test "stale mapping key and non-source mapping target are structural" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2919,6 +2969,641 @@ test "stale mapping key and non-source mapping target are structural" {
         if (util.eql(id, "haikus/HAI-100")) hai100_alignment = rv.object.get("alignment").?.string;
     }
     try std.testing.expectEqualStrings("mapped", hai100_alignment);
+}
+
+test "filtered report retains stale exact mapping key for in-scope owner" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "stale-filter-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"], "mascots": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/HAI-GHOST": "lorelog/LLG-100"}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "stale_exact_mapping_key"));
+    const md_lorelog = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_lorelog}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md_lorelog, "stale_exact_mapping_key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_lorelog, "haikus/HAI-GHOST") != null);
+    const html_lorelog = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/exceptions.html", .{out_lorelog}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html_lorelog, "stale_exact_mapping_key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_lorelog, "haikus/HAI-GHOST") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_lorelog, "records physically located in the selected collections") != null);
+    const index_lorelog = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/index.html", .{out_lorelog}), a);
+    try std.testing.expect(std.mem.indexOf(u8, index_lorelog, "records physically located in the selected collections") != null);
+    const json_lorelog = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_lorelog}), a);
+    try std.testing.expect(std.mem.indexOf(u8, json_lorelog, "records physically located in the selected collections") != null);
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--format=all", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "stale_exact_mapping_key"));
+    const md_mascots = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_mascots}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md_mascots, "stale_exact_mapping_key") == null);
+    const html_mascots = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/exceptions.html", .{out_mascots}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html_mascots, "stale_exact_mapping_key") == null);
+}
+
+test "duplicate exact mapping populations stay ambiguous and scoped by key or target" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "duplicate-exact-mapping-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/Src.md", .data = "# Source\n" },
+        .{ .path = "haikus/Dupe.md", .data = "# Haiku\n\none\ntwo\nthree\n" },
+        .{ .path = "limericks/Shadow.md", .data = "---\nid: haikus/Dupe\n---\n# Limerick\n\none\ntwo\nthree\nfour\nfive\n" },
+    });
+    const policy_json = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\", \"limerick\"], \"mascots\": []}, \"poetry_collections\": {\"haikus\": \"haiku\", \"limericks\": \"limerick\"}, \"exact_mappings\": {\"haikus/Dupe\": \"lorelog/Src\"}}";
+    const policy_path = try writePolicyJson(io, a, root, policy_json);
+
+    var audit = try runParsedAudit(io, a, root, policy_json);
+    try std.testing.expectEqual(@as(usize, 1), countAuditExceptions(&audit, "duplicate_id"));
+    try std.testing.expectEqual(@as(usize, 1), countAuditExceptions(&audit, "ambiguous_mapping"));
+    try std.testing.expect(alignmentForPath(&audit, "haikus/Dupe.md").? == .ambiguous);
+    try std.testing.expect(alignmentForPath(&audit, "limericks/Shadow.md").? == .ambiguous);
+    try std.testing.expect(coverageForPathType(&audit, "lorelog/Src.md", "haiku").? == .ambiguous_mapping);
+    try std.testing.expect(coverageForPathType(&audit, "lorelog/Src.md", "limerick").? == .ambiguous_mapping);
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "ambiguous_mapping"));
+
+    const out_haikus = try std.fmt.allocPrint(a, "{s}/out-haikus", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_haikus, null, &.{ "--fail-on=structural", "--collection=haikus" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_haikus, "ambiguous_mapping"));
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "ambiguous_mapping"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "duplicate_id"));
+}
+
+test "malformed records do not satisfy exact keys but resolved targets retain stale findings" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "malformed-exact-key-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/Src.md", .data = "# Source\n" },
+        .{ .path = "haikus/Ghost.md", .data = "# Bad\n\n\xff" },
+    });
+    const policy_json = "{\"schema_version\": 1, \"eligible_collections\": {\"lorelog\": [\"haiku\"], \"mascots\": []}, \"poetry_collections\": {\"haikus\": \"haiku\"}, \"exact_mappings\": {\"haikus/Ghost\": \"lorelog/Src\"}}";
+    const policy_path = try writePolicyJson(io, a, root, policy_json);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{"--fail-on=structural"}));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "malformed_record"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "malformed_record"));
+
+    const out_haikus = try std.fmt.allocPrint(a, "{s}/out-haikus", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_haikus, null, &.{ "--fail-on=structural", "--collection=haikus" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_haikus, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_haikus, "malformed_record"));
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "malformed_record"));
+}
+
+test "unresolved exact mapping target does not scope by path prefix" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "stale-unresolved-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/www.example.com/HAI-[GHOST](notes):smile:$x^2$  NEXT\nLINE ": "lorelog/user@example.com/[MISSING](notes):smile:$x^2$  NEXT\nLINE "}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "missing_policy_target"));
+    const md_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_all}), a);
+    try expectMarkdownExceptionMatchesJson(io, a, out_all, md_all, "stale_exact_mapping_key");
+    try expectMarkdownExceptionMatchesJson(io, a, out_all, md_all, "missing_policy_target");
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_policy_target"));
+}
+
+test "markdown exception evidence ascii escapes unicode" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "unicode-evidence-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"haikus/cafe\u0301": "lorelog/LLG-100", "haikus/caf\u00e9": "lorelog/LLG-100", "haikus/a\u007fb": "lorelog/LLG-100", "haikus/ab": "lorelog/LLG-100", "haikus/a\rb": "lorelog/LLG-100", "haikus/a\nb": "lorelog/LLG-100", "haikus/a b": "lorelog/LLG-100", "haikus/a  b": "lorelog/LLG-100", "haikus/a   b": "lorelog/LLG-100"}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
+    try std.testing.expectEqual(@as(usize, 9), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+    const md_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_all}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/cafe\\u0301\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/caf\\u00e9\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/a\\u007fb\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/ab\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/a\\rb\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_all, "\"haikus/a\\nb\"") != null);
+
+    const html_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/exceptions.html", .{out_all}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "&quot;haikus/a\\rb&quot;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "&quot;haikus/a\\nb&quot;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "<td class=\"evidence\"><code>&quot;haikus/a b&quot;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "<td class=\"evidence\"><code>&quot;haikus/a  b&quot;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "<td class=\"evidence\"><code>&quot;haikus/a   b&quot;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_all, "\r") == null);
+    const css_all = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/audit.css", .{out_all}), a);
+    try std.testing.expect(std.mem.indexOf(u8, css_all, "td.evidence") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css_all, "white-space: pre-wrap") != null);
+}
+
+test "canonical json escaping preserves valid utf8 and escapes invalid bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+
+    try util.appendJsonString(&buf, a, "lorelog/\xff.md");
+    try std.testing.expectEqualStrings("\"lorelog/\\udcff.md\"", buf.items);
+
+    buf.clearRetainingCapacity();
+    try util.appendJsonString(&buf, a, "lorelog/\xc3\xbf.md");
+    try std.testing.expectEqualStrings("\"lorelog/\xc3\xbf.md\"", buf.items);
+}
+
+test "json evidence escaping distinguishes invalid bytes from unicode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+
+    try util.appendJsonEvidenceString(&buf, a, "lorelog/\xff.md");
+    try std.testing.expectEqualStrings("\"lorelog/\\udcff.md\"", buf.items);
+
+    buf.clearRetainingCapacity();
+    try util.appendJsonEvidenceString(&buf, a, "lorelog/\xc3\xbf.md");
+    try std.testing.expectEqualStrings("\"lorelog/\\u00ff.md\"", buf.items);
+}
+
+test "emitted surrogateescape report is accepted and identity metadata is validated" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "surrogate-prev-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+        .{ .path = "lorelog/dup-a.md", .data = "---\nid: lorelog/DUP\nparent: lorelog\nstatus: published\n---\n# A\n" },
+        .{ .path = "lorelog/dup-b.md", .data = "---\nid: lorelog/DUP\nparent: lorelog\nstatus: published\n---\n# B\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const filter = try std.fmt.allocPrint(a, "--collection=bad{s}", .{"\xff"});
+    const out_base = try std.fmt.allocPrint(a, "{s}/out-base", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_base, null, &.{ filter, "--fail-on=none" }));
+
+    const json_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_base}), a);
+    try std.testing.expect(std.mem.indexOf(u8, json_bytes, "bad\\udcff") != null);
+
+    const prev = try std.fmt.allocPrint(a, "{s}/report.json", .{out_base});
+    const out_delta = try std.fmt.allocPrint(a, "{s}/out-delta", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_delta, prev, &.{ filter, "--fail-on=none" }));
+    const delta_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_delta}), a);
+    try std.testing.expect(std.mem.indexOf(u8, delta_bytes, "\"delta\": {\"present\": true") != null);
+
+    // The compatibility loader must decode surrogateescape strings before the
+    // schema-v1 identity metadata validator runs. Keep the invalid-byte
+    // collection filter intact, corrupt only the identity completeness token
+    // (both spellings are six bytes), and require strict rejection.
+    const marker = "\"completeness\": \"global\"";
+    const marker_pos = std.mem.indexOf(u8, json_bytes, marker) orelse return error.MissingIdentityMetadata;
+    const mutated = try a.dupe(u8, json_bytes);
+    const value_pos = marker_pos + marker.len - "global".len;
+    @memcpy(mutated[value_pos .. value_pos + "global".len], "scoped");
+    const mutated_prev = try std.fmt.allocPrint(a, "{s}/previous-invalid-identity.json", .{root});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mutated_prev, .data = mutated });
+    const out_invalid_identity = try std.fmt.allocPrint(a, "{s}/out-invalid-identity", .{root});
+    try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, policy_path, out_invalid_identity, mutated_prev, &.{ filter, "--fail-on=none" }));
+}
+
+test "non-utf8 collection bytes are valid reversible text in markdown and html" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "nonutf8-filter-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const filter = try std.fmt.allocPrint(a, "--collection=bad{s}", .{"\xff"});
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{filter}));
+
+    const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(md));
+    try std.testing.expect(std.mem.indexOf(u8, md, "bad\\udcff") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "\xff") == null);
+
+    const pages = [_][]const u8{ "index.html", "coverage.html", "density.html", "alignment.html", "exceptions.html", "changes.html" };
+    for (pages) |page| {
+        const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/{s}", .{ out_dir, page }), a);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(html));
+        try std.testing.expect(std.mem.indexOf(u8, html, "\xff") == null);
+    }
+    const index = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/index.html", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, index, "bad\\udcff") != null);
+}
+
+test "html alignment escapes non-utf8 source path bytes" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const site_path = try tmpPath(a, tmp, "site");
+    try std.Io.Dir.cwd().createDirPath(io, site_path);
+    var site_dir = try std.Io.Dir.cwd().openDir(io, site_path, .{});
+    defer site_dir.close(io);
+
+    const records = try a.alloc(audit_mod.Record, 1);
+    records[0] = .{
+        .id = null,
+        .collection = "haikus",
+        .source_path = "haikus/bad\xff.md",
+        .kind = .poetry,
+        .poetry_type = "haiku",
+        .malformed_reason = .invalid_utf8,
+        .alignment = .malformed_record,
+    };
+    const audit: audit_mod.Audit = .{
+        .records = records,
+        .policy = .{},
+        .policy_digest = "",
+        .source_root_label = "content",
+        .source_revision = null,
+    };
+    try report_html.emitAll(a, &audit, &.{}, site_dir, io);
+
+    const pages = [_][]const u8{ "index.html", "coverage.html", "density.html", "alignment.html", "exceptions.html", "changes.html" };
+    for (pages) |page| {
+        const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/{s}", .{ site_path, page }), a);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(html));
+        try std.testing.expect(std.mem.indexOf(u8, html, "\xff") == null);
+    }
+    const alignment = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/alignment.html", .{site_path}), a);
+    try std.testing.expect(std.mem.indexOf(u8, alignment, "haikus/bad\\udcff.md") != null);
+}
+
+test "whitespace-distinct machine values use reversible rendered escapes" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "identity-space-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{ "--fail-on=none", "--collection=bad x", "--collection=bad  x", "--collection=bad   x" }));
+
+    const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(md));
+    try std.testing.expect(std.mem.indexOf(u8, md, "bad\\u0020x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "bad\\u0020\\u0020x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "bad\\u0020\\u0020\\u0020x") != null);
+
+    const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/index.html", .{out_dir}), a);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(html));
+    try std.testing.expect(std.mem.indexOf(u8, html, "bad\\u0020x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "bad\\u0020\\u0020x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "bad\\u0020\\u0020\\u0020x") != null);
+}
+
+test "control-byte machine identities remain distinct in markdown and html" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "identity-control-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/nul.md", .data = "---\nid: haikus/P\x00B\ntitle: Nul\n---\n# Nul\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/plain.md", .data = "---\nid: haikus/PB\ntitle: Plain\n---\n# Plain\n\none\ntwo\nthree\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--fail-on=none"}));
+
+    const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/P\\u0000B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/PB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/P\x00B") == null);
+
+    const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/alignment.html", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/P\\u0000B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/PB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/P\x00B") == null);
+}
+
+test "unicode normalization forms remain distinct in machine identity display" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "identity-normalization-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/nfd.md", .data = "---\nid: haikus/cafe\xcc\x81\ntitle: NFD\n---\n# NFD\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/nfc.md", .data = "---\nid: haikus/caf\xc3\xa9\ntitle: NFC\n---\n# NFC\n\none\ntwo\nthree\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--fail-on=none"}));
+
+    const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/cafe\\u0301") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/caf\\u00e9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/cafe\xcc\x81") == null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "haikus/caf\xc3\xa9") == null);
+
+    const html = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/alignment.html", .{out_dir}), a);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/cafe\\u0301") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/caf\\u00e9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/cafe\xcc\x81") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "haikus/caf\xc3\xa9") == null);
+}
+
+test "exception scope uses the originating record before path fallback" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "exception-origin-scope-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+        .{ .path = "haikus/mapped.md", .data = "---\nid: haikus/H-IN\nparent: lorelog/LLG-100\nx_legacy: true\ntitle: In\n---\n# In\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/wrong-prefix.md", .data = "---\nid: lorelog/H-OUT\nparent: lorelog/MISSING\ntitle: Out\n---\n# Out\n\none\ntwo\nthree\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "missing_target"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "legacy_field"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_target"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "legacy_field"));
+}
+
+test "canonical id matching another path does not capture exception scope" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "shadow-path-scope-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/shadow.md", .data = "---\nid: lorelog/L\nparent: lorelog\nstatus: published\n---\n# L\n" },
+        .{ .path = "haikus/trigger.md", .data = "---\nid: lorelog/shadow.md\nparent: lorelog/MISSING\ntitle: Trigger\n---\n# Trigger\n\none\ntwo\nthree\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_haikus = try std.fmt.allocPrint(a, "{s}/out-haikus", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_haikus, null, &.{ "--fail-on=structural", "--format=all", "--collection=haikus" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_haikus, "missing_target"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_target"));
+}
+
+test "record-specific findings do not leak through duplicate ids" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "duplicate-origin-scope-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/source.md", .data = "---\nid: shared/ID\nparent: lorelog\nstatus: published\nrelations: [relates_to=missing/ID]\n---\n# L\n" },
+        .{ .path = "mascots/source.md", .data = "---\nid: shared/ID\nparent: mascots\nstatus: published\n---\n# M\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"], "mascots": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--format=all", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_mascots, "duplicate_id"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "dead_reference"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "duplicate_id"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "dead_reference"));
+}
+
+test "collection role overlap scopes by policy collection" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "overlap-scope-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "mascots/record.md", .data = "---\nid: lorelog\nparent: mascots\nstatus: published\n---\n# Record\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"], "mascots": ["haiku"]}, "poetry_collections": {"lorelog": "haiku"}, "exact_mappings": {}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_lorelog, "collection_role_overlap"));
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--format=all", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "collection_role_overlap"));
+}
+
+test "absent exact mapping keys do not scope by key path prefix" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "stale-key-prefix-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "lorelog/llg-100.md", .data = "---\nid: lorelog/LLG-100\nparent: lorelog\nstatus: published\n---\n# 100\n" },
+        .{ .path = "mascots/mas-100.md", .data = "---\nid: mascots/MAS-100\nparent: mascots\nstatus: published\n---\n# M\n" },
+    });
+    const policy =
+        \\{"schema_version": 1, "eligible_collections": {"lorelog": ["haiku"], "mascots": ["haiku"]}, "poetry_collections": {"haikus": "haiku"}, "exact_mappings": {"lorelog/GHOST": "lorelog/MISSING", "lorelog/GHOST-MAS": "mascots/MAS-100"}}
+    ;
+    const policy_path = try writePolicyJson(io, a, root, policy);
+
+    const out_all = try std.fmt.allocPrint(a, "{s}/out-all", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_all, null, &.{ "--fail-on=structural", "--format=all" }));
+    try std.testing.expectEqual(@as(usize, 2), try scanExceptions(io, a, out_all, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_all, "missing_policy_target"));
+
+    const out_lorelog = try std.fmt.allocPrint(a, "{s}/out-lorelog", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_lorelog, null, &.{ "--fail-on=structural", "--format=all", "--collection=lorelog" }));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_lorelog, "missing_policy_target"));
+
+    const out_mascots = try std.fmt.allocPrint(a, "{s}/out-mascots", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_mascots, null, &.{ "--fail-on=structural", "--format=all", "--collection=mascots" }));
+    try std.testing.expectEqual(@as(usize, 1), try scanExceptions(io, a, out_mascots, "stale_exact_mapping_key"));
+    try std.testing.expectEqual(@as(usize, 0), try scanExceptions(io, a, out_mascots, "missing_policy_target"));
 }
 
 test "valid evidence plus one dead evidence target resolves owner and fails the structural gate" {

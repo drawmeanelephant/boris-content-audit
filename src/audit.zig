@@ -171,9 +171,15 @@ pub const Exception = struct {
     severity: Severity,
     record_id: []const u8,
     detail: []const u8,
+    /// Exact-mapping target used to scope policy table diagnostics. Internal
+    /// report-filtering provenance only; it is not serialized in schema v1/v2.
+    scope_target: ?[]const u8 = null,
+    /// Collection named by a collection-role policy diagnostic.
+    scope_collection: ?[]const u8 = null,
     /// Structured schema-v2 provenance for the records or logical targets
     /// implicated in this diagnostic. Schema v1 omits this compatibility-only
-    /// field; scoped filtering uses origin_path/record identity instead.
+    /// field; scoped filtering uses origin_path/record identity and the
+    /// internal exact-mapping/collection scope fields instead.
     participants: []const ExceptionParticipant = &.{},
     /// Physical file that authored or caused a record-scoped diagnostic.
     /// Canonical-display diagnostics (notably duplicate_id) leave this null;
@@ -542,6 +548,7 @@ pub fn run(
                 .kind = "collection_role_overlap",
                 .severity = .structural,
                 .record_id = pc.key_ptr.*,
+                .scope_collection = pc.key_ptr.*,
                 .detail = "collection is listed in both eligible_collections and poetry_collections",
             });
         }
@@ -807,6 +814,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = "policy exact_mappings key names a poetry id that does not exist in the canonical index",
+                .scope_target = owner,
                 .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "owner", owner),
             });
         } else if (key_hits.?.len != 1) {
@@ -815,6 +823,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = "policy exact_mappings key resolves to multiple canonical records and does not identify one poetry record",
+                .scope_target = owner,
                 .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "owner", owner),
             });
         } else if (audit.records[key_hits.?[0]].kind != .poetry) {
@@ -823,6 +832,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = "policy exact_mappings key does not resolve to a poetry record",
+                .scope_target = owner,
                 .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "owner", owner),
             });
         }
@@ -834,6 +844,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' does not exist in the canonical index", .{owner}),
+                .scope_target = owner,
                 .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "target", owner),
             });
         } else if (owner_hits.?.len != 1) {
@@ -842,6 +853,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                 .severity = .structural,
                 .record_id = poetry_key,
                 .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' resolves to multiple canonical records and does not identify one source record", .{owner}),
+                .scope_target = owner,
                 .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "target", owner),
             });
         } else {
@@ -852,6 +864,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' exists but is not a source record", .{owner}),
+                    .scope_target = owner,
                     .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "target", owner),
                 });
             } else if (!audit.policy.isEligibleSourceCollection(audit.records[owner_index].collection)) {
@@ -860,6 +873,7 @@ fn validatePolicyMappingTable(audit: *Audit, gpa: std.mem.Allocator) !void {
                     .severity = .structural,
                     .record_id = poetry_key,
                     .detail = try std.fmt.allocPrint(gpa, "policy exact_mappings target '{s}' is a source record but its collection is not an eligible source collection", .{owner}),
+                    .scope_target = owner,
                     .participants = try participantsForIdPair(audit, gpa, "poetry", poetry_key, "target", owner),
                 });
             }
@@ -1721,9 +1735,17 @@ pub fn recordInScope(audit: *const Audit, rec: *const Record, filter: []const []
     return physicalInScope(rec.collection, filter);
 }
 
+fn exactMappingTargetInScope(audit: *const Audit, target: []const u8, filter: []const []const u8) bool {
+    const hits = audit.index.get(target) orelse return false;
+    for (hits) |i| {
+        if (audit.records[i].kind == .source and physicalInScope(audit.records[i].collection, filter)) return true;
+    }
+    return false;
+}
+
 /// Map an exception's `record_id` (a canonical id or a content-root-relative
 /// path) back to its record so exceptions can be scoped by the same rule.
-pub fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []const []const u8) bool {
+fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []const []const u8) bool {
     if (filter.len == 0) return true;
     if (audit.index.get(record_id)) |hits| {
         for (hits) |i| {
@@ -1732,12 +1754,18 @@ pub fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []con
         // An indexed id is scoped exclusively by its physical participant
         // records. Falling through to the lexical id path would mis-scope an
         // explicit override such as other/Duplicate.md claiming lorelog/X.
+        // Physical-path diagnostics carry origin_path instead of relying on
+        // this canonical-id lookup fallback.
         return false;
     }
     return physicalInScope(collectionOfPath(record_id), filter);
 }
 
-/// Scope an exception by its provenance. Canonical/population diagnostics
+/// Scope an exception by its most specific provenance. Exact-mapping policy
+/// exceptions belong to the scope of either side of the declared mapping: a
+/// stale key has no record to map back to, but a resolved target still names
+/// the source collection that owns the mapping. Collection-role diagnostics
+/// use their policy collection directly. Canonical/population diagnostics
 /// (for example duplicate_id) intentionally use the canonical participant
 /// set; record-authored diagnostics use the physical origin record even when
 /// their display record_id collides with another record's explicit canonical
@@ -1745,6 +1773,17 @@ pub fn recordIdInScope(audit: *const Audit, record_id: []const u8, filter: []con
 /// by a mapped poem remain visible in that poem's source-collection report.
 pub fn exceptionInScope(audit: *const Audit, e: *const Exception, filter: []const []const u8) bool {
     if (filter.len == 0) return true;
+    if (e.scope_target) |target| {
+        if (audit.index.get(e.record_id)) |hits| {
+            for (hits) |i| {
+                if (recordInScope(audit, &audit.records[i], filter)) return true;
+            }
+        }
+        return exactMappingTargetInScope(audit, target, filter);
+    }
+    if (e.scope_collection) |collection| {
+        return physicalInScope(collection, filter);
+    }
     if (e.origin_path) |path| {
         for (audit.records) |*rec| {
             if (util.eql(rec.source_path, path)) return recordInScope(audit, rec, filter);
