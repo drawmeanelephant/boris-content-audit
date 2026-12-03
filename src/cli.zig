@@ -6,10 +6,10 @@
 const std = @import("std");
 const util = @import("util.zig");
 
-/// Tool id printed by `--version`/`-V`. Kept in lockstep with the Boris
-/// release whose grammar this tool mirrors (see the README "Boris pins"); a
-/// pinned-id test enforces the lockstep, since this tool never imports `src/`.
-pub const tool_id = "boris-content-audit/0.8.2";
+/// Compatibility release id printed by `--version`/`-V`. Its numeric
+/// component currently advances with the Boris grammar pin; report schema v2
+/// exposes that pin and the audit-tool implementation version separately.
+pub const tool_id = util.release_id;
 
 pub const Mode = enum {
     poetry,
@@ -239,7 +239,7 @@ pub const help_text =
     \\  --policy=FILE                 Optional versioned JSON policy defining editorial
     \\                                expectations (eligible/poetry collections, placeholder
     \\                                signatures, density bands, exact mappings).
-    \\  --previous-report=FILE        Optional earlier report.json for delta comparison.
+    \\  --previous-report=FILE        Optional earlier schema-v1 report.json for delta comparison.
     \\  --collection=NAME             Repeatable filter restricting coverage/records.
     \\  --format=json|markdown|html|all  Report formats to emit (default all).
     \\  --quiet                       Suppress the summary line.
@@ -247,7 +247,7 @@ pub const help_text =
     \\                                (default structural).
     \\  --revision=STRING             Optional explicit source revision (never host-derived).
     \\  --help                        Show this help.
-    \\  --version                     Print the tool id and exit.
+    \\  --version                     Print the audit-tool id and exit.
     \\
     \\Exit codes:
     \\  0  audit completed, no selected failure class triggered

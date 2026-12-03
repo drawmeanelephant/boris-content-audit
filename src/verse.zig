@@ -45,6 +45,18 @@ pub const MalformedUnit = struct {
     expected_lines: usize,
     actual_lines: usize,
     first_line: []const u8,
+    /// Zero-based index in the deterministic sequence of candidate verse
+    /// blocks (complete and malformed) analyzed for this record.
+    unit_index: usize,
+    /// One-based line numbers in the source file when supplied by the caller;
+    /// analyze() defaults them to body-relative lines beginning at 1.
+    start_line: usize,
+    end_line: usize,
+};
+
+const BlockLine = struct {
+    text: []const u8,
+    line: usize,
 };
 
 pub const Result = struct {
@@ -147,6 +159,12 @@ fn lineIsExactPlaceholder(policy_placeholder: policy_mod.PlaceholderPolicy, line
 /// Unsupported shapes return a zero result: their verse is never counted as
 /// paragraph units.
 pub fn analyze(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_placeholder: policy_mod.PlaceholderPolicy, title: ?[]const u8) !Result {
+    return analyzeAt(gpa, body, shape, policy_placeholder, title, 1);
+}
+
+/// Analyze a record body whose first byte begins at `body_start_line` in its
+/// source file. Line numbers are one-based and stable across hosts.
+pub fn analyzeAt(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_placeholder: policy_mod.PlaceholderPolicy, title: ?[]const u8, body_start_line: usize) !Result {
     if (!shape.supported) {
         return .{
             .units = &.{},
@@ -164,14 +182,16 @@ pub fn analyze(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_pl
 
     const title_stub = titleIsPlaceholder(policy_placeholder, title);
 
-    var block: std.ArrayList([]const u8) = .empty;
+    var block: std.ArrayList(BlockLine) = .empty;
     defer block.deinit(gpa);
     var in_fence = false;
     var fence_char: u8 = 0;
     var fence_len: usize = 0;
+    var candidate_index: usize = 0;
+    var line_number = body_start_line;
 
     var lines = std.mem.splitScalar(u8, body, '\n');
-    while (lines.next()) |raw_line| {
+    while (lines.next()) |raw_line| : (line_number += 1) {
         const line = stripCr(raw_line);
         if (!in_fence) {
             if (fenceOf(line, false)) |f| {
@@ -181,7 +201,10 @@ pub fn analyze(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_pl
                 in_fence = true;
                 fence_char = f.char;
                 fence_len = f.len;
-                if (block.items.len > 0) try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder);
+                if (block.items.len > 0) {
+                    try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder, candidate_index);
+                    candidate_index += 1;
+                }
                 continue;
             }
         } else {
@@ -198,16 +221,24 @@ pub fn analyze(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_pl
             continue;
         }
         if (isHeading(line)) {
-            if (block.items.len > 0) try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder);
+            if (block.items.len > 0) {
+                try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder, candidate_index);
+                candidate_index += 1;
+            }
             continue;
         }
         if (isBlank(line)) {
-            if (block.items.len > 0) try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder);
+            if (block.items.len > 0) {
+                try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder, candidate_index);
+                candidate_index += 1;
+            }
             continue;
         }
-        try block.append(gpa, line);
+        try block.append(gpa, .{ .text = line, .line = line_number });
     }
-    if (block.items.len > 0) try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder);
+    if (block.items.len > 0) {
+        try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder, candidate_index);
+    }
 
     var placeholder_count: usize = 0;
     for (units.items) |u| {
@@ -228,12 +259,13 @@ pub fn analyze(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_pl
 
 fn flushBlock(
     gpa: std.mem.Allocator,
-    block: *std.ArrayList([]const u8),
+    block: *std.ArrayList(BlockLine),
     units: *std.ArrayList(Unit),
     malformed: *std.ArrayList(MalformedUnit),
     shape: Shape,
     title_stub: bool,
     policy_placeholder: policy_mod.PlaceholderPolicy,
+    unit_index: usize,
 ) !void {
     const count = block.items.len;
     const lines = block.items[0..count];
@@ -242,7 +274,10 @@ fn flushBlock(
             try malformed.append(gpa, .{
                 .expected_lines = expected,
                 .actual_lines = count,
-                .first_line = lines[0],
+                .first_line = lines[0].text,
+                .unit_index = unit_index,
+                .start_line = lines[0].line,
+                .end_line = lines[count - 1].line,
             });
             block.clearRetainingCapacity();
             return;
@@ -255,8 +290,8 @@ fn flushBlock(
         // otherwise substantive unit must not mark the whole unit placeholder.
         placeholder = true;
         for (lines) |l| {
-            if (isBlank(l)) continue;
-            if (!lineIsExactPlaceholder(policy_placeholder, l)) {
+            if (isBlank(l.text)) continue;
+            if (!lineIsExactPlaceholder(policy_placeholder, l.text)) {
                 placeholder = false;
                 break;
             }
@@ -264,7 +299,7 @@ fn flushBlock(
     }
     // Copy the line pointers: the block buffer is reused for the next block.
     const owned_lines = try gpa.alloc([]const u8, count);
-    @memcpy(owned_lines, lines);
+    for (lines, 0..) |entry, i| owned_lines[i] = entry.text;
     try units.append(gpa, .{ .lines = owned_lines, .placeholder = placeholder });
     block.clearRetainingCapacity();
 }
@@ -315,6 +350,19 @@ test "haiku malformed block is reported separately" {
     try std.testing.expectEqual(r.malformed_count, 1);
     try std.testing.expectEqual(r.malformed_units[0].actual_lines, 4);
     try std.testing.expectEqual(r.malformed_units[0].expected_lines, 3);
+}
+
+test "malformed unit evidence carries stable index and source lines" {
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = "a\nb\nc\n\nx\ny\n";
+    const r = try analyzeAt(a, body, shapeForType("haiku"), ph_default, "T", 7);
+    try std.testing.expectEqual(r.complete_count, 1);
+    try std.testing.expectEqual(r.malformed_count, 1);
+    try std.testing.expectEqual(r.malformed_units[0].unit_index, 1);
+    try std.testing.expectEqual(r.malformed_units[0].start_line, 11);
+    try std.testing.expectEqual(r.malformed_units[0].end_line, 12);
 }
 
 test "limerick five line blocks" {

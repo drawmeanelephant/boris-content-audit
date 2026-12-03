@@ -8,9 +8,15 @@ const std = @import("std");
 const util = @import("util.zig");
 const audit_mod = @import("audit.zig");
 
+pub const Schema = enum {
+    v1,
+    v2,
+};
+
 pub const EmitOptions = struct {
     format: []const u8 = "all", // json | markdown | html | all
     collections: []const []const u8 = &.{},
+    schema: Schema = .v1,
 };
 
 fn isSelected(opts: *const EmitOptions, collection: []const u8) bool {
@@ -77,11 +83,118 @@ fn evidenceList(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, rec: *const aud
     try buf.appendSlice(gpa, "]");
 }
 
+fn appendCoverageStates(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, states: []const audit_mod.CoverageState) !void {
+    try buf.append(gpa, '[');
+    for (states, 0..) |state, i| {
+        if (i > 0) try buf.appendSlice(gpa, ", ");
+        try buf.appendSlice(gpa, "{\"type\": ");
+        try util.appendJsonString(buf, gpa, state.type_name);
+        try buf.appendSlice(gpa, ", \"state\": ");
+        try util.appendJsonString(buf, gpa, state.state.jsonName());
+        try buf.appendSlice(gpa, "}");
+    }
+    try buf.append(gpa, ']');
+}
+
+fn appendStructuredCoverage(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, rec: *const audit_mod.Record) !void {
+    try buf.append(gpa, '[');
+    for (rec.coverage_types, rec.coverage_classes, 0..) |type_name, class, i| {
+        if (i > 0) try buf.appendSlice(gpa, ", ");
+        try buf.appendSlice(gpa, "{\"type\": ");
+        try util.appendJsonString(buf, gpa, type_name);
+        try buf.appendSlice(gpa, ", \"state\": ");
+        try util.appendJsonString(buf, gpa, class.jsonName());
+        try buf.appendSlice(gpa, "}");
+    }
+    try buf.append(gpa, ']');
+}
+
+fn appendEvidenceExcerpt(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, line: []const u8) !void {
+    const max_excerpt_bytes: usize = 160;
+    if (line.len <= max_excerpt_bytes) {
+        try util.appendJsonString(buf, gpa, line);
+        return;
+    }
+    var end = max_excerpt_bytes;
+    while (end > 0 and (line[end] & 0xc0) == 0x80) end -= 1;
+    const clipped = try std.fmt.allocPrint(gpa, "{s}…", .{line[0..end]});
+    try util.appendJsonString(buf, gpa, clipped);
+}
+
+fn appendMalformedUnitDetails(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, rec: *const audit_mod.Record) !void {
+    try buf.append(gpa, '[');
+    if (rec.verse) |v| {
+        for (v.malformed_units, 0..) |unit, i| {
+            if (i > 0) try buf.appendSlice(gpa, ", ");
+            try buf.appendSlice(gpa, "{\"source_path\": ");
+            try util.appendJsonString(buf, gpa, rec.source_path);
+            try buf.appendSlice(gpa, ", \"unit_index\": ");
+            try util.appendJsonNumber(buf, gpa, unit.unit_index);
+            try buf.appendSlice(gpa, ", \"start_line\": ");
+            try util.appendJsonNumber(buf, gpa, unit.start_line);
+            try buf.appendSlice(gpa, ", \"end_line\": ");
+            try util.appendJsonNumber(buf, gpa, unit.end_line);
+            try buf.appendSlice(gpa, ", \"expected_shape\": {\"kind\": \"line_block\", \"lines\": ");
+            try util.appendJsonNumber(buf, gpa, unit.expected_lines);
+            try buf.appendSlice(gpa, "}, \"observed_shape\": {\"kind\": \"line_block\", \"lines\": ");
+            try util.appendJsonNumber(buf, gpa, unit.actual_lines);
+            try buf.appendSlice(gpa, "}, \"excerpt\": ");
+            try appendEvidenceExcerpt(buf, gpa, unit.first_line);
+            try buf.appendSlice(gpa, "}");
+        }
+    }
+    try buf.append(gpa, ']');
+}
+
+fn appendExceptionObject(
+    buf: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+    e: *const audit_mod.Exception,
+    schema: Schema,
+) !void {
+    if (schema == .v1) {
+        try buf.appendSlice(gpa, "{\"kind\": ");
+        try util.appendJsonString(buf, gpa, e.kind);
+        try buf.appendSlice(gpa, ", \"severity\": ");
+        try util.appendJsonString(buf, gpa, e.severity.jsonName());
+        try buf.appendSlice(gpa, ", \"record_id\": ");
+        try util.appendJsonString(buf, gpa, e.record_id);
+        try buf.appendSlice(gpa, ", \"detail\": ");
+        try util.appendJsonString(buf, gpa, e.detail);
+        try buf.appendSlice(gpa, "}");
+        return;
+    }
+
+    try buf.appendSlice(gpa, "{\"rule_id\": ");
+    try util.appendJsonString(buf, gpa, e.kind);
+    try buf.appendSlice(gpa, ", \"severity\": ");
+    try util.appendJsonString(buf, gpa, e.severity.jsonName());
+    try buf.appendSlice(gpa, ", \"subject\": ");
+    try util.appendJsonString(buf, gpa, e.record_id);
+    try buf.appendSlice(gpa, ", \"participants\": [");
+    for (e.participants, 0..) |participant, i| {
+        if (i > 0) try buf.appendSlice(gpa, ", ");
+        try buf.appendSlice(gpa, "{\"role\": ");
+        try util.appendJsonString(buf, gpa, participant.role);
+        try buf.appendSlice(gpa, ", \"id\": ");
+        try util.appendJsonString(buf, gpa, participant.id);
+        if (participant.source_path) |source_path| {
+            try buf.appendSlice(gpa, ", \"source_path\": ");
+            try util.appendJsonString(buf, gpa, source_path);
+        }
+        try buf.appendSlice(gpa, "}");
+    }
+    try buf.appendSlice(gpa, "], \"detail\": ");
+    try util.appendJsonString(buf, gpa, e.detail);
+    try buf.appendSlice(gpa, "}");
+}
+
 fn appendRecordObject(
     buf: *std.ArrayList(u8),
     gpa: std.mem.Allocator,
     rec: *const audit_mod.Record,
     audit: *const audit_mod.Audit,
+    schema: Schema,
 ) !void {
     try buf.appendSlice(gpa, "{\"id\": ");
     if (rec.id) |id| {
@@ -131,12 +244,20 @@ fn appendRecordObject(
     // Unsupported shapes report exactly one malformed/unsupported unit so the
     // per-record figure always agrees with the aggregate verse_totals row.
     try util.appendJsonNumber(buf, gpa, if (rec.unsupported_shape) 1 else (if (rec.verse) |v| v.malformed_count else 0));
+    if (schema == .v2) {
+        try buf.appendSlice(gpa, ", \"malformed_unit_details\": ");
+        try appendMalformedUnitDetails(buf, gpa, rec);
+    }
     try buf.appendSlice(gpa, ", \"density_in_band\": ");
     try util.appendJsonBool(buf, gpa, recDensityInBand(audit, rec));
     try buf.appendSlice(gpa, ", \"coverage\": ");
     if (rec.kind == .source) {
-        const cov = try audit_mod.coverageSummary(gpa, rec);
-        try util.appendJsonString(buf, gpa, cov);
+        if (schema == .v1) {
+            const cov = try audit_mod.coverageSummary(gpa, rec);
+            try util.appendJsonString(buf, gpa, cov);
+        } else {
+            try appendStructuredCoverage(buf, gpa, rec);
+        }
     } else {
         try buf.appendSlice(gpa, "null");
     }
@@ -162,9 +283,21 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try buf.appendSlice(gpa, "  \"format_id\": ");
     try util.appendJsonString(&buf, gpa, util.format_id);
     try buf.appendSlice(gpa, ",\n  \"schema_version\": ");
-    try buf.print(gpa, "{d}", .{util.report_schema_version});
-    try buf.appendSlice(gpa, ",\n  \"tool_version\": ");
-    try util.appendJsonString(&buf, gpa, util.tool_version);
+    try buf.print(gpa, "{d}", .{if (opts.schema == .v1) util.report_schema_version else util.report_schema_v2_version});
+    if (opts.schema == .v1) {
+        try buf.appendSlice(gpa, ",\n  \"tool_version\": ");
+        try util.appendJsonString(&buf, gpa, util.audit_tool_version);
+    } else {
+        try buf.appendSlice(gpa, ",\n  \"tool\": {\"id\": ");
+        try util.appendJsonString(&buf, gpa, util.format_id);
+        try buf.appendSlice(gpa, ", \"version\": ");
+        try util.appendJsonString(&buf, gpa, util.audit_tool_version);
+        try buf.appendSlice(gpa, ", \"release_id\": ");
+        try util.appendJsonString(&buf, gpa, util.release_id);
+        try buf.appendSlice(gpa, ", \"boris_grammar_pin\": ");
+        try util.appendJsonString(&buf, gpa, util.boris_grammar_pin);
+        try buf.appendSlice(gpa, "}");
+    }
     try buf.appendSlice(gpa, ",\n  \"mode\": \"poetry\",\n  \"source_root_label\": ");
     try util.appendJsonString(&buf, gpa, audit.source_root_label);
     try buf.appendSlice(gpa, ",\n  \"source_revision\": ");
@@ -194,9 +327,11 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (hits.len > 1) try duplicate_ids.append(gpa, entry.key_ptr.*);
     }
     util.sortStrings(gpa, duplicate_ids.items);
-    try buf.appendSlice(gpa, ",\n  \"identity\": {\"completeness\": \"global\", \"duplicate_canonical_ids\": ");
-    try appendIdArray(&buf, gpa, duplicate_ids.items);
-    try buf.appendSlice(gpa, "}");
+    if (opts.schema == .v2 or duplicate_ids.items.len > 0) {
+        try buf.appendSlice(gpa, ",\n  \"identity\": {\"completeness\": \"global\", \"duplicate_canonical_ids\": ");
+        try appendIdArray(&buf, gpa, duplicate_ids.items);
+        try buf.appendSlice(gpa, "}");
+    }
     // Explicit scope labeling: a filtered report never mixes filtered rows
     // beside global totals. Every section below is scoped to the selected
     // source collections, their mapped poetry, and policy findings scoped
@@ -211,7 +346,13 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             if (i > 0) try buf.appendSlice(gpa, ", ");
             try util.appendJsonString(&buf, gpa, c);
         }
-        try buf.appendSlice(gpa, "], \"totals\": \"scoped\", \"note\": \"every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections; policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope\"}");
+        try buf.appendSlice(gpa, "], \"totals\": \"scoped\", \"note\": \"");
+        if (opts.schema == .v1) {
+            try buf.appendSlice(gpa, "every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections; policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope");
+        } else {
+            try buf.appendSlice(gpa, "every total, verse total, coverage row, missing-coverage worklist row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections; policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope");
+        }
+        try buf.appendSlice(gpa, "\"}");
     }
 
     // Totals (every counter is scoped to the collection filter)
@@ -428,17 +569,37 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
         if (!e_first) try buf.appendSlice(gpa, ",");
         e_first = false;
-        try buf.appendSlice(gpa, "\n    {\"kind\": ");
-        try util.appendJsonString(&buf, gpa, e.kind);
-        try buf.appendSlice(gpa, ", \"severity\": ");
-        try util.appendJsonString(&buf, gpa, e.severity.jsonName());
-        try buf.appendSlice(gpa, ", \"record_id\": ");
-        try util.appendJsonString(&buf, gpa, e.record_id);
-        try buf.appendSlice(gpa, ", \"detail\": ");
-        try util.appendJsonString(&buf, gpa, e.detail);
-        try buf.appendSlice(gpa, "}");
+        try buf.appendSlice(gpa, "\n    ");
+        try appendExceptionObject(&buf, gpa, &e, opts.schema);
     }
     try buf.appendSlice(gpa, "\n  ]");
+
+    if (opts.schema == .v2) {
+        try buf.appendSlice(gpa, ",\n  \"missing_coverage\": [");
+        var missing_first = true;
+        for (audit.records) |*rec| {
+            if (rec.kind != .source) continue;
+            if (!audit_mod.recordInScope(audit, rec, opts.collections)) continue;
+            const owner = rec.id orelse continue;
+            for (rec.coverage_types, rec.coverage_classes) |type_name, class| {
+                if (class != .missing) continue;
+                if (!missing_first) try buf.appendSlice(gpa, ",");
+                missing_first = false;
+                try buf.appendSlice(gpa, "\n    {\"owner\": ");
+                try util.appendJsonString(&buf, gpa, owner);
+                try buf.appendSlice(gpa, ", \"type\": ");
+                try util.appendJsonString(&buf, gpa, type_name);
+                try buf.appendSlice(gpa, ", \"state\": ");
+                try util.appendJsonString(&buf, gpa, class.jsonName());
+                try buf.appendSlice(gpa, ", \"collection\": ");
+                try util.appendJsonString(&buf, gpa, rec.collection);
+                try buf.appendSlice(gpa, ", \"source_path\": ");
+                try util.appendJsonString(&buf, gpa, rec.source_path);
+                try buf.appendSlice(gpa, "}");
+            }
+        }
+        try buf.appendSlice(gpa, "\n  ]");
+    }
 
     // Per-record results (sorted by canonical id already)
     try buf.appendSlice(gpa, ",\n  \"records\": [");
@@ -448,12 +609,13 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (!r_first) try buf.appendSlice(gpa, ",");
         r_first = false;
         try buf.appendSlice(gpa, "\n    ");
-        try appendRecordObject(&buf, gpa, rec, audit);
+        try appendRecordObject(&buf, gpa, rec, audit, opts.schema);
     }
     try buf.appendSlice(gpa, "\n  ]");
 
     // Delta
-    if (audit.delta) |changes| {
+    const delta_changes = if (opts.schema == .v2) audit.delta_v2 else audit.delta;
+    if (delta_changes) |changes| {
         try buf.appendSlice(gpa, ",\n  \"delta\": {\"present\": true, \"previous_schema_version\": ");
         if (audit.previous_report_schema) |s| {
             try buf.print(gpa, "{d}", .{s});
@@ -472,12 +634,27 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             try buf.appendSlice(gpa, "\n      {\"kind\": ");
             try util.appendJsonString(&buf, gpa, c.kind);
             try buf.appendSlice(gpa, ", \"record_id\": ");
-            try util.appendJsonString(&buf, gpa, c.record_id);
+            if (c.record_id) |record_id| {
+                try util.appendJsonString(&buf, gpa, record_id);
+            } else {
+                try buf.appendSlice(gpa, "null");
+            }
+            if (opts.schema == .v2) {
+                if (c.source_path) |source_path| {
+                    try buf.appendSlice(gpa, ", \"source_path\": ");
+                    try util.appendJsonString(&buf, gpa, source_path);
+                }
+            }
             if (c.type_name.len > 0) {
                 try buf.appendSlice(gpa, ", \"type\": ");
                 try util.appendJsonString(&buf, gpa, c.type_name);
             }
-            if (c.from.len > 0 or c.to.len > 0) {
+            if (opts.schema == .v2 and util.eql(c.kind, "coverage_changed") and c.coverage_from != null and c.coverage_to != null) {
+                try buf.appendSlice(gpa, ", \"from_coverage\": ");
+                try appendCoverageStates(&buf, gpa, c.coverage_from.?);
+                try buf.appendSlice(gpa, ", \"to_coverage\": ");
+                try appendCoverageStates(&buf, gpa, c.coverage_to.?);
+            } else if (c.from.len > 0 or c.to.len > 0) {
                 try buf.appendSlice(gpa, ", \"from\": ");
                 try util.appendJsonString(&buf, gpa, c.from);
                 try buf.appendSlice(gpa, ", \"to\": ");

@@ -37,9 +37,12 @@ The tool has **no Boris build dependency**: it parses a bounded frontmatter
 grammar of its own that mirrors those rules (see
 [`src/frontmatter.zig`](src/frontmatter.zig)), and it never imports or spawns
 Boris. The pins name the Boris release whose grammar those rules were last
-reconciled with; bump them in the same change that adopts a newer grammar, and
-keep [`src/cli.zig`](src/cli.zig)'s tool id in lockstep with the pinned
-release.
+reconciled with; bump them in the same change that adopts a newer grammar.
+`--version` prints the compatibility release id `boris-content-audit/0.8.2`,
+whose numeric component currently advances in lockstep with that pin. The
+audit implementation itself is versioned separately as `0.1.0`. Report schema
+v2 keeps those facts explicit as `tool.version`, `tool.release_id`, and
+`tool.boris_grammar_pin`.
 
 ## Build and test
 
@@ -77,7 +80,7 @@ boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [o
 | `--content-root=RELATIVE_DIR` | Content root relative to `--root` (default `content`). |
 | `--out=DIR` | Output directory (required). Tool-owned, atomic, never inside the content root. |
 | `--policy=FILE` | Optional versioned JSON policy defining editorial expectations. |
-| `--previous-report=FILE` | Optional earlier `report.json` for delta comparison. |
+| `--previous-report=FILE` | Optional earlier schema-v1 `report.json` for delta comparison. |
 | `--collection=NAME` | Repeatable scope: records physically in the named collection, plus poetry mapped to selected source collections (see “Collection scoping” below). |
 | `--format=json\|markdown\|html\|all` | Report formats to emit (default `all`). |
 | `--quiet` | Suppress the summary line. |
@@ -227,7 +230,8 @@ An atomically replaced, tool-owned output tree:
 ```
 <out>/
 ├── .boris-content-audit-output   # ownership marker
-├── report.json                   # canonical output
+├── report.json                   # byte-stable schema-v1 compatibility output
+├── report.v2.json                # structured schema-v2 machine-readable output
 ├── REPORT.md
 └── site/
     ├── index.html
@@ -239,21 +243,61 @@ An atomically replaced, tool-owned output tree:
     └── audit.css
 ```
 
-`report.json` is canonical. It includes: schema version, an explicit source
-root label (never an absolute host path), policy digest, totals by source
-collection and poetry type, structural/substantive/placeholder-only/missing
-coverage, verse-unit totals, density statistics, every mapping with its
-evidence, every exception, deterministic per-record results, and optional
-comparison with a previous report. JSON string fields preserve valid UTF-8
+`report.json` is the byte-stable schema-v1 compatibility contract. Existing
+consumers can keep reading it unchanged, including its historically ambiguous
+`tool_version` value and comma-encoded per-record coverage string. It includes:
+schema version, an explicit source root label (never an absolute host path),
+policy digest, totals by source collection and poetry type,
+structural/substantive/placeholder-only/missing coverage, verse-unit totals,
+density statistics, every mapping with its evidence, every exception,
+deterministic per-record results, and optional comparison with a previous
+report. To preserve that byte compatibility, schema v1 does not acquire new
+always-present fields. When canonical duplicates exist, it carries the optional
+`identity.duplicate_canonical_ids` list needed by duplicate-aware delta
+consumers; the list is global canonical-identity metadata even in a filtered
+report, is not an exception, is not counted in scoped totals, and does not
+affect the exit-code gate. JSON string fields preserve valid UTF-8
 byte-for-byte. On filesystems that permit non-UTF-8 path bytes, each invalid
 byte is represented with the surrogateescape escape `\udc80` through
-`\udcff` so the original byte string remains recoverable. Its
-`identity.duplicate_canonical_ids` list is global canonical-identity metadata:
-even in a filtered report it names duplicated ids whose participants are
-outside the filter, without serializing the participant records or counts. The
-list is not an exception, is not counted in scoped totals, and does not affect
-the exit-code gate; it exists so delta comparison can distinguish an absent
-scoped row from a globally non-unique identity.
+`\udcff` so the original byte string remains recoverable.
+
+`report.v2.json` is the schema-v2 machine-readable contract. It is emitted
+side-by-side whenever JSON output is selected and is deterministic in the same
+way. Schema v2 always carries global `identity.duplicate_canonical_ids`
+metadata. Its deliberate breaking changes are:
+
+- top-level `tool` provenance replaces `tool_version` with explicit `id`,
+  audit implementation `version`, compatibility `release_id`, and
+  `boris_grammar_pin` fields;
+- source-record `coverage` is an array of `{ "type", "state" }` objects rather
+  than a comma-encoded string;
+- exceptions use stable `rule_id` and `subject` fields rather than `kind` and
+  `record_id`, and carry structured `participants` (`role` plus `id`, with
+  `source_path` added when a duplicated canonical id is ambiguous) when the
+  engine knows the implicated records or targets. If a duplicated canonical
+  id occupies a participant position, schema v2 emits one participant per
+  physical record, repeating the same `role` and `id` with distinct
+  `source_path` values; a target absent from the canonical index remains a
+  logical participant with no `source_path`;
+- top-level `missing_coverage` is a worklist of `{ "owner", "type", "state",
+  "collection", "source_path" }` rows for coverage whose state is `missing`;
+- delta rows carry `source_path` so duplicated canonical ids remain
+  attributable to the exact record that changed; `coverage_changed` rows
+  replace the legacy comma-encoded `from` and `to` strings with structured
+  `from_coverage` and `to_coverage` arrays (other delta kinds keep scalar
+  `from`/`to` values). Rows for malformed records without canonical ids use
+  `record_id: null` plus `source_path`; schema v2 matches those rows only by
+  their unique `source_path`, so moving an ID-less record is represented
+  coherently as one removed row and one added row. The schema-v1 delta keeps
+  its historical id-only behavior and does not emit ID-less rows;
+- poetry records carry `malformed_unit_details` entries with `source_path`,
+  zero-based `unit_index`, one-based `start_line` and `end_line`, expected and
+  observed line-block shapes, and a bounded excerpt from the first line.
+  Unregistered poetry shapes are never analyzed as verse, so their synthetic
+  unsupported-shape count has no unit-location entry.
+
+Schema v2 otherwise preserves the schema-v1 totals, rollups, scoping labels,
+alignment data, record ordering, and deterministic byte stability.
 
 Markdown and HTML use the same reversible byte representation for untrusted
 machine values (paths, canonical IDs, collection/type/status/owner-like
@@ -300,61 +344,78 @@ not archive canon.
 
 `--collection=NAME` selects records whose physical collection is `NAME`, plus
 poetry records mapped to source records in selected source collections.
-Repeated `--collection` values are
-canonicalized before analysis: deduplicated and sorted by unsigned byte order,
-so reversed argument order (and duplicated flags) produce byte-identical
-reports and filter identity is independent of argument order everywhere the
-list is compared (delta compatibility) or rendered (`collection_filter`,
-`scope.collections`, the reproduction command, and the terminal summary). A source record is in scope when
-its physical collection is selected; a poetry record is in scope when any of
-its resolved owner claims point to a source record in a selected collection
-(this is what keeps a mapped poem visible in its source's report). Unmapped
-poetry falls back to physical-collection membership. Exceptions keyed by a
-policy exact mapping are also in scope when the resolved mapping key or target
-belongs to the selected scope, so a stale exact-mapping key stays visible in
-the filtered report for the collection that owns the mapping. Every section of a
-filtered report uses exactly this rule, so totals, verse totals, coverage,
-density, alignment counts and records, exceptions, deltas, per-record output,
-and exit-code findings always describe the same population — including the
-terminal summary line, which prints the same scoped source/poetry counts and
-scoped exception count as `report.json`. The report's
-`scope` field labels the selection explicitly (`all`/global or
+Repeated `--collection` values are canonicalized before analysis: deduplicated
+and sorted by unsigned byte order, so reversed argument order (and duplicated
+flags) produce byte-identical reports and filter identity is independent of
+argument order everywhere the list is compared (delta compatibility) or
+rendered (`collection_filter`, `scope.collections`, the reproduction command,
+and the terminal summary).
+
+A source record is in scope when its physical collection is selected; a poetry
+record is in scope when any of its resolved owner claims point to a source
+record in a selected collection (this is what keeps a mapped poem visible in
+its source's report). Unmapped poetry falls back to physical-collection
+membership. Exceptions keyed by a policy exact mapping are also in scope when
+the resolved mapping key or target belongs to the selected scope, so a stale
+exact-mapping key stays visible in the filtered report for the collection that
+owns the mapping.
+
+Every section of a filtered report uses exactly this rule, so totals, verse
+totals, coverage, density, alignment counts and records, exceptions, deltas,
+per-record output, and exit-code findings always describe the same population —
+including the terminal summary line, which prints the same scoped source/poetry
+counts and scoped exception count as `report.json`. The report's `scope` field
+labels the selection explicitly (`all`/global or
 `source_collection_and_mapped_poetry` + the selected names), and a filtered
-report is never presented beside unscoped global totals without that label. Comparing a
-filtered report against an unfiltered previous report is rejected as an
-incompatible population (see Delta mode). The schema-v1 `scope.type` string retains its original name
-for compatibility even though the documented rule includes physical collection membership.
+report is never presented beside unscoped global totals without that label.
+Comparing a filtered report against an unfiltered previous report is rejected
+as an incompatible population (see Delta mode). The schema-v1 `scope.type`
+string retains its original name for compatibility even though the documented
+rule includes physical collection membership.
 
 ## Delta mode
 
 With `--previous-report`, the audit verifies schema and policy identity, then
 reports: coverage-state changes, added/removed records, newly orphaned or
 newly resolved poetry, verse-count changes, and placeholder-to-substantive
-transitions. Reordered source files are not treated as changes.
+transitions. Reordered source files are not treated as changes. Delta input is
+the schema-v1 `report.json` compatibility contract; pass that file, not
+`report.v2.json`.
 
 Delta compatibility is strict and rejects missing fields rather than
 defaulting them: the previous report must carry `format_id ==
-boris-content-audit`, the exact supported `schema_version`, `mode == poetry`,
+boris-content-audit`, schema version 1 exactly, `mode == poetry`,
 a compatible `source_root_label`, an identical `policy_digest`, and an
 identical `collection_filter` (empty ↔ empty). A filtered run can only be
 delted against a previous report produced with the same filter, and vice
 versa — filtered and unfiltered populations are never compared as though they
-were the same data.
+were the same data. Every previous-record `source_path` must be unique,
+including rows whose `id` is null; duplicates make the previous report
+malformed and stop the run with exit 4 before report output is written.
 
-A canonical id is delta-comparable only when it is unique in the current
-global index and was unique in the previous report. Current global duplicates
-suppress add/remove/compare rows even when every participant is outside the
-collection filter; new reports supply previous-side knowledge through
-`identity.duplicate_canonical_ids`. Unfiltered schema-v1 reports serialize the
-complete non-malformed population, so their row counts decide whether a
-`duplicate_id` diagnostic described a real duplicated population. This also
-prevents Boris-v0.8.2's overloaded `duplicate_id` ambiguous-parent diagnostic
-from suppressing a verse change on a unique poem. Legacy filtered schema-v1
-reports cannot represent duplicates whose participants were all outside the
-filter; for those reports, non-overloaded `duplicate_id` diagnostics remain a
-conservative fallback, the known v0.8.2 ambiguous-parent diagnostic is not
-treated as population duplication, and exact out-of-scope duplicate knowledge
-requires regenerating the baseline with a version that emits `identity`.
+Markdown and HTML change tables consume the schema-v2 delta. They include the
+attributing source path and render coverage changes from the structured
+`from_coverage`/`to_coverage` arrays as JSON arrays rather than the lossy
+legacy comma-encoded strings retained for schema-v1 compatibility.
+
+A canonical id is delta-comparable on the schema-v1 surface only when it is
+unique in the current global index and was unique in the previous report.
+Current global duplicates suppress legacy add/remove/compare rows even when
+every participant is outside the collection filter; reports containing
+duplicates supply previous-side knowledge through
+`identity.duplicate_canonical_ids`. Schema v2 instead compares physical rows:
+duplicated canonical ids can be attributed by their distinct `source_path`
+values, and ID-less malformed rows use `record_id: null` plus `source_path`.
+Unfiltered schema-v1 reports serialize the complete non-malformed population,
+so their row counts decide whether a `duplicate_id` diagnostic described a real
+duplicated population. This also prevents Boris-v0.8.2's overloaded
+`duplicate_id` ambiguous-parent diagnostic from suppressing a verse change on
+a unique poem. Legacy filtered schema-v1 reports cannot represent duplicates
+whose participants were all outside the filter; for those reports,
+non-overloaded `duplicate_id` diagnostics remain a conservative fallback, the
+known v0.8.2 ambiguous-parent diagnostic is not treated as population
+duplication, and exact out-of-scope duplicate knowledge requires a baseline
+whose report carries `identity` metadata.
 
 ## Safety and output ownership
 

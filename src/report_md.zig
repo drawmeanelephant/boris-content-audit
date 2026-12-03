@@ -38,7 +38,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
 
     // 1. Executive summary
     try b.appendSlice(gpa, "# Poetry content audit\n\n");
-    try b.print(gpa, "- Tool: `{s}` (schema {d})\n", .{ util.format_id, util.report_schema_version });
+    try b.print(gpa, "- Tool: `{s}` audit version `{s}` (release `{s}`; Boris grammar pin `{s}`; JSON schemas v1 `report.json` and v2 `report.v2.json`)\n", .{ util.format_id, util.audit_tool_version, util.release_id, util.boris_grammar_pin });
     try b.print(gpa, "- Mode: `poetry`\n", .{});
     try b.appendSlice(gpa, "- Source root label: ");
     try util.appendMarkdownIdentityInlineCode(&b, gpa, audit.source_root_label);
@@ -90,7 +90,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try b.print(gpa, "| Verse units (complete) | {d} |\n", .{verse_units});
     try b.print(gpa, "| Malformed records | {d} |\n", .{malformed_records});
     try b.print(gpa, "| Exceptions | {d} |\n", .{scoped_exceptions});
-    if (audit.delta) |changes| {
+    if (audit.delta_v2 orelse audit.delta) |changes| {
         try b.print(gpa, "| Delta changes vs previous report | {d} |\n", .{changes.len});
     }
     try b.appendSlice(gpa, "\n");
@@ -283,12 +283,28 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     var exceptions_found = false;
     for (audit.exceptions) |e| {
         if (!audit_mod.exceptionInScope(audit, &e, opts.collections)) continue;
-        if (!exceptions_found) try b.appendSlice(gpa, "Record IDs and details are ASCII-only JSON string literals so whitespace, Unicode, and control characters remain reversible. Invalid UTF-8 bytes use surrogateescape code points `\\udc80` through `\\udcff`.\n\n");
+        if (!exceptions_found) try b.appendSlice(gpa, "Record IDs and details are ASCII-only JSON string literals so whitespace, Unicode, and control characters remain reversible. Invalid UTF-8 bytes use surrogateescape code points `\\udc80` through `\\udcff`. Participant identities use the reversible machine-identity display.\n\n");
         exceptions_found = true;
         try b.appendSlice(gpa, "### ");
         try util.appendMarkdownInlineCode(&b, gpa, e.kind);
         try b.print(gpa, " ({s})\n\n", .{e.severity.jsonName()});
         try appendJsonEvidenceBlock(&b, gpa, "Record ID", e.record_id);
+        if (e.participants.len > 0) {
+            try b.appendSlice(gpa, "Participants:\n\n");
+            for (e.participants) |participant| {
+                try b.appendSlice(gpa, "- ");
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, participant.role);
+                try b.appendSlice(gpa, " = ");
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, participant.id);
+                if (participant.source_path) |source_path| {
+                    try b.appendSlice(gpa, " (source ");
+                    try util.appendMarkdownIdentityInlineCode(&b, gpa, source_path);
+                    try b.appendSlice(gpa, ")");
+                }
+                try b.appendSlice(gpa, "\n");
+            }
+            try b.appendSlice(gpa, "\n");
+        }
         try appendJsonEvidenceBlock(&b, gpa, "Detail", e.detail);
     }
     if (!exceptions_found) try b.appendSlice(gpa, "None.\n");
@@ -296,20 +312,24 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
 
     // 12. Change summary
     try b.appendSlice(gpa, "## 12. Change summary\n\n");
-    if (audit.delta) |changes| {
+    if (audit.delta_v2 orelse audit.delta) |changes| {
         if (changes.len == 0) {
             try b.appendSlice(gpa, "No changes versus the previous report.\n\n");
         } else {
-            try b.appendSlice(gpa, "| Kind | Record | From | To |\n|---|---|---|---|\n");
+            try b.appendSlice(gpa, "| Kind | Record | Source path | From | To |\n|---|---|---|---|---|\n");
             for (changes) |c| {
+                const from_text = if (c.coverage_from) |states| try audit_mod.coverageStatesJson(gpa, states) else c.from;
+                const to_text = if (c.coverage_to) |states| try audit_mod.coverageStatesJson(gpa, states) else c.to;
                 try b.appendSlice(gpa, "| ");
                 try util.appendMarkdownIdentityEscaped(&b, gpa, c.kind);
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownIdentityEscaped(&b, gpa, c.record_id);
+                try util.appendMarkdownIdentityEscaped(&b, gpa, c.record_id orelse "(no canonical id)");
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownIdentityEscaped(&b, gpa, c.from);
+                try util.appendMarkdownIdentityEscaped(&b, gpa, c.source_path orelse "");
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownIdentityEscaped(&b, gpa, c.to);
+                try util.appendMarkdownIdentityEscaped(&b, gpa, from_text);
+                try b.appendSlice(gpa, " | ");
+                try util.appendMarkdownIdentityEscaped(&b, gpa, to_text);
                 try b.appendSlice(gpa, " |\n");
             }
             try b.appendSlice(gpa, "\n");
