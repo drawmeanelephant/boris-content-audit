@@ -305,6 +305,8 @@ pub const Audit = struct {
     source_revision: ?[]const u8,
     page_family: identity.PageFamily = .markdown,
     exceptions: []Exception = &.{},
+    exceptions_list: std.ArrayList(Exception) = .empty,
+    exception_limit_reported: bool = false,
     /// sorted canonical ids (for report ordering)
     sorted_ids: [][]const u8 = &.{},
     /// coverage rows keyed by "collection\u{0}type"
@@ -331,6 +333,9 @@ pub const DiscoveryError = error{
     UnreadableContent,
     OutOfMemory,
 };
+
+pub const max_discovered_files: usize = 50_000;
+pub const max_exceptions: usize = 10_000;
 
 const walk_ctx = struct {
     gpa: std.mem.Allocator,
@@ -469,13 +474,6 @@ pub const RunOptions = struct {
     quiet: bool = false,
 };
 
-fn readFileAlloc(io: std.Io, dir: std.Io.Dir, path: []const u8, allocator: std.mem.Allocator) ![]u8 {
-    var file = try dir.openFile(io, path, .{});
-    defer file.close(io);
-    var reader = file.reader(io, &.{});
-    return try reader.interface.allocRemaining(allocator, .unlimited);
-}
-
 /// Read a source file with a bounded `max_source_bytes + 1` allocation: an
 /// arbitrarily large file is never loaded into memory before it is classified
 /// as oversized. Mirrors the product reader (src/source_io.zig).
@@ -485,7 +483,7 @@ fn readFileBounded(
     path: []const u8,
     allocator: std.mem.Allocator,
 ) !struct { bytes: []u8, oversized: bool } {
-    var file = try dir.openFile(io, path, .{});
+    var file = try dir.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(io);
     const stat = try file.stat(io);
     const size = std.math.cast(usize, stat.size) orelse return error.SourceTooLarge;
@@ -502,7 +500,7 @@ fn readFileBounded(
 
 fn collectionOfPath(rel: []const u8) []const u8 {
     if (std.mem.indexOfScalar(u8, rel, '/')) |slash| return rel[0..slash];
-    return rel;
+    return "";
 }
 
 fn sortedPair(a: []const u8, b: []const u8) struct { a: []const u8, b: []const u8 } {
@@ -511,16 +509,21 @@ fn sortedPair(a: []const u8, b: []const u8) struct { a: []const u8, b: []const u
 }
 
 fn buildIndex(gpa: std.mem.Allocator, records: []Record) !std.StringHashMapUnmanaged([]usize) {
-    var index: std.StringHashMapUnmanaged([]usize) = .{};
-    errdefer index.deinit(gpa);
+    var lists: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .{};
+    defer lists.deinit(gpa);
     for (records, 0..) |rec, i| {
         if (rec.malformed_reason != null) continue;
         const id = rec.id orelse continue;
-        const list = index.get(id) orelse &.{};
-        const new_list = try gpa.alloc(usize, list.len + 1);
-        @memcpy(new_list[0..list.len], list);
-        new_list[list.len] = i;
-        try index.put(gpa, id, new_list);
+        const entry = try lists.getOrPut(gpa, id);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(gpa, i);
+    }
+
+    var index: std.StringHashMapUnmanaged([]usize) = .{};
+    errdefer index.deinit(gpa);
+    var it = lists.iterator();
+    while (it.next()) |entry| {
+        try index.put(gpa, entry.key_ptr.*, try entry.value_ptr.toOwnedSlice(gpa));
     }
     return index;
 }
@@ -559,7 +562,17 @@ pub fn run(
         }
     }
 
-    const files = try discoverFiles(io, gpa, root_dir_handle, options.content_root, options.content_root_abs, options.out_abs, options.page_family);
+    const discovered_files = try discoverFiles(io, gpa, root_dir_handle, options.content_root, options.content_root_abs, options.out_abs, options.page_family);
+    var files = discovered_files;
+    if (files.len > max_discovered_files) {
+        try addException(&audit, gpa, .{
+            .kind = "limit_exceeded",
+            .severity = .structural,
+            .record_id = "discovery",
+            .detail = "discovered file count limit exceeded; only the deterministic prefix was audited",
+        });
+        files = files[0..max_discovered_files];
+    }
     var records: std.ArrayList(Record) = .empty;
     errdefer records.deinit(gpa);
 
@@ -651,7 +664,7 @@ fn appendRecord(
                         });
                     } else {
                         const shape = verse.shapeForType(ptype);
-                        rec.verse = verse.analyzeAt(gpa, bytes[p.body_offset..], shape, audit.policy.placeholder, p.title, lineNumberAtOffset(bytes, p.body_offset)) catch null;
+                        rec.verse = try verse.analyzeAt(gpa, bytes[p.body_offset..], shape, audit.policy.placeholder, p.title, lineNumberAtOffset(bytes, p.body_offset));
                     }
                 }
             } else if (audit.policy.isEligibleSourceCollection(collection)) {
@@ -693,9 +706,19 @@ fn dupeParticipants(gpa: std.mem.Allocator, entries: []const ExceptionParticipan
 }
 
 fn addException(audit: *Audit, gpa: std.mem.Allocator, e: Exception) !void {
-    var list = std.ArrayList(Exception).fromOwnedSlice(audit.exceptions);
-    try list.append(gpa, e);
-    audit.exceptions = try list.toOwnedSlice(gpa);
+    if (audit.exceptions_list.items.len >= max_exceptions - 1) {
+        if (!audit.exception_limit_reported) {
+            audit.exception_limit_reported = true;
+            try audit.exceptions_list.append(gpa, .{
+                .kind = "limit_exceeded",
+                .severity = .structural,
+                .record_id = "audit",
+                .detail = "exception limit exceeded; later exceptions were suppressed deterministically",
+            });
+        }
+        return;
+    }
+    try audit.exceptions_list.append(gpa, e);
 }
 
 fn recordLess(_: void, a: Record, b: Record) bool {
@@ -772,6 +795,7 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
     try computeTypeStats(audit, gpa);
     try computeDensity(audit, gpa);
     try sortExceptions(audit, gpa);
+    audit.exceptions = audit.exceptions_list.items;
 
     // Sorted canonical ids.
     var ids: std.ArrayList([]const u8) = .empty;
@@ -785,7 +809,7 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
 
 fn sortExceptions(audit: *Audit, gpa: std.mem.Allocator) !void {
     _ = gpa;
-    std.mem.sort(Exception, audit.exceptions, {}, struct {
+    std.mem.sort(Exception, audit.exceptions_list.items, {}, struct {
         fn less(_: void, a: Exception, b: Exception) bool {
             const ka = a.kind;
             const kb = b.kind;
@@ -2299,9 +2323,14 @@ fn jsonGetInteger(v: std.json.Value, key: []const u8) ?usize {
     if (v != .object) return null;
     const f = v.object.get(key) orelse return null;
     return switch (f) {
-        .integer => |i| if (i >= 0) @intCast(i) else null,
+        .integer => |i| if (i >= 0) std.math.cast(usize, i) else null,
         else => null,
     };
+}
+
+test "top level pages have no collection prefix" {
+    try std.testing.expectEqualStrings("", collectionOfPath("index.md"));
+    try std.testing.expectEqualStrings("posts", collectionOfPath("posts/index.md"));
 }
 
 test "legacy coverage summary parse uses ordered policy type names" {

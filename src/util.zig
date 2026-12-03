@@ -28,6 +28,9 @@ pub const output_owner_marker_content = "format=boris-content-audit\nschema_vers
 /// Hard bound on the marker file we are willing to read during ownership
 /// validation (markers are tiny; anything larger is not ours).
 pub const max_marker_bytes: usize = 1024;
+pub const max_policy_bytes: usize = 1024 * 1024;
+pub const max_previous_report_bytes: usize = 64 * 1024 * 1024;
+pub const max_json_container_depth: usize = 64;
 
 pub fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
@@ -230,12 +233,21 @@ pub fn encodeJsonSurrogateescapeInput(gpa: std.mem.Allocator, input: []const u8)
     errdefer out.deinit(gpa);
     var in_string = false;
     var pending_high_surrogate = false;
+    var container_depth: usize = 0;
     var i: usize = 0;
     while (i < input.len) {
         const c = input[i];
         if (!in_string) {
             try out.append(gpa, c);
-            if (c == '"') in_string = true;
+            switch (c) {
+                '"' => in_string = true,
+                '[', '{' => {
+                    container_depth += 1;
+                    if (container_depth > max_json_container_depth) return error.JsonNestingTooDeep;
+                },
+                ']', '}' => container_depth -|= 1,
+                else => {},
+            }
             i += 1;
             continue;
         }

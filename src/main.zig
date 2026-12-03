@@ -197,9 +197,9 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     var policy_opt: ?policy_mod.Policy = null;
     var policy_digest: []const u8 = "";
     if (options.policy_path) |p| {
-        const bytes = readFileCwd(io, gpa, p) catch {
-            diag("boris-content-audit: could not read policy file '{s}'\n", .{p});
-            return @backingInt(ExitCode.contract);
+        const bytes = output.readAuxInputAlloc(io, std.Io.Dir.cwd(), p, gpa, util.max_policy_bytes) catch |err| {
+            diag("boris-content-audit: could not read policy file '{s}': {s}\n", .{ p, @errorName(err) });
+            return @backingInt(if (err == error.OutOfMemory) ExitCode.io_error else ExitCode.contract);
         };
         policy_opt = policy_mod.parse(gpa, bytes) catch |err| {
             diag("boris-content-audit: malformed policy '{s}': {s}\n", .{ p, @errorName(err) });
@@ -214,9 +214,9 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     // Previous report.
     var previous_bytes: ?[]const u8 = null;
     if (options.previous_report_path) |p| {
-        previous_bytes = readFileCwd(io, gpa, p) catch {
-            diag("boris-content-audit: could not read previous report '{s}'\n", .{p});
-            return @backingInt(ExitCode.contract);
+        previous_bytes = output.readAuxInputAlloc(io, std.Io.Dir.cwd(), p, gpa, util.max_previous_report_bytes) catch |err| {
+            diag("boris-content-audit: could not read previous report '{s}': {s}\n", .{ p, @errorName(err) });
+            return @backingInt(if (err == error.OutOfMemory) ExitCode.io_error else ExitCode.contract);
         };
     }
 
@@ -250,7 +250,11 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     // live in the process arena for the run's lifetime instead of pointing
     // into a tree that a `defer parsed.deinit()` would free.
     if (previous_bytes) |prev| {
-        const parser_input = util.encodeJsonSurrogateescapeInput(gpa, prev) catch {
+        const parser_input = util.encodeJsonSurrogateescapeInput(gpa, prev) catch |err| {
+            if (err == error.JsonNestingTooDeep) {
+                diag("boris-content-audit: previous report exceeds the maximum JSON container depth\n", .{});
+                return @backingInt(ExitCode.contract);
+            }
             diag("boris-content-audit: out of memory decoding previous report\n", .{});
             return @backingInt(ExitCode.io_error);
         };
@@ -4627,6 +4631,53 @@ test "textile and cooklang modes are mutually exclusive" {
     const io = std.testing.io;
     const code = runTool(io, a, &.{ "boris-content-audit", "--textile", "--cooklang" });
     try std.testing.expectEqual(@as(u8, 2), code);
+}
+
+test "symlinked auxiliary inputs are contract errors" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "aux-symlink-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{});
+    _ = try writePolicyJson(io, a, root, bare_policy);
+    const policy_link = try std.fmt.allocPrint(a, "{s}/policy-link.json", .{root});
+    try std.Io.Dir.cwd().symLink(io, "policy.json", policy_link, .{});
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, policy_link, out_dir, null, &.{}));
+}
+
+test "deeply nested previous reports are contract errors not crashes" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "deep-previous-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{});
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    var nested: std.ArrayList(u8) = .empty;
+    try nested.appendNTimes(a, '[', 200_000);
+    try nested.appendNTimes(a, ']', 200_000);
+    const previous_path = try std.fmt.allocPrint(a, "{s}/previous.json", .{root});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = previous_path, .data = nested.items });
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, policy_path, out_dir, previous_path, &.{}));
 }
 
 test "unreadable policy and previous-report inputs are contract errors" {

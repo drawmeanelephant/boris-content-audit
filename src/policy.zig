@@ -177,6 +177,11 @@ pub fn parse(gpa: std.mem.Allocator, json_bytes: []const u8) PolicyError!Policy 
         var it = ec.object.iterator();
         while (it.next()) |entry| {
             const types = try collectStrings(gpa, entry.value_ptr.*);
+            for (types, 0..) |type_name, i| {
+                for (types[i + 1 ..]) |later| {
+                    if (util.eql(type_name, later)) return error.InvalidShape;
+                }
+            }
             try policy.eligible_collections.put(gpa, entry.key_ptr.*, types);
         }
     }
@@ -405,6 +410,14 @@ test "density bands need not have exactly three entries" {
     const json4 = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"density_bands\":{\"haiku\":[1,3,5,7]}}";
     var p4 = try parse(a, json4);
     try std.testing.expectEqual(@as(usize, 4), p4.density_bands.get("haiku").?.len);
+}
+
+test "duplicate poetry types in one eligibility list are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\",\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"}}";
+    try std.testing.expectError(error.InvalidShape, parse(a, json));
 }
 
 test "missing eligible_collections is rejected" {

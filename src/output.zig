@@ -135,6 +135,29 @@ pub fn readFileAlloc(io: std.Io, dir: std.Io.Dir, path: []const u8, allocator: s
     return try reader.interface.allocRemaining(allocator, .unlimited);
 }
 
+/// Read a caller-supplied contract input without following symlinks and with
+/// a hard byte/file-kind bound. Policy and previous-report paths are external
+/// control inputs, not content; unlike content files they must never be able
+/// to alias arbitrary host files, block on a FIFO, or panic on a device.
+pub fn readAuxInputAlloc(io: std.Io, dir: std.Io.Dir, path: []const u8, allocator: std.mem.Allocator, max_bytes: usize) ![]u8 {
+    const before = try dir.statFile(io, path, .{ .follow_symlinks = false });
+    if (before.kind != .file) return error.AuxInputNotRegularFile;
+    if (before.size > @as(u64, @intCast(max_bytes))) return error.AuxInputTooLarge;
+
+    var file = try dir.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    const after = try file.stat(io);
+    if (after.kind != .file) return error.AuxInputNotRegularFile;
+    if (after.inode != before.inode or after.size != before.size) return error.AuxInputChanged;
+    if (after.size > @as(u64, @intCast(max_bytes))) return error.AuxInputTooLarge;
+
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => error.AuxInputTooLarge,
+        else => return err,
+    };
+}
+
 /// Hex SHA-256 of a file's contents. Used by tests to prove the audited
 /// source tree is never mutated (before/after comparison).
 pub fn hashFile(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, path: []const u8) ![]u8 {
