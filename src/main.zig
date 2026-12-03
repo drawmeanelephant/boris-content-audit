@@ -55,29 +55,35 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 /// Lexical absolute path normalization (no symlink resolution; symlink
-/// components are refused separately). Refuses `..` escapes.
+/// components are refused separately). `--root` and `--out` parent segments
+/// are resolved lexically so common forms such as `--root=..` work. This is
+/// intentionally only a spelling normalization: filesystem identity, not
+/// this string comparison, is the safety decision for aliasing.
 fn normalizeAbs(gpa: std.mem.Allocator, cwd_abs: []const u8, path: []const u8) ![]u8 {
-    var input = path;
-    var base = cwd_abs;
-    if (path.len > 0 and path[0] == '/') {
-        input = path;
-        base = "/";
-    }
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(gpa);
-    try buf.appendSlice(gpa, base);
-    var parts = std.mem.splitScalar(u8, input, '/');
+    return std.fs.path.resolveAllocPosix(gpa, &.{ cwd_abs, path });
+}
+
+/// Validate that a relative content-root spelling remains beneath `--root`
+/// after lexical dot-segment resolution and names a real child directory.
+/// Unlike `--root`/`--out`, this value may not escape its base because it is
+/// joined to the trusted root rather than interpreted as a host path.
+fn validateRelativeContentRoot(path: []const u8) bool {
+    var depth: usize = 0;
+    var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or util.eql(part, ".")) continue;
-        if (util.eql(part, "..")) return error.PathEscapesRoot;
-        if (buf.items.len > 0 and buf.items[buf.items.len - 1] != '/') try buf.append(gpa, '/');
-        try buf.appendSlice(gpa, part);
+        if (util.eql(part, "..")) {
+            if (depth == 0) return false;
+            depth -= 1;
+        } else {
+            depth += 1;
+        }
     }
-    if (buf.items.len == 0) try buf.appendSlice(gpa, "/");
-    return try buf.toOwnedSlice(gpa);
+    return depth > 0;
 }
 
 fn pathsOverlap(a: []const u8, b: []const u8) bool {
+    if (b.len == 1 and b[0] == '/') return true;
     return std.mem.startsWith(u8, a, b) and (a.len == b.len or (a.len > b.len and a[b.len] == '/'));
 }
 
@@ -161,6 +167,10 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
             return @backingInt(ExitCode.usage);
         }
     }
+    if (!validateRelativeContentRoot(options.content_root)) {
+        diag("boris-content-audit: --content-root escapes --root\n", .{});
+        return @backingInt(ExitCode.usage);
+    }
 
     const cwd_abs = getCwdAlloc(io, gpa) catch |err| {
         diag("boris-content-audit: getcwd failed: {s}\n", .{@errorName(err)});
@@ -179,17 +189,32 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         return @backingInt(ExitCode.usage);
     };
 
-    // Safety: refuse source/output overlap (either direction).
+    // Safety: refuse source/output overlap (either direction), first by the
+    // normalized spelling and then by filesystem identity. The identity check
+    // covers case-insensitive path spellings, symlink aliases, and bind mounts
+    // that no lexical comparison can represent.
     if (pathsOverlap(out_abs, content_abs) or pathsOverlap(content_abs, out_abs)) {
         diag("boris-content-audit: refused: output dir overlaps the content root\n", .{});
         return @backingInt(ExitCode.io_error);
     }
-    // Safety: refuse symlink traversal on the output path. The check runs on
-    // the canonical absolute output path, so absolute and relative `--out`
-    // (and `--root`) forms are inspected identically: every existing path
-    // component is probed for symlinks starting at the filesystem root.
+    // Safety: refuse symlink traversal on the audited root and output path.
+    // Both checks run on canonical absolute spellings, so absolute and relative
+    // forms are inspected identically: every existing path component is probed
+    // for symlinks starting at the filesystem root.
+    if (util.hasSymlinkComponentAbs(io, root_abs)) {
+        diag("boris-content-audit: refused: root path contains a symlink component\n", .{});
+        return @backingInt(ExitCode.io_error);
+    }
     if (util.hasSymlinkComponentAbs(io, out_abs)) {
         diag("boris-content-audit: refused: output path contains a symlink component\n", .{});
+        return @backingInt(ExitCode.io_error);
+    }
+    const filesystem_overlap = util.pathsOverlapFilesystem(io, gpa, content_abs, out_abs) catch |err| {
+        diag("boris-content-audit: could not prove output/content path separation: {s}\n", .{@errorName(err)});
+        return @backingInt(ExitCode.io_error);
+    };
+    if (filesystem_overlap) {
+        diag("boris-content-audit: refused: output dir overlaps the content root\n", .{});
         return @backingInt(ExitCode.io_error);
     }
 
@@ -220,7 +245,7 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         };
     }
 
-    var root_dir = std.Io.Dir.cwd().openDir(io, options.root_dir, .{}) catch {
+    var root_dir = std.Io.Dir.cwd().openDir(io, root_abs, .{}) catch {
         diag("boris-content-audit: cannot open --root '{s}'\n", .{options.root_dir});
         return @backingInt(ExitCode.io_error);
     };
@@ -269,15 +294,15 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     }
 
     // Stage + emit.
-    const stage_path = std.fmt.allocPrint(gpa, "{s}{s}", .{ out_dir, util.stage_suffix }) catch {
+    const stage_path = std.fmt.allocPrint(gpa, "{s}{s}", .{ out_abs, util.stage_suffix }) catch {
         diag("boris-content-audit: out of memory building stage path\n", .{});
         return @backingInt(ExitCode.io_error);
     };
-    const backup_path = std.fmt.allocPrint(gpa, "{s}{s}", .{ out_dir, util.backup_suffix }) catch {
+    const backup_path = std.fmt.allocPrint(gpa, "{s}{s}", .{ out_abs, util.backup_suffix }) catch {
         diag("boris-content-audit: out of memory building backup path\n", .{});
         return @backingInt(ExitCode.io_error);
     };
-    const final_path = out_dir;
+    const final_path = out_abs;
 
     output.prepareOwnedStage(io, final_path, stage_path) catch |err| {
         diag("boris-content-audit: output ownership refusal: {s}\n", .{@errorName(err)});
@@ -556,6 +581,85 @@ fn hashTree(io: std.Io, a: std.mem.Allocator, root: []const u8, files: []const [
         try hashes.append(a, try output.hashFile(io, a, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/{s}", .{ root, rel })));
     }
     return try hashes.toOwnedSlice(a);
+}
+
+test "path normalization resolves parent segments and root overlap is inclusive" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectEqualStrings("/repo", try normalizeAbs(a, "/repo/tool", ".."));
+    try std.testing.expectEqualStrings("/repo/audit", try normalizeAbs(a, "/repo/tool", "../audit"));
+    try std.testing.expectEqualStrings("/repo/content", try normalizeAbs(a, "/repo", "nested/../content"));
+    try std.testing.expect(pathsOverlap("/", "/"));
+    try std.testing.expect(pathsOverlap("/content", "/"));
+    try std.testing.expect(!pathsOverlap("/library", "/lib"));
+}
+
+test "aliased root and forged output marker cannot replace content" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const real_root = try tmpPath(a, tmp, "real");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{real_root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "posts/keep.md", .data = "# keep me\n" },
+    });
+    // The public ownership bytes are committable. Their presence must never be
+    // enough to make a source directory replaceable through an aliased root.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ content, util.output_owner_marker }),
+        .data = util.output_owner_marker_content,
+    });
+    const alias_root = try tmpPath(a, tmp, "alias");
+    try std.Io.Dir.cwd().symLink(io, "real", alias_root, .{ .is_directory = true });
+    const policy_path = try writePolicyJson(io, a, real_root, bare_policy);
+
+    const code = try runAudit(io, a, alias_root, policy_path, content, null, &.{});
+    try std.testing.expectEqual(@as(u8, 3), code);
+    const kept = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/posts/keep.md", .{content}), a);
+    try std.testing.expectEqualStrings("# keep me\n", kept);
+}
+
+test "case-aliased output inside content is refused by filesystem identity" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const real_root = try tmpPath(a, tmp, "RealRoot");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{real_root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "report.json", .data = "precious source bytes\n" },
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ content, util.output_owner_marker }),
+        .data = util.output_owner_marker_content,
+    });
+
+    // Most macOS APFS volumes are case-insensitive; Linux CI filesystems are
+    // normally case-sensitive, in which case there is no case alias to test.
+    const aliased_root = try tmpPath(a, tmp, "realroot");
+    _ = std.Io.Dir.cwd().statFile(io, aliased_root, .{}) catch return;
+    const policy_path = try writePolicyJson(io, a, real_root, bare_policy);
+    const code = try runAudit(io, a, aliased_root, policy_path, content, null, &.{});
+    try std.testing.expectEqual(@as(u8, 3), code);
+    const kept = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{content}), a);
+    try std.testing.expectEqualStrings("precious source bytes\n", kept);
 }
 
 const full_policy =

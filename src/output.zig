@@ -21,17 +21,118 @@ fn dirIsEmpty(io: std.Io, dir: std.Io.Dir) bool {
     return (it.next(io) catch return false) == null;
 }
 
+fn entryKind(io: std.Io, dir: std.Io.Dir, entry: std.Io.Dir.Entry) ?std.Io.File.Kind {
+    if (entry.kind != .unknown) return entry.kind;
+    const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch return null;
+    return st.kind;
+}
+
+fn isExpectedOutputFile(name: []const u8) bool {
+    const names = [_][]const u8{
+        util.output_owner_marker,
+        "report.json",
+        "report.v2.json",
+        "REPORT.md",
+    };
+    for (names) |expected| {
+        if (util.eql(name, expected)) return true;
+    }
+    return false;
+}
+
+fn isExpectedSiteFile(name: []const u8) bool {
+    const names = [_][]const u8{
+        "index.html",
+        "coverage.html",
+        "density.html",
+        "alignment.html",
+        "exceptions.html",
+        "changes.html",
+        "audit.css",
+    };
+    for (names) |expected| {
+        if (util.eql(name, expected)) return true;
+    }
+    return false;
+}
+
+fn validateOwnedSite(io: std.Io, site_dir: std.Io.Dir) bool {
+    var it = site_dir.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (!isExpectedSiteFile(entry.name)) return false;
+        if ((entryKind(io, site_dir, entry) orelse return false) != .file) return false;
+    }
+    return true;
+}
+
+/// True when the directory contains only entries this tool can have emitted.
+/// The ownership marker is necessary but not sufficient: its bytes are public
+/// and can be committed into a malicious tree, so replacement ownership also
+/// requires the exact closed set of report artifacts. Every artifact must be
+/// a regular file (or the expected `site/` directory), never a symlink or
+/// foreign file-kind.
+fn validateOwnedTree(io: std.Io, dir: std.Io.Dir) bool {
+    if (!validateOwnershipMarker(io, dir)) return false;
+    var it = dir.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (isExpectedOutputFile(entry.name)) {
+            if ((entryKind(io, dir, entry) orelse return false) != .file) return false;
+            continue;
+        }
+        if (util.eql(entry.name, "site")) {
+            if ((entryKind(io, dir, entry) orelse return false) != .directory) return false;
+            var site_dir = dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch return false;
+            const site_valid = validateOwnedSite(io, site_dir);
+            site_dir.close(io);
+            if (!site_valid) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 /// True when the directory carries the exact ownership marker: the file
 /// exists **and** its bytes equal `util.output_owner_marker_content`. A
 /// wrong-name marker, a marker with wrong content, or an unreadable/oversized
 /// marker all count as unowned.
 fn validateOwnershipMarker(io: std.Io, dir: std.Io.Dir) bool {
-    var file = dir.openFile(io, util.output_owner_marker, .{}) catch return false;
+    var file = dir.openFile(io, util.output_owner_marker, .{ .follow_symlinks = false, .allow_directory = false }) catch return false;
     defer file.close(io);
     var reader = file.reader(io, &.{});
     const bytes = reader.interface.allocRemaining(std.heap.page_allocator, .limited(util.max_marker_bytes)) catch return false;
     defer std.heap.page_allocator.free(bytes);
     return util.eql(bytes, util.output_owner_marker_content);
+}
+
+fn statOrNull(io: std.Io, dir: std.Io.Dir, path: []const u8) !?std.Io.File.Stat {
+    return dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
+fn restoreOwnedBackupIfFinalAbsent(io: std.Io, final_path: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    if ((try statOrNull(io, cwd, final_path)) != null) return;
+
+    const backup_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}{s}", .{ final_path, util.backup_suffix });
+    defer std.heap.page_allocator.free(backup_path);
+    const backup_stat = (try statOrNull(io, cwd, backup_path)) orelse return;
+    if (backup_stat.kind != .directory) return error.RefuseUnownedBackup;
+
+    var backup_dir = cwd.openDir(io, backup_path, .{ .iterate = true, .follow_symlinks = false }) catch return error.RefuseUnownedBackup;
+    defer backup_dir.close(io);
+    if (dirIsEmpty(io, backup_dir)) {
+        cwd.deleteTree(io, backup_path) catch return error.BackupCleanupFailed;
+        return;
+    }
+    if (!validateOwnedTree(io, backup_dir)) return error.RefuseUnownedBackup;
+    // The last publish attempt did not complete. Move the recoverable output
+    // back before this run stages anything; publication will then treat it as
+    // the ordinary previous output and can restore it again if this publish
+    // fails.
+    cwd.rename(backup_path, cwd, final_path, io) catch return error.BackupRestoreFailed;
 }
 
 /// Validate the final output path: refuse non-empty directories that do not
@@ -41,19 +142,29 @@ fn validateOwnershipMarker(io: std.Io, dir: std.Io.Dir) bool {
 /// flag, and the CI lane caught the difference).
 pub fn prepareOwnedStage(io: std.Io, final_path: []const u8, stage_path: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
-    if (cwd.openDir(io, final_path, .{ .iterate = true })) |final_dir| {
+
+    // A backup left without a final output is the only surviving copy of the
+    // previous report. Restore it before validation/staging; never delete it
+    // merely because a later run started.
+    try restoreOwnedBackupIfFinalAbsent(io, final_path);
+
+    if ((try statOrNull(io, cwd, final_path))) |final_stat| {
+        if (final_stat.kind != .directory) return error.RefuseUnownedOutput;
+        var final_dir = cwd.openDir(io, final_path, .{ .iterate = true, .follow_symlinks = false }) catch return error.RefuseUnownedOutput;
         defer final_dir.close(io);
-        if (!dirIsEmpty(io, final_dir) and !validateOwnershipMarker(io, final_dir)) {
+        if (!dirIsEmpty(io, final_dir) and !validateOwnedTree(io, final_dir)) {
             return error.RefuseUnownedOutput;
         }
-    } else |_| {}
-    if (cwd.openDir(io, stage_path, .{ .iterate = true })) |stage_dir| {
+    }
+    if ((try statOrNull(io, cwd, stage_path))) |stage_stat| {
+        if (stage_stat.kind != .directory) return error.RefuseUnownedStage;
+        var stage_dir = cwd.openDir(io, stage_path, .{ .iterate = true, .follow_symlinks = false }) catch return error.RefuseUnownedStage;
         defer stage_dir.close(io);
-        if (!dirIsEmpty(io, stage_dir) and !validateOwnershipMarker(io, stage_dir)) {
+        if (!dirIsEmpty(io, stage_dir) and !validateOwnedTree(io, stage_dir)) {
             return error.RefuseUnownedStage;
         }
         cwd.deleteTree(io, stage_path) catch return error.StageCleanupFailed;
-    } else |_| {}
+    }
     try cwd.createDirPath(io, stage_path);
 }
 
@@ -72,25 +183,29 @@ pub fn publishOwnedStage(io: std.Io, final_path: []const u8, stage_path: []const
 
     // A non-directory at the backup path is never ours: `openDir` would fail
     // on a plain file, and the later rename would silently replace it. Refuse
-    // any non-directory (or unreadable) entry at the backup path outright.
-    if (cwd.statFile(io, backup_path, .{})) |st| {
+    // any non-directory, symlink, or unreadable entry at the backup path
+    // outright. A directory is deleted only after the closed artifact-set
+    // validation proves every entry in it is ours.
+    if ((try statOrNull(io, cwd, backup_path))) |st| {
         if (st.kind != .directory) return error.RefuseUnownedBackup;
-    } else |_| {}
-    if (cwd.openDir(io, backup_path, .{ .iterate = true })) |backup_dir| {
+        var backup_dir = cwd.openDir(io, backup_path, .{ .iterate = true, .follow_symlinks = false }) catch return error.RefuseUnownedBackup;
         defer backup_dir.close(io);
-        if (!dirIsEmpty(io, backup_dir) and !validateOwnershipMarker(io, backup_dir)) {
+        if (!dirIsEmpty(io, backup_dir) and !validateOwnedTree(io, backup_dir)) {
             return error.RefuseUnownedBackup;
         }
         cwd.deleteTree(io, backup_path) catch return error.BackupCleanupFailed;
-    } else |_| {}
+    }
 
-    // Move the previous final tree aside (only when one exists).
+    // Move the previous final tree aside (only when one exists). Anything
+    // other than a directory is a failure closed, not a missing output.
     var moved_previous = false;
-    if (cwd.openDir(io, final_path, .{})) |final_dir| {
+    if ((try statOrNull(io, cwd, final_path))) |st| {
+        if (st.kind != .directory) return error.RefuseUnownedOutput;
+        var final_dir = cwd.openDir(io, final_path, .{ .follow_symlinks = false }) catch return error.RefuseUnownedOutput;
         final_dir.close(io);
         try cwd.rename(final_path, cwd, backup_path, io);
         moved_previous = true;
-    } else |_| {}
+    }
 
     // Move the stage into place.
     cwd.rename(stage_path, cwd, final_path, io) catch |err| {
@@ -166,6 +281,70 @@ test "unmarked non-empty output refused" {
     try std.Io.Dir.cwd().createDirPath(io, final_path);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/precious.txt", .{final_path}), .data = "do not clobber" });
     try std.testing.expectError(error.RefuseUnownedOutput, prepareOwnedStage(io, final_path, stage_path));
+}
+
+test "forged marker with foreign output entries is refused" {
+    const io = std.testing.io;
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const final_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/out", .{tmp.sub_path});
+    const stage_path = try std.fmt.allocPrint(a, "{s}.boris-content-audit-stage", .{final_path});
+    try std.Io.Dir.cwd().createDirPath(io, final_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ final_path, util.output_owner_marker }), .data = util.output_owner_marker_content });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/precious.txt", .{final_path}), .data = "do not clobber" });
+    try std.testing.expectError(error.RefuseUnownedOutput, prepareOwnedStage(io, final_path, stage_path));
+    const precious = try readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/precious.txt", .{final_path}), a);
+    try std.testing.expectEqualStrings("do not clobber", precious);
+}
+
+test "non-directory output path is refused before staging" {
+    const io = std.testing.io;
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const final_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/out", .{tmp.sub_path});
+    const stage_path = try std.fmt.allocPrint(a, "{s}.boris-content-audit-stage", .{final_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = final_path, .data = "not a directory" });
+    try std.testing.expectError(error.RefuseUnownedOutput, prepareOwnedStage(io, final_path, stage_path));
+    const stat = try std.Io.Dir.cwd().statFile(io, final_path, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+}
+
+test "owned backup is restored when final output is absent" {
+    const io = std.testing.io;
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const final_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/out", .{tmp.sub_path});
+    const stage_path = try std.fmt.allocPrint(a, "{s}.boris-content-audit-stage", .{final_path});
+    const backup_path = try std.fmt.allocPrint(a, "{s}.boris-content-audit-backup", .{final_path});
+    try std.Io.Dir.cwd().createDirPath(io, backup_path);
+    try writeBytes(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/{s}", .{ backup_path, util.output_owner_marker }), util.output_owner_marker_content);
+    try writeBytes(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{backup_path}), "{\"previous\":true}");
+
+    try prepareOwnedStage(io, final_path, stage_path);
+
+    const data = try readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{final_path}), a);
+    try std.testing.expectEqualStrings("{\"previous\":true}", data);
 }
 
 test "marker filename without marker content is refused" {
