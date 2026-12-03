@@ -81,7 +81,7 @@ zig build run -- \
   --root=/path/to/project \
   --content-root=content \
   --policy=/path/to/policy.json \
-  --out=/tmp/poetry-audit
+  --out=./audit-output
 ```
 
 `--out` is **required**. The tool never writes into the source tree.
