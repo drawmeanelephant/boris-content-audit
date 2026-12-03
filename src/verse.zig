@@ -13,13 +13,14 @@
 //! reports them via an `unregistered_poetry_shape` structural exception.
 //!
 //! Ignored: frontmatter (caller passes the body), fenced code blocks, ATX
-//! headings (which only label a page or collection), and blank lines. Fences
-//! follow Markdown semantics: the opening fence character (backtick or tilde)
-//! is remembered, the opening fence may carry an info string, the closing
-//! fence must use the same character with a length at least the opening
-//! length and contain only ASCII spaces or tabs after the fence run (a line
-//! such as ```not-a-close is never a closing fence), and unclosed fences are
-//! handled deterministically (their lines are never counted). Lines are
+//! headings, blank lines, and content outside marked verse sections when a
+//! record uses them. Fences follow Markdown semantics: the opening fence
+//! character (backtick or tilde) is remembered, the opening fence may carry
+//! an info string, the closing fence must use the same character with a length
+//! at least the opening length, and only ASCII spaces or tabs may follow the
+//! closing run. A line such as ```not-a-close is never a closing fence.
+//! Unclosed fences are handled deterministically (their lines are never
+//! counted). Lines are
 //! preserved byte-for-byte (Unicode exactly); only trailing `\r` line-ending
 //! artifacts are removed for counting. Nothing is executed.
 
@@ -95,10 +96,57 @@ fn isBlank(line: []const u8) bool {
     return true;
 }
 
-fn isHeading(line: []const u8) bool {
+fn headingText(line: []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
-    return i < line.len and line[i] == '#';
+    if (i >= line.len or line[i] != '#') return null;
+    while (i < line.len and line[i] == '#') : (i += 1) {}
+    var text = util.trim(line[i..]);
+    var end = text.len;
+    while (end > 0 and text[end - 1] == '#') : (end -= 1) {}
+    if (end < text.len and end > 0 and (text[end - 1] == ' ' or text[end - 1] == '\t')) {
+        text = util.trim(text[0..end]);
+    }
+    return text;
+}
+
+fn isHeading(line: []const u8) bool {
+    return headingText(line) != null;
+}
+
+fn isVerseSectionHeading(text: []const u8, shape: Shape) bool {
+    if (util.asciiCaseEqual(text, shape.name)) return true;
+    if (text.len == shape.name.len + 1 and (text[text.len - 1] == 's' or text[text.len - 1] == 'S')) {
+        return util.asciiCaseEqual(text[0 .. text.len - 1], shape.name);
+    }
+    return false;
+}
+
+fn hasMarkedVerseSection(body: []const u8, shape: Shape) bool {
+    var in_fence = false;
+    var fence_char: u8 = 0;
+    var fence_len: usize = 0;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |raw_line| {
+        const line = stripCr(raw_line);
+        if (!in_fence) {
+            if (fenceOf(line, false)) |f| {
+                in_fence = true;
+                fence_char = f.char;
+                fence_len = f.len;
+                continue;
+            }
+        } else {
+            if (fenceOf(line, true)) |f| {
+                if (f.char == fence_char and f.len >= fence_len) in_fence = false;
+            }
+            continue;
+        }
+        if (headingText(line)) |text| {
+            if (isVerseSectionHeading(text, shape)) return true;
+        }
+    }
+    return false;
 }
 
 const Fence = struct {
@@ -189,6 +237,8 @@ pub fn analyzeAt(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_
     var fence_len: usize = 0;
     var candidate_index: usize = 0;
     var line_number = body_start_line;
+    const sections_marked = hasMarkedVerseSection(body, shape);
+    var in_marked_section = !sections_marked;
 
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw_line| : (line_number += 1) {
@@ -225,6 +275,9 @@ pub fn analyzeAt(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_
                 try flushBlock(gpa, &block, &units, &malformed, shape, title_stub, policy_placeholder, candidate_index);
                 candidate_index += 1;
             }
+            if (sections_marked) {
+                in_marked_section = if (headingText(line)) |text| isVerseSectionHeading(text, shape) else false;
+            }
             continue;
         }
         if (isBlank(line)) {
@@ -234,6 +287,7 @@ pub fn analyzeAt(gpa: std.mem.Allocator, body: []const u8, shape: Shape, policy_
             }
             continue;
         }
+        if (!in_marked_section) continue;
         try block.append(gpa, .{ .text = line, .line = line_number });
     }
     if (block.items.len > 0) {
@@ -363,6 +417,105 @@ test "malformed unit evidence carries stable index and source lines" {
     try std.testing.expectEqual(r.malformed_units[0].unit_index, 1);
     try std.testing.expectEqual(r.malformed_units[0].start_line, 11);
     try std.testing.expectEqual(r.malformed_units[0].end_line, 12);
+}
+
+test "marked verse section excludes record furniture" {
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\**Core counterpart:** [[mascots/M-0086|Curial Archivist]]
+        \\
+        \\## Haikus
+        \\
+        \\Blank card receives stamp
+        \\Nothing obstructs the silence
+        \\Index keeps the faith
+        \\
+    ;
+    const r = try analyze(a, body, shapeForType("haiku"), ph_default, "T");
+    try std.testing.expectEqual(r.complete_count, 1);
+    try std.testing.expectEqual(r.malformed_count, 0);
+}
+
+test "marked verse section ends at the next heading" {
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\## Limericks
+        \\
+        \\there once was a file marked clean
+        \\with provenance lines in between
+        \\the heading said verse
+        \\so nothing adverse
+        \\would count what the notes section mean
+        \\
+        \\## Provenance
+        \\
+        \\**Seam counterpart:** [[mascots/M-0086|Curial Archivist]]
+        \\
+    ;
+    const r = try analyze(a, body, shapeForType("limerick"), ph_default, "T");
+    try std.testing.expectEqual(r.complete_count, 1);
+    try std.testing.expectEqual(r.malformed_count, 0);
+}
+
+test "record furniture still counts when no verse section is marked" {
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\**Core counterpart:** [[mascots/M-0086|Curial Archivist]]
+        \\
+        \\Blank card receives stamp
+        \\Nothing obstructs the silence
+        \\Index keeps the faith
+        \\
+    ;
+    const r = try analyze(a, body, shapeForType("haiku"), ph_default, "T");
+    try std.testing.expectEqual(r.complete_count, 1);
+    try std.testing.expectEqual(r.malformed_count, 1);
+}
+
+test "verse section heading inside a fence does not scope analysis" {
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\```
+        \\## Haikus
+        \\```
+        \\
+        \\**Core counterpart:** [[mascots/M-0086|Curial Archivist]]
+        \\
+        \\Blank card receives stamp
+        \\Nothing obstructs the silence
+        \\Index keeps the faith
+        \\
+    ;
+    const r = try analyze(a, body, shapeForType("haiku"), ph_default, "T");
+    try std.testing.expectEqual(r.complete_count, 1);
+    try std.testing.expectEqual(r.malformed_count, 1);
+}
+
+test "verse section matching is ascii case insensitive and accepts closing hashes" {
+    var arena = ta();
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\provenance note
+        \\
+        \\## hAiKuS ##
+        \\
+        \\Blank card receives stamp
+        \\Nothing obstructs the silence
+        \\Index keeps the faith
+        \\
+    ;
+    const r = try analyze(a, body, shapeForType("haiku"), ph_default, "T");
+    try std.testing.expectEqual(r.complete_count, 1);
+    try std.testing.expectEqual(r.malformed_count, 0);
 }
 
 test "limerick five line blocks" {

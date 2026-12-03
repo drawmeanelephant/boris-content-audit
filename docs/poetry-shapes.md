@@ -25,10 +25,16 @@ occurrences of obsolete MDX component names such as `<Limerick>` or
    - an unclosed fence is handled deterministically: every line after the
      opening fence is ignored until end of file, and the ignored content is
      never counted.
-3. **Collection-label headings are ignored.** A heading that only labels a
-   collection (e.g. `# Haiku`, `## Limericks`) is not a verse unit and does
-   not start one. This is determined by the collection-name heading heuristics
-   below plus the fact that a heading line never counts as verse content.
+3. **Headings are never verse content.** Matching type headings can scope
+   analysis. A heading marks a verse section when its text exactly names the
+   record's poetry type in singular or plural form, such as `# Haiku`,
+   `## Haikus`, or `## Limericks`. Matching is ASCII-case-insensitive. If a
+   body has at least one matching heading outside a fence, the audit scans
+   only blocks that appear after a matching heading and before the next
+   heading. The audit ignores provenance, counterpart references, ownership
+   notes, and other record furniture outside marked sections. The audit also
+   ignores headings inside fenced code. If no matching heading exists, the
+   audit scans the whole body as it did before sectioned records.
 4. **Only complete, non-empty units count.** A unit missing its required line
    count is classified as **malformed** and reported separately. A block that
    contains only blank lines is not a unit.
@@ -54,6 +60,31 @@ are **never analyzed as paragraph units**: they emit an
 `unregistered_poetry_shape` structural exception, their verse shape is
 malformed/unsupported, and they contribute no verse units and no substantive
 coverage (see “Unsupported shapes” below).
+
+### Marked verse sections
+
+A record may use a heading matching its poetry type to separate verse from
+archival record furniture:
+
+```md
+**Core counterpart:** [[mascots/M-0086|Curial Archivist]]
+
+## Haikus
+
+Blank card receives stamp
+Nothing obstructs the silence
+Index keeps the faith
+
+## Provenance
+
+Filed from the curial archive.
+```
+
+For a haiku record, this example counts **1 complete unit and 0 malformed
+units**. The counterpart and provenance blocks are outside the marked verse
+section. Without any `Haiku` or `Haikus` heading, the same one-line furniture
+blocks remain part of the legacy body scan, and the audit reports them as
+malformed one-line blocks.
 
 ### Shape: haiku — 3-line blocks
 

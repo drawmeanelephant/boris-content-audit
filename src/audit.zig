@@ -1271,6 +1271,7 @@ fn participantForRecord(audit: *const Audit, role: []const u8, rec: *const Recor
     var physical_count: usize = 0;
     if (rec.id) |canonical_id| {
         for (audit.records) |candidate| {
+            if (candidate.malformed_reason != null) continue;
             if (candidate.id) |candidate_id| {
                 if (util.eql(candidate_id, canonical_id)) physical_count += 1;
             }
@@ -1283,10 +1284,12 @@ fn participantForRecord(audit: *const Audit, role: []const u8, rec: *const Recor
     };
 }
 
-/// Append the physical record or records denoted by a canonical id. A unique
-/// id needs no path; a duplicated id expands to every physical record in
-/// deterministic path order with source_path attached. A missing id remains a
-/// logical target participant because no physical provenance exists.
+/// Append the canonical physical record or records denoted by an id. A unique
+/// id needs no path; a duplicated id expands to every canonical physical record
+/// in deterministic path order with source_path attached. Malformed records are
+/// outside the canonical index even when their raw frontmatter carries the id.
+/// A missing id remains a logical target participant because no physical
+/// provenance exists.
 fn appendParticipantsForId(
     participants: *std.ArrayList(ExceptionParticipant),
     gpa: std.mem.Allocator,
@@ -1297,6 +1300,7 @@ fn appendParticipantsForId(
     var indexes: std.ArrayList(usize) = .empty;
     defer indexes.deinit(gpa);
     for (audit.records, 0..) |candidate, i| {
+        if (candidate.malformed_reason != null) continue;
         const candidate_id = candidate.id orelse continue;
         if (util.eql(candidate_id, id)) try indexes.append(gpa, i);
     }
@@ -1897,12 +1901,20 @@ fn validatePreviousRecordShape(rv: std.json.Value) DeltaError!void {
     } else if (coverage != .null) return error.MalformedPreviousReport;
 }
 
-fn findPreviousRow(rows: []const PreviousDeltaRecord, rec: *const Record, current_id_duplicated: bool) ?usize {
-    if (rows.len == 1 and !current_id_duplicated) return 0;
+fn findPreviousRow(rows: []const PreviousDeltaRecord, rec: *const Record, require_path_match: bool) ?usize {
     for (rows, 0..) |row, i| {
         if (util.eql(row.source_path, rec.source_path)) return i;
     }
-    return null;
+    if (require_path_match) return null;
+
+    var canonical_index: ?usize = null;
+    var canonical_count: usize = 0;
+    for (rows, 0..) |row, i| {
+        if (row.malformed) continue;
+        canonical_count += 1;
+        canonical_index = i;
+    }
+    return if (canonical_count == 1) canonical_index else null;
 }
 
 const DeltaCoverageMode = enum {
@@ -2223,14 +2235,14 @@ pub fn compareDelta(audit: *Audit, gpa: std.mem.Allocator, previous: std.json.Va
             }
         }
 
-        // Schema v2 uses physical row identity. A unique canonical id may
-        // match its one prior row even across a path move; duplicated ids
-        // require the exact source_path, and unmatched physical rows become
-        // coherent add/remove pairs.
+        // Schema v2 uses physical row identity. A unique non-malformed canonical
+        // id may match one non-malformed prior row even across a path move;
+        // duplicated ids and malformed rows require the exact source_path, and
+        // unmatched physical rows become coherent add/remove pairs.
         var structured_row: ?PreviousDeltaRecord = null;
         if (prev_map.get(id)) |rows| {
-            const duplicated = (cur_counts.get(id) orelse 0) != 1;
-            if (findPreviousRow(rows.items, &rec, duplicated)) |row_index| {
+            const require_path_match = rec.malformed_reason != null or (cur_counts.get(id) orelse 0) != 1;
+            if (findPreviousRow(rows.items, &rec, require_path_match)) |row_index| {
                 structured_row = rows.items[row_index];
                 try structured_seen.put(gpa, rows.items[row_index].source_path, {});
             }

@@ -218,10 +218,14 @@ verse.
 
 See [`docs/poetry-shapes.md`](docs/poetry-shapes.md) for the written shape
 contract and fixtures. Counting is by semantic verse units, never by raw MDX
-component names: frontmatter is ignored, fenced code is ignored, collection
-label headings are ignored, only complete non-empty units are counted,
-malformed/partial units are classified separately, Unicode is preserved
-exactly, and embedded HTML/directives are never executed.
+component names. The audit ignores frontmatter and fenced code. Headings are
+never verse content. A heading that matches the poetry type, such as
+`## Haikus`, marks a verse section. In a sectioned record, the audit ignores
+archival record furniture outside marked sections instead of counting it as
+malformed verse. Records without a matching heading keep the legacy whole-body
+scan. The audit counts only complete non-empty units, classifies malformed or
+partial units separately, preserves Unicode exactly, and never executes
+embedded HTML or directives.
 
 ## Reports
 
@@ -276,20 +280,24 @@ metadata. Its deliberate breaking changes are:
   `source_path` added when a duplicated canonical id is ambiguous) when the
   engine knows the implicated records or targets. If a duplicated canonical
   id occupies a participant position, schema v2 emits one participant per
-  physical record, repeating the same `role` and `id` with distinct
-  `source_path` values; a target absent from the canonical index remains a
-  logical participant with no `source_path`;
+  canonical physical record, repeating the same `role` and `id` with distinct
+  `source_path` values. Malformed records are outside the canonical index even
+  when their raw frontmatter carries a colliding id, so they never become
+  canonical target participants; a target absent from the canonical index
+  remains a logical participant with no `source_path`;
 - top-level `missing_coverage` is a worklist of `{ "owner", "type", "state",
   "collection", "source_path" }` rows for coverage whose state is `missing`;
 - delta rows carry `source_path` so duplicated canonical ids remain
   attributable to the exact record that changed; `coverage_changed` rows
   replace the legacy comma-encoded `from` and `to` strings with structured
   `from_coverage` and `to_coverage` arrays (other delta kinds keep scalar
-  `from`/`to` values). Rows for malformed records without canonical ids use
-  `record_id: null` plus `source_path`; schema v2 matches those rows only by
-  their unique `source_path`, so moving an ID-less record is represented
-  coherently as one removed row and one added row. The schema-v1 delta keeps
-  its historical id-only behavior and does not emit ID-less rows;
+  `from`/`to` values). Schema v2 matches malformed physical rows only by
+  `source_path`, even when a malformed row's raw frontmatter id collides with
+  a canonical id. A move or replacement at a different path produces one
+  removed row and one added row. It does not rewrite the canonical record's
+  row. Rows for malformed records without ids use `record_id: null` plus
+  `source_path`. The schema-v1 delta keeps its historical id-only behavior and
+  does not emit ID-less rows;
 - poetry records carry `malformed_unit_details` entries with `source_path`,
   zero-based `unit_index`, one-based `start_line` and `end_line`, expected and
   observed line-block shapes, and a bounded excerpt from the first line.
@@ -403,12 +411,14 @@ unique in the current global index and was unique in the previous report.
 Current global duplicates suppress legacy add/remove/compare rows even when
 every participant is outside the collection filter; reports containing
 duplicates supply previous-side knowledge through
-`identity.duplicate_canonical_ids`. Schema v2 instead compares physical rows:
-duplicated canonical ids can be attributed by their distinct `source_path`
-values, and ID-less malformed rows use `record_id: null` plus `source_path`.
-Unfiltered schema-v1 reports serialize the complete non-malformed population,
-so their row counts decide whether a `duplicate_id` diagnostic described a real
-duplicated population. This also prevents Boris-v0.8.2's overloaded
+`identity.duplicate_canonical_ids`. Schema v2 instead compares physical rows.
+It attributes duplicated canonical ids by their distinct `source_path` values.
+It matches malformed physical rows only by `source_path`, even when their raw
+frontmatter carries an id. ID-less malformed rows use `record_id: null` plus
+`source_path`. Unfiltered schema-v1 reports serialize the complete
+non-malformed population, so their row counts decide whether a `duplicate_id`
+diagnostic described a real duplicated population. This also prevents
+Boris-v0.8.2's overloaded
 `duplicate_id` ambiguous-parent diagnostic from suppressing a verse change on
 a unique poem. Legacy filtered schema-v1 reports cannot represent duplicates
 whose participants were all outside the filter; for those reports,

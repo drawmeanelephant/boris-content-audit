@@ -2290,6 +2290,166 @@ test "malformed explicit ids do not suppress canonical verse deltas" {
     try expectOneToTwoVerseDelta(io, a, try std.fmt.allocPrint(a, "{s}/report.json", .{rev_cur}));
 }
 
+test "malformed explicit id collision is an added physical row in v2 delta" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    const root = try tmpPath(a, tmp, "malformed-explicit-v2-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/Target.md", .data = "# Target\n\none\ntwo\nthree\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const base_out = try std.fmt.allocPrint(a, "{s}/out-base", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, base_out, null, &.{"--fail-on=none"}));
+
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/A bad.md", .{content}),
+        .data = "---\nid: haikus/Target\n---\n# malformed collision\n",
+    });
+    const current_out = try std.fmt.allocPrint(a, "{s}/out-current", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, current_out, try std.fmt.allocPrint(a, "{s}/report.json", .{base_out}), &.{"--fail-on=none"}));
+
+    const v1_changes = try deltaChanges(io, a, try std.fmt.allocPrint(a, "{s}/report.json", .{current_out}));
+    try std.testing.expectEqual(@as(usize, 0), v1_changes.len);
+
+    const v2_changes = try deltaChanges(io, a, try std.fmt.allocPrint(a, "{s}/report.v2.json", .{current_out}));
+    try std.testing.expectEqual(@as(usize, 1), v2_changes.len);
+    try std.testing.expectEqualStrings("added_record", v2_changes[0].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("haikus/A bad.md", v2_changes[0].object.get("source_path").?.string);
+}
+
+test "valid record does not inherit v2 delta from malformed previous row at another path" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    const root = try tmpPath(a, tmp, "malformed-previous-v2-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/A bad.md", .data = "---\nid: haikus/Target\n---\n# malformed collision\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const base_out = try std.fmt.allocPrint(a, "{s}/out-base", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, base_out, null, &.{"--fail-on=none"}));
+
+    try std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/haikus/A bad.md", .{content}));
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/Target.md", .{content}),
+        .data = "# Target\n\none\ntwo\nthree\n",
+    });
+    const current_out = try std.fmt.allocPrint(a, "{s}/out-current", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, current_out, try std.fmt.allocPrint(a, "{s}/report.json", .{base_out}), &.{"--fail-on=none"}));
+
+    const v2_changes = try deltaChanges(io, a, try std.fmt.allocPrint(a, "{s}/report.v2.json", .{current_out}));
+    try std.testing.expectEqual(@as(usize, 2), v2_changes.len);
+    try std.testing.expectEqualStrings("added_record", v2_changes[0].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("haikus/Target.md", v2_changes[0].object.get("source_path").?.string);
+    try std.testing.expectEqualStrings("removed_record", v2_changes[1].object.get("kind").?.string);
+    try std.testing.expectEqualStrings("haikus/A bad.md", v2_changes[1].object.get("source_path").?.string);
+}
+
+test "malformed collision does not block a unique canonical path move in v2 delta" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    const root = try tmpPath(a, tmp, "malformed-canonical-move-v2-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    const valid_poem = "---\nid: haikus/Target\n---\n# Target\n\none\ntwo\nthree\n";
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/Old.md", .data = valid_poem },
+        .{ .path = "haikus/A bad.md", .data = "---\nid: haikus/Target\n---\n# malformed collision\n" },
+    });
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const base_out = try std.fmt.allocPrint(a, "{s}/out-base", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, base_out, null, &.{"--fail-on=none"}));
+
+    try std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/haikus/Old.md", .{content}));
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/haikus/New.md", .{content}),
+        .data = valid_poem,
+    });
+    const current_out = try std.fmt.allocPrint(a, "{s}/out-current", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, current_out, try std.fmt.allocPrint(a, "{s}/report.json", .{base_out}), &.{"--fail-on=none"}));
+
+    const v1_changes = try deltaChanges(io, a, try std.fmt.allocPrint(a, "{s}/report.json", .{current_out}));
+    try std.testing.expectEqual(@as(usize, 0), v1_changes.len);
+    const v2_changes = try deltaChanges(io, a, try std.fmt.allocPrint(a, "{s}/report.v2.json", .{current_out}));
+    try std.testing.expectEqual(@as(usize, 0), v2_changes.len);
+}
+
+test "malformed explicit id collision is not a canonical target participant" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+
+    const root = try tmpPath(a, tmp, "malformed-target-participant-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try makeTree(io, a, content, &.{
+        .{ .path = "haikus/Need.md", .data = "# Need\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/Target.md", .data = "# Target\n\none\ntwo\nthree\n" },
+        .{ .path = "haikus/bad path.md", .data = "---\nid: haikus/Target\n---\n# malformed collision\n" },
+    });
+    const policy_json = "{\"schema_version\":1,\"eligible_collections\":{\"lorelog\":[\"haiku\"]},\"poetry_collections\":{\"haikus\":\"haiku\"},\"exact_mappings\":{\"haikus/Need\":\"haikus/Target\"}}";
+    const policy_path = try writePolicyJson(io, a, root, policy_json);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 0), try runAudit(io, a, root, policy_path, out_dir, null, &.{"--fail-on=none"}));
+
+    const v2_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.v2.json", .{out_dir}), a);
+    var v2 = try std.json.parseFromSlice(std.json.Value, a, v2_bytes, .{});
+    var found = false;
+    var target_count: usize = 0;
+    for (v2.value.object.get("exceptions").?.array.items) |e| {
+        if (!util.eql(e.object.get("rule_id").?.string, "mapping_target_not_source")) continue;
+        if (!util.eql(e.object.get("subject").?.string, "haikus/Need")) continue;
+        found = true;
+        for (e.object.get("participants").?.array.items) |participant| {
+            if (!util.eql(participant.object.get("role").?.string, "target")) continue;
+            target_count += 1;
+            try std.testing.expectEqualStrings("haikus/Target", participant.object.get("id").?.string);
+            if (participant.object.get("source_path")) |path| {
+                try std.testing.expect(!util.eql(path.string, "haikus/bad path.md"));
+            }
+        }
+    }
+    try std.testing.expect(found);
+    try std.testing.expectEqual(@as(usize, 1), target_count);
+}
+
 const DuplicateClaimVariant = enum {
     source_relation,
     poem_relation,
