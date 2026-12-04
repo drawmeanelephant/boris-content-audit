@@ -592,6 +592,8 @@ fn countFindings(audit: *const audit_mod.Audit, collections: []const []const u8)
 
 test {
     _ = @import("compat.zig");
+    _ = @import("rulepack.zig");
+    _ = @import("inspect.zig");
 }
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]u8 {
