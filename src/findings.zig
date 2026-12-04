@@ -146,6 +146,10 @@ pub fn findingId(gpa: std.mem.Allocator, rule: *const rulepack.Rule, f: *const m
     return digest(gpa, try std.mem.concat(gpa, u8, &.{ rule.instance_digest, "\n", @tagName(f.subject_kind), "\n", f.subject }));
 }
 
+fn exceptionKey(gpa: std.mem.Allocator, rule: usize, finding_id: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "{d}\n{s}", .{ rule, finding_id });
+}
+
 pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack, result: *const modules.Result, opts: EmitOptions) ![]u8 {
     var j: Json = .{ .gpa = gpa };
     try j.open('{');
@@ -167,7 +171,7 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     try j.open('{');
     try j.field("pack_id", pack.pack_id);
     try j.field("pack_version", pack.pack_version);
-    try j.field("schema_version", rulepack.supported_schema_version);
+    try j.field("schema_version", pack.schema_version);
     try j.field("digest", pack.digest);
     try j.close('}');
 
@@ -193,6 +197,26 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     try j.field("max_listed_inputs", @as(u64, max_listed_inputs));
     try j.close('}');
 
+    // Reviewed exceptions, matched by (rule, finding id). The finding stays
+    // in the document with its measurements; the exception is annotation.
+    var exception_of: std.StringHashMapUnmanaged(usize) = .empty;
+    for (pack.exceptions, 0..) |ex, i| try exception_of.put(gpa, try exceptionKey(gpa, ex.rule, ex.finding_id), i);
+    const matched = try gpa.alloc(bool, pack.exceptions.len);
+    @memset(matched, false);
+    var ids: std.ArrayList([]const []const u8) = .empty;
+    var excepted: u64 = 0;
+    for (pack.rules, result.rules, 0..) |*rule, r, ri| {
+        const rule_ids = try gpa.alloc([]const u8, r.findings.len);
+        for (r.findings, rule_ids) |*f, *id| {
+            id.* = try findingId(gpa, rule, f);
+            if (exception_of.get(try exceptionKey(gpa, ri, id.*))) |ei| {
+                matched[ei] = true;
+                excepted += 1;
+            }
+        }
+        try ids.append(gpa, rule_ids);
+    }
+
     var total: u64 = 0;
     var blocking: u64 = 0;
     var truncated_rules: u64 = 0;
@@ -212,6 +236,11 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
         try j.field("finding_count", @as(u64, r.findings.len));
         try j.field("candidate_count", r.candidates);
         try j.field("findings_truncated", r.candidates > r.findings.len);
+        try j.field("excluded_sources", r.excluded_sources);
+        try j.key("stale_exclusions");
+        try j.openCompact('[');
+        for (r.stale_exclusions) |x| try j.str(x);
+        try j.close(']');
         try j.close('}');
     }
     try j.close(']');
@@ -221,12 +250,29 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     try j.field("findings", total);
     try j.field("blocking_intent_findings", blocking);
     try j.field("truncated_rules", truncated_rules);
+    try j.field("excepted_findings", excepted);
+    try j.field("unmatched_exceptions", @as(u64, std.mem.count(bool, matched, &.{false})));
     try j.close('}');
 
     try j.key("findings");
     try j.open('[');
-    for (pack.rules, result.rules) |*rule, r| {
-        for (r.findings) |*f| try emitFinding(&j, cat, &result.indexes, rule, f);
+    for (pack.rules, result.rules, ids.items, 0..) |*rule, r, rule_ids, ri| {
+        for (r.findings, rule_ids) |*f, id| {
+            const ex: ?*const rulepack.Exception = if (exception_of.get(try exceptionKey(gpa, ri, id))) |ei| &pack.exceptions[ei] else null;
+            try emitFinding(&j, cat, &result.indexes, rule, f, id, ex);
+        }
+    }
+    try j.close(']');
+
+    try j.key("exceptions");
+    try j.open('[');
+    for (pack.exceptions, matched) |ex, hit| {
+        try j.openCompact('{');
+        try j.field("id", ex.id);
+        try j.field("rule_id", pack.rules[ex.rule].id);
+        try j.field("finding_id", ex.finding_id);
+        try j.field("matched", hit);
+        try j.close('}');
     }
     try j.close(']');
     try j.close('}');
@@ -303,9 +349,9 @@ fn emitInputs(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes
     try j.close('}');
 }
 
-fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, rule: *const rulepack.Rule, f: *const modules.Finding) !void {
+fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, rule: *const rulepack.Rule, f: *const modules.Finding, id: []const u8, exception: ?*const rulepack.Exception) !void {
     try j.open('{');
-    try j.field("finding_id", try findingId(j.gpa, rule, f));
+    try j.field("finding_id", id);
     try j.field("rule_id", rule.id);
     try j.field("module", rule.module().name());
     try j.field("module_version", rule.module().version());
@@ -360,6 +406,13 @@ fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexe
         try j.close('}');
     }
     try j.close(']');
+    try j.key("exception");
+    if (exception) |ex| {
+        try j.openCompact('{');
+        try j.field("id", ex.id);
+        try j.field("reason", ex.reason);
+        try j.close('}');
+    } else try j.optStr(null);
     try j.close('}');
 }
 

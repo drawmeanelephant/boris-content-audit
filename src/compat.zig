@@ -342,6 +342,66 @@ test "compat: generic findings golden, byte-identical repeats, closed artifact s
     try std.testing.expectEqualStrings("unclosed_fence", inputs.get("inspection_issues").?.array.items[0].object.get("issues").?.array.items[0].string);
 }
 
+fn findingsByRule(a: std.mem.Allocator, doc: std.json.Value, rule_id: []const u8) ![]const std.json.Value {
+    var out: std.ArrayList(std.json.Value) = .empty;
+    for (doc.object.get("findings").?.array.items) |f| {
+        if (util.eql(f.object.get("rule_id").?.string, rule_id)) try out.append(a, f);
+    }
+    return out.items;
+}
+
+test "compat: schema 2 exclusions and reviewed exceptions annotate without suppressing" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const out = try scratch.path(a, "reviewed");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_root ++ "/filed-sample-reviewed.rules.json", out, &.{}));
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, out, "findings.v1.json"), .{});
+    const golden = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, "fixtures/compat/golden/generic", "findings.v1.json"), .{});
+    try std.testing.expectEqual(@as(i64, 2), doc.object.get("rule_pack").?.object.get("schema_version").?.integer);
+
+    // Rules without exclusions keep their schema 1 finding ids and findings.
+    for ([_][]const u8{ "aphorism-generic-endings", "cross-record-verse", "containment-vocabulary" }) |rule| {
+        const now = try findingsByRule(a, doc, rule);
+        const before = try findingsByRule(a, golden, rule);
+        try std.testing.expectEqual(before.len, now.len);
+        for (before, now) |b, n| try std.testing.expectEqualStrings(b.object.get("finding_id").?.string, n.object.get("finding_id").?.string);
+    }
+
+    // The reviewed finding is still emitted, with every occurrence.
+    const endings = try findingsByRule(a, doc, "aphorism-generic-endings");
+    const reviewed = endings[1].object;
+    try std.testing.expectEqual(@as(usize, 3), reviewed.get("occurrences").?.array.items.len);
+    try std.testing.expectEqualStrings("ritual-ending-reviewed", reviewed.get("exception").?.object.get("id").?.string);
+    try std.testing.expect(endings[0].object.get("exception").? == .null);
+    const summary = doc.object.get("summary").?.object;
+    try std.testing.expectEqual(@as(i64, 1), summary.get("excepted_findings").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), summary.get("unmatched_exceptions").?.integer);
+    try std.testing.expectEqual(@as(i64, 11), summary.get("findings").?.integer);
+    const exceptions = doc.object.get("exceptions").?.array.items;
+    try std.testing.expectEqualStrings("ritual-ending-reviewed", exceptions[0].object.get("id").?.string);
+    try std.testing.expect(exceptions[0].object.get("matched").?.bool);
+    try std.testing.expect(!exceptions[1].object.get("matched").?.bool);
+
+    // The scoped exclusion removes two sources from one rule only and names
+    // the entry that matched nothing.
+    const rules = doc.object.get("rules").?.array.items;
+    const dash = rules[3].object;
+    try std.testing.expectEqual(@as(i64, 2), dash.get("excluded_sources").?.integer);
+    try std.testing.expectEqualStrings("lorelog/retired.md", dash.get("stale_exclusions").?.array.items[0].string);
+    try std.testing.expectEqual(@as(i64, 0), rules[0].object.get("excluded_sources").?.integer);
+    for (try findingsByRule(a, doc, "dash-distribution")) |f| {
+        for (f.object.get("occurrences").?.array.items) |o| {
+            const path = o.object.get("path").?.string;
+            try std.testing.expect(!util.eql(path, "index.md") and !util.eql(path, "mascots/mascot-0001.md"));
+        }
+    }
+}
+
 test "compat: generic mode exit classes and flag isolation" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

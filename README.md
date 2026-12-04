@@ -602,6 +602,7 @@ consumer decides whether to enforce it.
 | Document | Contract |
 | --- | --- |
 | [docs/rule-pack-v1.md](docs/rule-pack-v1.md) | Rule-pack schema, errors, canonical form, digests |
+| [docs/rule-pack-v2.md](docs/rule-pack-v2.md) | Rule-pack schema 2: scoped exclusions and reviewed exceptions |
 | [docs/source-inspection.md](docs/source-inspection.md) | Source catalog, Markdown blocks, content mask, malformed input |
 | [docs/generic-audit.md](docs/generic-audit.md) | Index planning, module semantics, `findings.v1.json`, bounds |
 

@@ -54,7 +54,9 @@
       "blocking_intent": true,
       "finding_count": 2,
       "candidate_count": 2,
-      "findings_truncated": false
+      "findings_truncated": false,
+      "excluded_sources": 0,
+      "stale_exclusions": []
     },
     {
       "id": "cross-record-verse",
@@ -65,7 +67,9 @@
       "blocking_intent": false,
       "finding_count": 2,
       "candidate_count": 2,
-      "findings_truncated": false
+      "findings_truncated": false,
+      "excluded_sources": 0,
+      "stale_exclusions": []
     },
     {
       "id": "containment-vocabulary",
@@ -76,7 +80,9 @@
       "blocking_intent": false,
       "finding_count": 4,
       "candidate_count": 4,
-      "findings_truncated": false
+      "findings_truncated": false,
+      "excluded_sources": 0,
+      "stale_exclusions": []
     },
     {
       "id": "dash-distribution",
@@ -87,13 +93,17 @@
       "blocking_intent": false,
       "finding_count": 3,
       "candidate_count": 3,
-      "findings_truncated": false
+      "findings_truncated": false,
+      "excluded_sources": 0,
+      "stale_exclusions": []
     }
   ],
   "summary": {
     "findings": 11,
     "blocking_intent_findings": 2,
-    "truncated_rules": 0
+    "truncated_rules": 0,
+    "excepted_findings": 0,
+    "unmatched_exceptions": 0
   },
   "findings": [
     {
@@ -112,7 +122,8 @@
         {"path": "aphorisms/aph-001.md", "record_id": "aphorisms/APH-0001", "collection": "aphorisms", "block": "paragraph", "section": ["Blamey McTypoface Aphorisms"], "byte_start": 333, "byte_end": 365, "line_start": 12, "line_end": 12, "column": 62},
         {"path": "aphorisms/aph-002.md", "record_id": "aphorisms/APH-0002", "collection": "aphorisms", "block": "paragraph", "section": ["Boily McPlaterton Aphorisms"], "byte_start": 259, "byte_end": 289, "line_start": 12, "line_end": 12, "column": 17},
         {"path": "aphorisms/aph-003.md", "record_id": "aphorisms/APH-0003", "collection": "aphorisms", "block": "paragraph", "section": ["Bricky Goldbricksworth Aphorisms"], "byte_start": 247, "byte_end": 279, "line_start": 12, "line_end": 12, "column": 25}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:05d082bc5e01344f3c6917a0c00c0deec560d22af0ba200a6bd5d9b6d1fa3565",
@@ -130,7 +141,8 @@
         {"path": "aphorisms/aph-001.md", "record_id": "aphorisms/APH-0001", "collection": "aphorisms", "block": "paragraph", "section": ["Blamey McTypoface Aphorisms"], "byte_start": 212, "byte_end": 270, "line_start": 10, "line_end": 10, "column": 87},
         {"path": "aphorisms/aph-002.md", "record_id": "aphorisms/APH-0002", "collection": "aphorisms", "block": "paragraph", "section": ["Boily McPlaterton Aphorisms"], "byte_start": 183, "byte_end": 241, "line_start": 10, "line_end": 10, "column": 58},
         {"path": "aphorisms/aph-003.md", "record_id": "aphorisms/APH-0003", "collection": "aphorisms", "block": "paragraph", "section": ["Bricky Goldbricksworth Aphorisms"], "byte_start": 371, "byte_end": 429, "line_start": 18, "line_end": 18, "column": 23}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:f57595c209f8d93f2616e975333e9cb66bcda2258dcc691f72923a9225ed3485",
@@ -148,7 +160,8 @@
         {"path": "limericks/lim-0001.md", "record_id": "limericks/LIM-0001", "collection": "limericks", "block": "paragraph", "section": ["Night Record"], "byte_start": 106, "byte_end": 260, "line_start": 10, "line_end": 14, "column": 1},
         {"path": "lorelog/llg-0001.md", "record_id": "lorelog/LLG-0001", "collection": "lorelog", "block": "paragraph", "section": ["Form DS-404", "Limerick"], "byte_start": 332, "byte_end": 486, "line_start": 26, "line_end": 30, "column": 1},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Verse"], "byte_start": 443, "byte_end": 597, "line_start": 27, "line_end": 31, "column": 1}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:06e8d3a4a9ced4be1b0da9361217a1428c17c9cd22a79583002572e1704f411d",
@@ -166,7 +179,8 @@
         {"path": "haikus/hai-0030.md", "record_id": "haikus/HAI-0030", "collection": "haikus", "block": "paragraph", "section": ["Binding"], "byte_start": 90, "byte_end": 159, "line_start": 10, "line_end": 12, "column": 1},
         {"path": "haikus/hai-0031.md", "record_id": "haikus/HAI-0031", "collection": "haikus", "block": "paragraph", "section": ["Binding Again"], "byte_start": 111, "byte_end": 182, "line_start": 10, "line_end": 12, "column": 1},
         {"path": "lorelog/llg-0001.md", "record_id": "lorelog/LLG-0001", "collection": "lorelog", "block": "paragraph", "section": ["Form DS-404", "Marginalia"], "byte_start": 248, "byte_end": 317, "line_start": 20, "line_end": 22, "column": 1}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:7158ed85f795893cf56216e773d36537e1ad8db2087822f91d81bd9f4dffab04",
@@ -190,7 +204,8 @@
       "occurrences_listed": 1,
       "occurrences": [
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Containment"], "byte_start": 155, "byte_end": 164, "line_start": 12, "line_end": 12, "column": 34}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:fa5008d73def24b43ecf896a0d30241223c6185b18250bcc54e75c17f5f41e86",
@@ -215,7 +230,8 @@
       "occurrences": [
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Containment"], "byte_start": 122, "byte_end": 133, "line_start": 12, "line_end": 12, "column": 1},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 400, "byte_end": 411, "line_start": 23, "line_end": 23, "column": 3}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:028e94448af359ee85baf3ba6b0050120aa95bf3645c8ca783ddd9e3742e23d9",
@@ -240,7 +256,8 @@
       "occurrences": [
         {"path": "lorelog/llg-0002.md", "record_id": "lorelog/LLG-0002", "collection": "lorelog", "block": "paragraph", "section": ["Unclosed Fence"], "byte_start": 110, "byte_end": 120, "line_start": 10, "line_end": 10, "column": 5},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 345, "byte_end": 355, "line_start": 22, "line_end": 22, "column": 3}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:e1530f99cfd9109e7117244c02b2a55466f5f927f23d4e78d17bb38f6d48dc3d",
@@ -268,7 +285,8 @@
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 366, "byte_end": 372, "line_start": 22, "line_end": 22, "column": 24},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 384, "byte_end": 390, "line_start": 22, "line_end": 22, "column": 42},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Verse"], "byte_start": 577, "byte_end": 583, "line_start": 31, "line_end": 31, "column": 20}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:2adf062bc22dbff90ad739593cf5ef04630868e20fa01c075d7efd120f83c56c",
@@ -293,7 +311,8 @@
       "occurrences": [
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 372, "byte_end": 373, "line_start": 22, "line_end": 22, "column": 30},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 382, "byte_end": 383, "line_start": 22, "line_end": 22, "column": 40}
-      ]
+      ],
+      "exception": null
     },
     {
       "finding_id": "sha256:0fff0a11dfe89ece0c515690b1dcc90091f72a2f18e8ae3ba5b114a03ad154da",
@@ -315,7 +334,8 @@
       ],
       "occurrence_count": 0,
       "occurrences_listed": 0,
-      "occurrences": []
+      "occurrences": [],
+      "exception": null
     },
     {
       "finding_id": "sha256:2d6c0c702ffadfa42f24410bbb24dd31460d3cb0c3896bbc3b0618ff66c48ea1",
@@ -345,7 +365,9 @@
         {"path": "lorelog/llg-0002.md", "record_id": "lorelog/LLG-0002", "collection": "lorelog", "block": "paragraph", "section": ["Unclosed Fence"], "byte_start": 135, "byte_end": 138, "line_start": 10, "line_end": 10, "column": 30},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Containment"], "byte_start": 164, "byte_end": 167, "line_start": 12, "line_end": 12, "column": 43},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 419, "byte_end": 422, "line_start": 23, "line_end": 23, "column": 22}
-      ]
+      ],
+      "exception": null
     }
-  ]
+  ],
+  "exceptions": []
 }

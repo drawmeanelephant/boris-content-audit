@@ -124,8 +124,10 @@ the order shown below. Every number is an integer.
   "bounds": { "max_occurrences_per_finding": 500, "…": "…" },
   "rules": [ { "id": "…", "module": "…", "module_version": 1, "instance_digest": "sha256:…",
                "severity": "warning", "blocking_intent": true,
-               "finding_count": 2, "candidate_count": 2, "findings_truncated": false } ],
-  "summary": { "findings": 11, "blocking_intent_findings": 2, "truncated_rules": 0 },
+               "finding_count": 2, "candidate_count": 2, "findings_truncated": false,
+               "excluded_sources": 0, "stale_exclusions": [] } ],
+  "summary": { "findings": 11, "blocking_intent_findings": 2, "truncated_rules": 0,
+               "excepted_findings": 1, "unmatched_exceptions": 0 },
   "findings": [ {
     "finding_id": "sha256:…",
     "rule_id": "aphorism-generic-endings",
@@ -139,8 +141,12 @@ the order shown below. Every number is an integer.
       {"path": "aphorisms/aph-001.md", "record_id": "aphorisms/APH-0001", "collection": "aphorisms",
        "block": "paragraph", "section": ["Blamey McTypoface Aphorisms"],
        "byte_start": 212, "byte_end": 270, "line_start": 10, "line_end": 10, "column": 87}
-    ]
-  } ]
+    ],
+    "exception": {"id": "ritual-ending-reviewed", "reason": "Deliberate house refrain."}
+  } ],
+  "exceptions": [
+    {"id": "ritual-ending-reviewed", "rule_id": "aphorism-generic-endings", "finding_id": "sha256:…", "matched": true}
+  ]
 }
 ```
 
@@ -161,6 +167,24 @@ the order shown below. Every number is an integer.
 | `distribution` | Inventory modules only: one row per in-scope collection, sorted by name. Each row has `collection`, `occurrences`, `records`, `inspected_bytes`, and `per_million_bytes`. |
 | `occurrences[]` | Exact locations in the original file: content-root-relative `path`, `record_id` (explicit or path-derived id, or `null`), `collection`, the block kind, the heading `section` path, the byte span `[byte_start, byte_end)`, the 1-based inclusive line range, and the 1-based byte `column` of `byte_start`. |
 | `occurrences_listed` | The number of listed occurrences. It is less than `occurrence_count` only when the 500-location cap applies. |
+| `rules[].excluded_sources` | Catalog entries that the rule's [scoped exclusions](rule-pack-v2.md#scoped-exclusions) removed from that rule. |
+| `rules[].stale_exclusions` | Exclusion entries that matched no catalog entry: paths first, then record ids, each sorted. |
+| `exception` | The [reviewed exception](rule-pack-v2.md#reviewed-exceptions) for this finding, or `null`. The finding and its measurements are unchanged. |
+| `summary.excepted_findings` | Findings that have an exception. They are still counted in `findings` and `blocking_intent_findings`. |
+| `exceptions` | Every exception in the pack, sorted by id, with `matched` false when no emitted finding has that rule and finding id. |
+
+### Contract evolution
+
+`findings.v1.json` changes only by addition. A new key is appended at the end
+of the object it belongs to, and every existing key keeps its position and its
+meaning, so a reader written for an earlier revision of the document still
+reads it correctly. A change that would alter the meaning of an existing key
+requires a new file name and schema version (`findings.v2.json`).
+
+| Revision | Added |
+| --- | --- |
+| 1 | The initial document. |
+| 2 | `rules[].excluded_sources`, `rules[].stale_exclusions`, `summary.excepted_findings`, `summary.unmatched_exceptions`, `findings[].exception`, top-level `exceptions`. |
 
 Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
 control bytes are escaped, and invalid bytes in paths use surrogate escapes.

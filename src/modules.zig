@@ -91,6 +91,10 @@ pub const RuleResult = struct {
     findings: []const Finding,
     /// Findings that met the thresholds before `max_findings_per_rule`.
     candidates: u64,
+    /// Catalog entries the rule's scope exclusions removed.
+    excluded_sources: u64 = 0,
+    /// Exclusion entries that matched no catalog entry: paths, then records.
+    stale_exclusions: []const []const u8 = &.{},
 };
 
 /// Read-only inputs every module receives.
@@ -98,8 +102,11 @@ pub const Context = struct {
     gpa: std.mem.Allocator,
     cat: *const catalog.Catalog,
     idx: *const indexes.Indexes,
+    /// Per rule: catalog entries removed by the rule's scope exclusions.
+    excluded: []const bool = &.{},
 
     fn inScope(self: *const Context, scope: *const rulepack.Scope, source: usize, block: u32) bool {
+        if (self.excluded.len > 0 and self.excluded[source]) return false;
         const insp = self.idx.sources[source].inspection orelse return false;
         return scope.blocks.contains(insp.blocks[block].kind) and scope.includesCollection(self.cat.entries[source].collection);
     }
@@ -468,8 +475,53 @@ pub fn run(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rul
     const idx = try indexes.build(gpa, cat, indexes.plan(pack.rules));
     const ctx: Context = .{ .gpa = gpa, .cat = cat, .idx = &idx };
     const results = try gpa.alloc(RuleResult, pack.rules.len);
-    for (pack.rules, results) |*rule, *r| r.* = try runRule(&ctx, rule);
+    for (pack.rules, results) |*rule, *r| {
+        var rule_ctx = ctx;
+        const exclusions = try resolveExclusions(gpa, cat, &rule.scope);
+        rule_ctx.excluded = exclusions.excluded;
+        r.* = try runRule(&rule_ctx, rule);
+        r.excluded_sources = exclusions.count;
+        r.stale_exclusions = exclusions.stale;
+    }
     return .{ .indexes = idx, .rules = results };
+}
+
+const Exclusions = struct { excluded: []const bool = &.{}, count: u64 = 0, stale: []const []const u8 = &.{} };
+
+fn sortedContains(list: []const []const u8, s: []const u8) ?usize {
+    return std.sort.binarySearch([]const u8, list, s, struct {
+        fn order(key: []const u8, item: []const u8) std.math.Order {
+            return std.mem.order(u8, key, item);
+        }
+    }.order);
+}
+
+/// Match a rule's exclusions against every catalog entry: a path matches
+/// the entry's content-root-relative path, a record matches its id.
+fn resolveExclusions(gpa: std.mem.Allocator, cat: *const catalog.Catalog, scope: *const rulepack.Scope) !Exclusions {
+    if (scope.exclude_paths.len == 0 and scope.exclude_records.len == 0) return .{};
+    const excluded = try gpa.alloc(bool, cat.entries.len);
+    const path_hit = try gpa.alloc(bool, scope.exclude_paths.len);
+    const record_hit = try gpa.alloc(bool, scope.exclude_records.len);
+    @memset(path_hit, false);
+    @memset(record_hit, false);
+    var count: u64 = 0;
+    for (cat.entries, excluded) |e, *x| {
+        x.* = false;
+        if (sortedContains(scope.exclude_paths, e.path)) |i| {
+            path_hit[i] = true;
+            x.* = true;
+        }
+        if (e.id) |id| if (sortedContains(scope.exclude_records, id)) |i| {
+            record_hit[i] = true;
+            x.* = true;
+        };
+        if (x.*) count += 1;
+    }
+    var stale: std.ArrayList([]const u8) = .empty;
+    for (scope.exclude_paths, path_hit) |p, hit| if (!hit) try stale.append(gpa, p);
+    for (scope.exclude_records, record_hit) |p, hit| if (!hit) try stale.append(gpa, p);
+    return .{ .excluded = excluded, .count = count, .stale = stale.items };
 }
 
 // ---------------------------------------------------------------------------
