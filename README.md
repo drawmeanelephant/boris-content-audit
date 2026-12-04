@@ -474,6 +474,23 @@ known v0.8.2 ambiguous-parent diagnostic is not treated as population
 duplication, and exact out-of-scope duplicate knowledge requires a baseline
 whose report carries `identity` metadata.
 
+## Input and resource bounds
+
+The audit is deliberately bounded. Source pages are capped by the existing
+frontmatter/source-size contract. Auxiliary contract inputs are stricter:
+`--policy` must be a regular, non-symlink file of at most 1 MiB, and
+`--previous-report` must be a regular, non-symlink file of at most 64 MiB.
+Previous-report JSON nesting is limited to 64 containers. Violations are
+contract errors (exit 4), never hangs, device reads, or crashes.
+
+Discovery is capped at 50,000 candidate page files and exception accumulation
+at 10,000 rows. Crossing either cap emits one structural `limit_exceeded`
+finding; exception overflow suppresses later exceptions deterministically
+rather than consuming unbounded memory.
+
+A page directly at the content root has no collection prefix; collection-scoped
+policy and filters apply to named child directories.
+
 ## Safety and output ownership
 
 The tool:
