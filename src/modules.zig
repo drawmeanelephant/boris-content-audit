@@ -134,11 +134,39 @@ pub fn runRule(ctx: *const Context, rule: *const rulepack.Rule) !RuleResult {
 // Repetition groups (passages and sentences)
 // ---------------------------------------------------------------------------
 
+/// Counts the distinct collections of occurrences that arrive in catalog
+/// (path) order in O(1) space. Paths under one collection directory are
+/// contiguous in byte order, so a named collection is new exactly when it
+/// differs from the previous named one; top-level pages (collection "")
+/// interleave and count once.
+const CollectionCounter = struct {
+    last_named: ?[]const u8 = null,
+    named: u64 = 0,
+    top_level: bool = false,
+
+    fn see(self: *CollectionCounter, collection: []const u8) void {
+        if (collection.len == 0) {
+            self.top_level = true;
+        } else if (self.last_named == null or !util.eql(self.last_named.?, collection)) {
+            self.named += 1;
+            self.last_named = collection;
+        }
+    }
+
+    fn count(self: CollectionCounter) u64 {
+        return self.named + @intFromBool(self.top_level);
+    }
+};
+
 const Group = struct {
     key: []const u8,
+    /// The first `max_occurrences_per_finding` occurrences: the listed
+    /// ones. Later occurrences only update the counts, so memory stays
+    /// bounded by the number of groups, not by occurrence fanout.
     occurrences: std.ArrayList(Occurrence) = .empty,
+    count: u64 = 0,
     records: u64 = 0,
-    collections: u64 = 0,
+    collections: CollectionCounter = .{},
     last_source: u32 = std.math.maxInt(u32),
     /// Words (sentences) or lines (passages) of the first occurrence.
     size: u32 = 0,
@@ -159,15 +187,10 @@ const Groups = struct {
         if (g.last_source != occ.source) {
             g.records += 1;
             g.last_source = occ.source;
+            g.collections.see(ctx.cat.entries[occ.source].collection);
         }
-        try g.occurrences.append(gpa, occ);
-    }
-
-    fn distinctCollections(ctx: *const Context, occs: []const Occurrence) !u64 {
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        defer seen.deinit(ctx.gpa);
-        for (occs) |o| try seen.put(ctx.gpa, ctx.cat.entries[o.source].collection, {});
-        return seen.count();
+        g.count += 1;
+        if (g.occurrences.items.len < max_occurrences_per_finding) try g.occurrences.append(gpa, occ);
     }
 
     /// Keep groups meeting the thresholds, ordered by records desc,
@@ -175,33 +198,32 @@ const Groups = struct {
     fn finish(self: *Groups, ctx: *const Context, kind: SubjectKind, size_name: []const u8, min_occurrences: u64, min_records: u64) !RuleResult {
         var kept: std.ArrayList(*Group) = .empty;
         for (self.list.items) |*g| {
-            if (g.occurrences.items.len >= min_occurrences and g.records >= min_records) try kept.append(ctx.gpa, g);
+            if (g.count >= min_occurrences and g.records >= min_records) try kept.append(ctx.gpa, g);
         }
         std.mem.sort(*Group, kept.items, {}, struct {
             fn less(_: void, a: *Group, b: *Group) bool {
                 if (a.records != b.records) return a.records > b.records;
-                if (a.occurrences.items.len != b.occurrences.items.len) return a.occurrences.items.len > b.occurrences.items.len;
+                if (a.count != b.count) return a.count > b.count;
                 return std.mem.order(u8, a.key, b.key) == .lt;
             }
         }.less);
         const n = @min(kept.items.len, max_findings_per_rule);
         const findings = try ctx.gpa.alloc(Finding, n);
         for (kept.items[0..n], findings) |g, *f| {
-            const occs = g.occurrences.items;
             const measurements = try ctx.gpa.dupe(Measurement, &.{
-                .{ .name = "occurrences", .value = occs.len },
+                .{ .name = "occurrences", .value = g.count },
                 .{ .name = "records", .value = g.records },
-                .{ .name = "collections", .value = try distinctCollections(ctx, occs) },
+                .{ .name = "collections", .value = g.collections.count() },
                 .{ .name = size_name, .value = g.size },
                 .{ .name = "bytes", .value = g.key.len },
             });
             f.* = .{
                 .subject_kind = kind,
                 .subject = g.key,
-                .occurrence_count = occs.len,
+                .occurrence_count = g.count,
                 .record_count = g.records,
                 .measurements = measurements,
-                .occurrences = occs[0..@min(occs.len, max_occurrences_per_finding)],
+                .occurrences = g.occurrences.items,
             };
         }
         return .{ .findings = findings, .candidates = kept.items.len };
@@ -603,7 +625,7 @@ pub fn runRecorded(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *c
     const results = try gpa.alloc(RuleResult, pack.rules.len);
     for (pack.rules, results) |*rule, *r| {
         const mark = rec.begin();
-        defer rec.end(mark, "rule", rule.id) catch {};
+        defer rec.endModule(mark, "rule", rule.id, rule.module().name()) catch {};
         var rule_ctx = ctx;
         const exclusions = try resolveExclusions(gpa, cat, &rule.scope);
         rule_ctx.excluded = exclusions.excluded;
@@ -853,4 +875,96 @@ test "section fingerprints group records by heading outline" {
     try std.testing.expectEqual(@as(usize, 1), shape.len);
     try std.testing.expectEqualStrings("##\n##\n##", shape[0].subject);
     try std.testing.expectEqual(@as(u64, 3), shape[0].record_count);
+}
+
+/// Bytes of `piece` repeated `n` times.
+fn repeat(a: std.mem.Allocator, piece: []const u8, n: usize) ![]const u8 {
+    const out = try a.alloc(u8, piece.len * n);
+    for (0..n) |i| @memcpy(out[i * piece.len ..][0..piece.len], piece);
+    return out;
+}
+
+test "adversarial fanout, long lines, and malformed sources finish within documented bounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    // 20 sources each repeat one two-line passage 5,000 times: 100,000
+    // occurrences of one passage and of its sentences. One source is a
+    // single 1 MiB line with 170,000 semicolons. The rest are malformed:
+    // an unclosed fence, more blocks and headings than the per-source
+    // bounds, NUL bytes, deep quote nesting, and unmatched inline openers.
+    const fanout_sources = 20;
+    const copies = 5_000;
+    var sources: std.ArrayList(TestSource) = .empty;
+    const passage = try repeat(a, "Same line one\nSame line two. Again here now.\n\n", copies);
+    for (0..fanout_sources) |i| try sources.append(a, .{ .path = try std.fmt.allocPrint(a, "fanout/{d:0>3}.md", .{i}), .data = passage });
+    try sources.append(a, .{ .path = "long/line.md", .data = try repeat(a, "word; ", 170_000) });
+    try sources.append(a, .{ .path = "malformed/blocks.md", .data = try repeat(a, "x\n\n", inspect.max_blocks_per_source + 100) });
+    try sources.append(a, .{ .path = "malformed/fence.md", .data = "Prose.\n\n```\nnever closed\n" });
+    try sources.append(a, .{ .path = "malformed/headings.md", .data = try repeat(a, "## Same\n", inspect.max_sections_per_source + 100) });
+    try sources.append(a, .{ .path = "malformed/inline.md", .data = try std.mem.concat(a, u8, &.{ try repeat(a, "[", 50_000), try repeat(a, "`", 50_000), try repeat(a, "<a", 20_000), "\n" }) });
+    try sources.append(a, .{ .path = "malformed/nul.md", .data = "Nul \x00 byte. Same line one\n" });
+    try sources.append(a, .{ .path = "malformed/quotes.md", .data = try std.mem.concat(a, u8, &.{ try repeat(a, ">", 100_000), " deep\n" }) });
+    const cat = try testCatalog(a, sources.items);
+    const pack = try testPack(a,
+        \\{"id":"passages","module":"text.exact-duplicate-passages","module_version":1},
+        \\{"id":"sentences","module":"text.repeated-sentences","module_version":1,"params":{"min_words":3}},
+        \\{"id":"semicolons","module":"text.punctuation-inventory","module_version":1,"params":{"characters":[";"]}},
+        \\{"id":"same","module":"text.literal-inventory","module_version":1,"params":{"literals":["same"]}},
+        \\{"id":"outlines","module":"structure.section-fingerprints","module_version":1}
+    );
+
+    var counter: run_cost.Counter = .{ .child = a };
+    var rec: run_cost.Recorder = .init(io, a);
+    rec.counter = &counter;
+    const result = try runRecorded(counter.allocator(), &cat, &pack, &rec);
+
+    const passages = result.rules[0].findings;
+    try std.testing.expectEqual(@as(usize, 1), passages.len);
+    try std.testing.expectEqual(@as(u64, fanout_sources * copies), passages[0].occurrence_count);
+    try std.testing.expectEqual(max_occurrences_per_finding, passages[0].occurrences.len);
+    try std.testing.expectEqual(@as(u64, fanout_sources), passages[0].record_count);
+    try std.testing.expectEqual(@as(u64, 1), passages[0].measurements[2].value);
+    try std.testing.expectEqual(@as(u64, 170_000), result.rules[2].findings[0].occurrence_count);
+    try std.testing.expectEqual(max_occurrences_per_finding, result.rules[2].findings[0].occurrences.len);
+    const blocks = result.indexes.sources[fanout_sources + 1].inspection.?;
+    try std.testing.expect(blocks.issues.contains(.block_limit));
+    try std.testing.expectEqual(inspect.max_blocks_per_source, blocks.blocks.len);
+    try std.testing.expect(result.indexes.sources[fanout_sources + 2].inspection.?.issues.contains(.unclosed_fence));
+    try std.testing.expect(result.indexes.sources[fanout_sources + 3].inspection.?.issues.contains(.section_limit));
+
+    // Rule memory is bounded by groups and listed occurrences, never by
+    // occurrence fanout: 100,000 occurrences would need about 2.8 MB.
+    var total_ns: u64 = 0;
+    for (rec.phases.items) |p| {
+        total_ns += p.wall_ns;
+        if (util.eql(p.kind, "rule")) try std.testing.expect(p.alloc_bytes < 1024 * 1024);
+    }
+    try std.testing.expect(total_ns < 60 * std.time.ns_per_s);
+    try std.testing.expect(counter.requested < 512 * 1024 * 1024);
+}
+
+test "no Unicode normalization: composed and decomposed text stay distinct" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nfc = "The caf\u{e9} kept the ledger open.";
+    const nfd = "The cafe\u{301} kept the ledger open.";
+    const cat = try testCatalog(a, &.{
+        .{ .path = "x/a.md", .data = nfc ++ "\n" },
+        .{ .path = "x/b.md", .data = nfc ++ "\n" },
+        .{ .path = "x/c.md", .data = nfd ++ "\n" },
+        .{ .path = "x/d.md", .data = "THE CAF\u{c9} KEPT THE LEDGER OPEN.\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"s","module":"text.repeated-sentences","module_version":1,"params":{"case_sensitive":false,"min_records":1}}
+    );
+    const f = (try run(a, &cat, &pack)).rules[0].findings;
+    // ASCII case folds; the precomposed and decomposed forms and the
+    // non-ASCII capital never join the group.
+    try std.testing.expectEqual(@as(usize, 1), f.len);
+    try std.testing.expectEqualStrings("the caf\u{e9} kept the ledger open.", f[0].subject);
+    try std.testing.expectEqual(@as(u64, 2), f[0].occurrence_count);
 }

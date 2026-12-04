@@ -292,11 +292,18 @@ document depends on it. Without the flag the run reads no clock.
   "canonical": false,
   "tool": {"release_id": "boris-content-audit/0.2.0", "version": "0.2.0"},
   "volume": {"sources": 12, "inspected": 11, "source_bytes": 5120, "rules": 4, "findings": 10, "previous_findings": 11},
-  "total": {"wall_ns": 2100000, "cpu_ns": 1900000},
+  "total": {"wall_ns": 2100000, "cpu_ns": 1900000, "alloc_bytes": 7340032, "peak_rss_bytes": 19922944},
   "phases": [
-    {"kind": "input", "name": "rule_pack", "wall_ns": 41000, "cpu_ns": 40000},
-    {"kind": "index", "name": "blocks", "wall_ns": 310000, "cpu_ns": 300000},
-    {"kind": "rule", "name": "cross-record-verse", "wall_ns": 52000, "cpu_ns": 50000}
+    {"kind": "input", "name": "rule_pack", "wall_ns": 41000, "cpu_ns": 40000, "alloc_bytes": 8192, "peak_rss_bytes": 1638400},
+    {"kind": "index", "name": "blocks", "wall_ns": 310000, "cpu_ns": 300000, "alloc_bytes": 524288, "peak_rss_bytes": 4718592},
+    {"kind": "rule", "name": "cross-record-verse", "wall_ns": 52000, "cpu_ns": 50000, "alloc_bytes": 65536, "peak_rss_bytes": 5242880}
+  ],
+  "modules": [
+    {"module": "text.exact-duplicate-passages", "rules": 1, "wall_ns": 52000, "cpu_ns": 50000, "alloc_bytes": 65536}
+  ],
+  "indexes": [
+    {"index": "blocks", "builds": 1, "consumers": 4},
+    {"index": "passages", "builds": 1, "consumers": 1}
   ]
 }
 ```
@@ -304,14 +311,20 @@ document depends on it. Without the flag the run reads no clock.
 | Field | Meaning |
 | --- | --- |
 | `volume` | Catalog entries, inspected sources, source bytes read, rules, current findings, and previous findings (`null` without `--previous-findings`). |
-| `total` | From the start of generic mode to the manifest, on the monotonic (`wall_ns`) and process CPU (`cpu_ns`) clocks. Publishing the output is not included. |
-| `phases` | In execution order: `input` (`rule_pack`, `previous_findings`), `catalog` (`load`), `index` (one per built index), `rule` (one per rule id), and `emit` (`findings.v1.json`, which includes identity and evidence digests, and `baseline.v1.json`). |
+| `total` | From the start of generic mode to the manifest, on the monotonic (`wall_ns`) and process CPU (`cpu_ns`) clocks, the bytes requested from the run allocator (`alloc_bytes`), and the process's peak resident set (`peak_rss_bytes`, `null` where the platform does not report it). Publishing the output is not included. |
+| `phases` | In execution order: `input` (`rule_pack`, `previous_findings`), `catalog` (`load`), `index` (one per built index), `rule` (one per rule id), and `emit` (`findings.v1.json`, which includes identity and evidence digests, and `baseline.v1.json`). Each phase has its durations, the bytes it requested from the run allocator, and the peak resident set when it ended. The run allocator is an arena, so `alloc_bytes` is also what the phase retained. |
+| `modules` | Rule phases summed per module, in first-rule order: the rules that ran it, and their durations and allocated bytes. |
+| `indexes` | Every built index in build order: `builds` (corpus-wide constructions, always 1) and `consumers` (rules that read it directly or through an index built from it). Rules that share an index share one construction. |
+
+`modules` and `indexes`, and the `alloc_bytes` and `peak_rss_bytes` keys,
+were added without a schema change; readers ignore keys they do not know.
+Byte counting wraps the run allocator only when `--run-cost` is given.
 
 ## Bounds
 
 | Bound | Value | Behavior when reached |
 | --- | --- | --- |
-| Occurrence locations per finding | 500 | The first 500 in path/offset order are listed. Counts stay exact. |
+| Occurrence locations per finding | 500 | The first 500 in path/offset order are listed. Counts stay exact. Modules keep only the listed occurrences in memory, so a subject repeated 100,000 times costs as much as one repeated 500 times. |
 | Findings per rule | 5,000 | The first 5,000 in module order are kept. The rule reports its candidate count. |
 | Sentence length | 1,024 bytes | Longer sentences are not indexed. |
 | Populations listed | 50,000 | The first 50,000 in id order are listed. `population_count` stays exact. |
@@ -320,3 +333,18 @@ document depends on it. Without the flag the run reads no clock.
 
 Source, block, and section bounds are in
 [source-inspection.md](source-inspection.md).
+
+### Adversarial input
+
+The test `adversarial fanout, long lines, and malformed sources finish
+within documented bounds` (in `src/modules.zig`) runs every module over 20
+sources that each repeat one passage 5,000 times, a single 1 MiB line with
+170,000 matches, and sources that exceed the block and section bounds,
+leave a fence open, hold NUL bytes, nest 100,000 quote markers, or open
+70,000 unmatched inline constructs. It requires every listed occurrence cap
+to hold, every bound to be reported as an inspection issue, each rule to
+allocate less than 1 MiB, and the run to finish in under 60 seconds in a
+debug build.
+
+Every index and module is linear in the bytes it reads, plus sorting its
+findings. No module compares every pair of records.

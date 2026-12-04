@@ -59,6 +59,22 @@ pub fn plan(rules: []const rulepack.Rule, declares_populations: bool) Plan {
     return p;
 }
 
+/// Per planned index, in build order: its constructions in `idx` and how
+/// many rules read it, directly or through an index built from it. Proves
+/// that rules sharing an index share one construction.
+pub fn uses(gpa: std.mem.Allocator, rules: []const rulepack.Rule, idx: *const Indexes) ![]const run_cost.IndexUse {
+    var out: std.ArrayList(run_cost.IndexUse) = .empty;
+    for (build_order) |kind| {
+        if (!idx.plan.contains(kind)) continue;
+        var consumers: u32 = 0;
+        for (rules) |*rule| {
+            if (plan(&.{rule.*}, false).contains(kind)) consumers += 1;
+        }
+        try out.append(gpa, .{ .name = @tagName(kind), .builds = idx.builds.get(kind), .consumers = consumers });
+    }
+    return out.items;
+}
+
 fn addWithDependencies(p: *Plan, kind: IndexKind) void {
     if (p.contains(kind)) return;
     p.insert(kind);
@@ -324,6 +340,35 @@ test "planner builds only what selected modules need, closed under dependencies"
     try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .populations }), plan(&.{ruleFor(.companion_copies)}, false));
     try std.testing.expectEqual(Plan.initMany(&.{.blocks}), plan(&.{ruleFor(.section_fingerprints)}, false));
     try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .populations }), plan(&.{ruleFor(.punctuation_inventory)}, true));
+}
+
+test "a punctuation-only run builds no unrelated index, and sharing rules reuse one build" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entries = [_]catalog.Entry{.{ .path = "x/a.md", .collection = "x", .status = .inspectable, .bytes = "One; two. Three; four.\n" }};
+    const cat: catalog.Catalog = .{ .entries = &entries, .skipped = &.{}, .discovered = 1, .discovery_truncated = false, .corpus_truncated = false };
+    var rec: run_cost.Recorder = .{};
+
+    const punctuation = [_]rulepack.Rule{ruleFor(.punctuation_inventory)};
+    const alone = try build(a, &cat, plan(&punctuation, false), &.{}, &rec);
+    for (std.meta.tags(IndexKind)) |kind| {
+        const want: u32 = if (kind == .blocks or kind == .content_mask) 1 else 0;
+        try std.testing.expectEqual(want, alone.builds.get(kind));
+    }
+    try std.testing.expectEqual(@as(usize, 0), alone.sources[0].sentences.len);
+    try std.testing.expectEqual(@as(usize, 0), alone.sources[0].passages.len);
+
+    // Three rules read the content mask; it is still built once.
+    const shared = [_]rulepack.Rule{ ruleFor(.punctuation_inventory), ruleFor(.literal_inventory), ruleFor(.repeated_sentences) };
+    const idx = try build(a, &cat, plan(&shared, false), &.{}, &rec);
+    const u = try uses(a, &shared, &idx);
+    try std.testing.expectEqual(@as(usize, 3), u.len);
+    try std.testing.expectEqualStrings("content_mask", u[1].name);
+    try std.testing.expectEqual(@as(u32, 1), u[1].builds);
+    try std.testing.expectEqual(@as(u32, 3), u[1].consumers);
+    try std.testing.expectEqualStrings("sentences", u[2].name);
+    try std.testing.expectEqual(@as(u32, 1), u[2].consumers);
 }
 
 fn sentencesOf(a: std.mem.Allocator, src: []const u8) ![]const Sentence {

@@ -877,6 +877,15 @@ test "compat: the run-cost manifest is opt-in and outside the byte-stable artifa
     for (doc.object.get("phases").?.array.items) |p| try names.print(a, "{s}:{s} ", .{ p.object.get("kind").?.string, p.object.get("name").?.string });
     try std.testing.expectEqualStrings("input:rule_pack input:previous_findings catalog:load index:blocks index:content_mask index:passages index:sentences " ++
         "rule:aphorism-endings rule:cross-record-verse rule:containment-vocabulary rule:aphorism-outlines emit:findings.v1.json emit:baseline.v1.json ", names.items);
+    var allocated: i64 = 0;
+    for (doc.object.get("phases").?.array.items) |p| allocated += p.object.get("alloc_bytes").?.integer;
+    try std.testing.expect(allocated > 0 and allocated <= doc.object.get("total").?.object.get("alloc_bytes").?.integer);
+    names.clearRetainingCapacity();
+    for (doc.object.get("modules").?.array.items) |m| try names.print(a, "{s}:{d} ", .{ m.object.get("module").?.string, m.object.get("rules").?.integer });
+    try std.testing.expectEqualStrings("text.repeated-sentences:1 text.exact-duplicate-passages:1 text.literal-inventory:1 structure.section-fingerprints:1 ", names.items);
+    names.clearRetainingCapacity();
+    for (doc.object.get("indexes").?.array.items) |x| try names.print(a, "{s}:{d}/{d} ", .{ x.object.get("index").?.string, x.object.get("builds").?.integer, x.object.get("consumers").?.integer });
+    try std.testing.expectEqualStrings("blocks:1/4 content_mask:1/2 passages:1/1 sentences:1/1 ", names.items);
 
     // A later run without the flag replaces the manifest away.
     try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, out, &.{}));
