@@ -97,7 +97,7 @@ boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [o
 | `--mode=poetry` | Audit mode (registry; poetry is the initial mode). |
 | `--root=DIR` | Project root (default `.`). Never mutated. |
 | `--content-root=RELATIVE_DIR` | Content root relative to `--root` (default `content`). |
-| `--out=DIR` | Output directory (required). Tool-owned, atomic, never inside the content root. |
+| `--out=DIR` | Output directory (required). Tool-owned, atomic, never inside the content root. A symlink in any existing `--root` or `--out` path component is refused with exit 3; on macOS `/tmp` and `/var` are symlinks, so use a relative path or `/private/tmp/...`. |
 | `--policy=FILE` | Optional versioned JSON policy defining editorial expectations. |
 | `--previous-report=FILE` | Optional earlier schema-v1 `report.json` for delta comparison. |
 | `--collection=NAME` | Repeatable scope: records physically in the named collection, plus poetry mapped to selected source collections (see “Collection scoping” below). |
@@ -109,7 +109,11 @@ boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [o
 | `--cooklang` | Audit lowercase `.cook` pages instead of the default `.md`/`.mdx` family. Mutually exclusive with `--textile`. |
 | `-V`, `--version` | Print the audit implementation release id and exit 0. |
 | `--build-info` | Print one-line build-provenance JSON and exit 0. |
-| `-h`, `--help` | Show help. |
+| `-h`, `--help` | Print help to stdout and exit 0. |
+
+Arguments are parsed left to right. The first usage error exits 2, so
+`--bogus --help` exits 2. `-h`/`--help`, `-V`/`--version`, and `--build-info`
+stop parsing, so `--help --bogus` prints help and exits 0.
 
 ### Exit codes
 

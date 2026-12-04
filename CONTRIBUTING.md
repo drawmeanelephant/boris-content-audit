@@ -9,8 +9,9 @@ Deterministic, read-only source-content audits for boris projects.
 
 ## Getting set up
 
-This project builds with Zig. The pinned or minimum version is declared in
-`build.zig.zon` — use that or newer. Then:
+This project builds with Zig. The minimum version is `minimum_zig_version` in
+`build.zig.zon` (currently 0.17.1, the version CI uses) — use that or newer.
+Then:
 
     zig build       # compile
     zig build test  # run the test suite
