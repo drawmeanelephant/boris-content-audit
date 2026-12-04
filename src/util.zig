@@ -4,6 +4,7 @@
 //! and content hashing. No host clock, no random values, no absolute paths.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Audit-tool implementation version. Bump this when audit behavior changes.
 pub const audit_tool_version = "0.2.0";
@@ -706,6 +707,128 @@ pub fn fnv1a64Hex(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
         h *%= 1099511628211;
     }
     return try std.fmt.allocPrint(gpa, "{x:0>16}", .{h});
+}
+
+pub const FileIdentity = struct {
+    device: u64,
+    inode: u64,
+};
+
+pub const FileIdentityError = error{
+    UnsupportedPlatform,
+    IdentityUnavailable,
+};
+
+fn linuxDirIdentity(handle: std.posix.fd_t) FileIdentityError!FileIdentity {
+    const linux = std.os.linux;
+    const sys = if (builtin.link_libc) std.c else linux;
+    while (true) {
+        var stx = std.mem.zeroes(linux.Statx);
+        const rc = sys.statx(handle, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &stx);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return .{
+                .device = (@as(u64, stx.dev_major) << 32) | @as(u64, stx.dev_minor),
+                .inode = @intCast(stx.ino),
+            },
+            .INTR => continue,
+            else => return error.IdentityUnavailable,
+        }
+    }
+}
+
+fn posixDirIdentity(handle: std.posix.fd_t) FileIdentityError!FileIdentity {
+    while (true) {
+        var st = std.mem.zeroes(std.posix.Stat);
+        const rc = std.posix.system.fstat(handle, &st);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return .{
+                .device = @intCast(st.dev),
+                .inode = @intCast(st.ino),
+            },
+            .INTR => continue,
+            else => return error.IdentityUnavailable,
+        }
+    }
+}
+
+/// Stable filesystem identity of an already-open directory. This is used only
+/// for overlap decisions, never as report data. Device plus inode catches
+/// case aliases, symlink aliases, and bind-mount aliases that lexical path
+/// comparison cannot represent.
+pub fn dirIdentity(dir: std.Io.Dir) FileIdentityError!FileIdentity {
+    if (comptime builtin.os.tag == .linux) {
+        return linuxDirIdentity(dir.handle);
+    }
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) {
+        return error.UnsupportedPlatform;
+    }
+    return posixDirIdentity(dir.handle);
+}
+
+/// Collect identities of `/` and every existing directory component of an
+/// absolute path, including the final component when it exists as a directory.
+/// The walk stops at the first missing/non-directory component. Open errors
+/// other than absence are returned: an overlap check that cannot prove what it
+/// is touching must fail closed instead of guessing.
+pub fn existingPathIdentitiesAbs(io: std.Io, gpa: std.mem.Allocator, abs: []const u8) ![]FileIdentity {
+    var identities: std.ArrayList(FileIdentity) = .empty;
+    errdefer identities.deinit(gpa);
+
+    var dir = std.Io.Dir.cwd().openDir(io, "/", .{}) catch return error.IdentityUnavailable;
+    var dir_open = true;
+    defer if (dir_open) dir.close(io);
+
+    try identities.append(gpa, try dirIdentity(dir));
+    var parts = std.mem.splitScalar(u8, abs, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or eql(part, ".")) continue;
+        const next = dir.openDir(io, part, .{}) catch |err| {
+            if (err == error.FileNotFound or err == error.NotDir) break;
+            return err;
+        };
+        dir.close(io);
+        dir = next;
+        try identities.append(gpa, try dirIdentity(dir));
+    }
+    dir_open = false;
+    dir.close(io);
+    return try identities.toOwnedSlice(gpa);
+}
+
+fn finalDirectoryIdentity(io: std.Io, abs: []const u8) !?FileIdentity {
+    const st = std.Io.Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    if (st.kind != .directory) return null;
+    var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .follow_symlinks = false }) catch return error.IdentityUnavailable;
+    defer dir.close(io);
+    return try dirIdentity(dir);
+}
+
+/// True when two absolute paths overlap by filesystem identity in either
+/// direction. The endpoint directory's identity is compared against the other
+/// path's ancestor chain: if the content endpoint appears in the output chain,
+/// output is the content directory or beneath it; if the output endpoint
+/// appears in the content chain, content is the output directory or beneath
+/// it. Missing final components cannot themselves alias an existing content
+/// tree. Comparing endpoints this way deliberately does not treat shared
+/// ancestors such as `/` or a common parent as overlap.
+pub fn pathsOverlapFilesystem(io: std.Io, gpa: std.mem.Allocator, a_abs: []const u8, b_abs: []const u8) !bool {
+    const a_ids = try existingPathIdentitiesAbs(io, gpa, a_abs);
+    const b_ids = try existingPathIdentitiesAbs(io, gpa, b_abs);
+    const a_final = (try finalDirectoryIdentity(io, a_abs)) orelse return false;
+    const b_final = try finalDirectoryIdentity(io, b_abs);
+
+    for (b_ids) |b_id| {
+        if (a_final.device == b_id.device and a_final.inode == b_id.inode) return true;
+    }
+    if (b_final) |bf| {
+        for (a_ids) |a_id| {
+            if (bf.device == a_id.device and bf.inode == a_id.inode) return true;
+        }
+    }
+    return false;
 }
 
 pub fn isSkippedDirName(name: []const u8) bool {

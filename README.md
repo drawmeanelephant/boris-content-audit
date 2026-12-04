@@ -81,7 +81,7 @@ zig build run -- \
   --root=/path/to/project \
   --content-root=content \
   --policy=/path/to/policy.json \
-  --out=/tmp/poetry-audit
+  --out=./audit-output
 ```
 
 `--out` is **required**. The tool never writes into the source tree.
@@ -478,16 +478,20 @@ whose report carries `identity` metadata.
 
 The tool:
 
-- refuses source/output overlap;
-- refuses output paths inside the content root;
-- refuses symlink traversal (in discovery, for the content root, and for the
-  output path); the output-path check canonicalizes `--out` to an absolute
-  lexical path and inspects every existing component from the filesystem
-  root, so absolute and relative `--root`/`--out` combinations are refused
-  identically;
-- refuses replacing a non-empty unmarked output directory;
-- stages output in a sibling temporary directory and publishes only an output
-  containing the exact ownership marker;
+- refuses source/output overlap and output paths inside the content root,
+  including aliases of the same directory on case-insensitive filesystems or
+  bind mounts (the check compares filesystem identity, not only path strings);
+- resolves `..` in `--root` and `--out` lexically while still rejecting
+  `--content-root` values that escape `--root`;
+- refuses symlink traversal in discovery and in every existing component of
+  the audited root, content root, and output path;
+- refuses replacing a non-empty unmarked output directory, and treats the
+  public ownership marker as necessary but not sufficient: a non-empty output,
+  stage, or backup may contain only the exact report artifacts this tool can
+  emit, all as regular files or the expected `site/` directory;
+- stages output in a sibling temporary directory, publishes atomically, and
+  restores a surviving owned backup before reusing an output path whose final
+  report is absent;
 - cleans temporary stages after failure and leaves the previous valid report
   intact;
 - never mutates source files (tests hash source trees before and after).
