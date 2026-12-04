@@ -76,6 +76,21 @@
       "module_version": 1,
       "scope": { "collections": ["lorelog"], "blocks": ["paragraph"] },
       "params": { "min_words": 3, "min_records": 1, "min_occurrences": 3 }
+    },
+    {
+      "id": "host-outlines",
+      "description": "Host records that share their level-2 section organization.",
+      "module": "structure.section-fingerprints",
+      "module_version": 1,
+      "scope": { "collections": ["lorelog", "mascots"] },
+      "params": { "min_level": 2, "max_level": 2, "min_records": 2 }
+    },
+    {
+      "id": "record-shapes",
+      "description": "Heading-level shapes (titles ignored) shared by at least three records.",
+      "module": "structure.section-fingerprints",
+      "module_version": 1,
+      "params": { "min_level": 1, "max_level": 3, "min_records": 3, "titles": false }
     }
   ],
   "exceptions": [

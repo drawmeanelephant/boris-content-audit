@@ -50,6 +50,7 @@ pub const ModuleId = enum {
     literal_inventory,
     punctuation_inventory,
     companion_copies,
+    section_fingerprints,
 
     pub fn name(self: ModuleId) []const u8 {
         return switch (self) {
@@ -58,12 +59,13 @@ pub const ModuleId = enum {
             .literal_inventory => "text.literal-inventory",
             .punctuation_inventory => "text.punctuation-inventory",
             .companion_copies => "population.companion-copies",
+            .section_fingerprints => "structure.section-fingerprints",
         };
     }
 
     pub fn version(self: ModuleId) u32 {
         return switch (self) {
-            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies => 1,
+            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints => 1,
         };
     }
 
@@ -161,12 +163,21 @@ pub const CompanionCopies = struct {
     report: Report = .divergent,
 };
 
+pub const SectionFingerprints = struct {
+    min_level: u8 = 2,
+    max_level: u8 = 2,
+    min_records: u32 = 2,
+    /// Include heading titles; false fingerprints heading levels only.
+    titles: bool = true,
+};
+
 pub const Params = union(ModuleId) {
     exact_duplicate_passages: ExactDuplicatePassages,
     repeated_sentences: RepeatedSentences,
     literal_inventory: LiteralInventory,
     punctuation_inventory: PunctuationInventory,
     companion_copies: CompanionCopies,
+    section_fingerprints: SectionFingerprints,
 };
 
 /// One configured standalone-to-host mapping: explicit companion evidence.
@@ -628,6 +639,18 @@ fn parseParams(ctx: *Ctx, module: ModuleId, v: ?std.json.Value, path: []const u8
                 .report = try o.optEnum(Report, "report", .divergent, "divergent, all"),
             } };
         },
+        .section_fingerprints => {
+            try o.closed(&.{ "min_level", "max_level", "min_records", "titles" });
+            const min_level: u8 = @intCast(try o.optIntIn("min_level", 2, 1, 6));
+            const max_level: u8 = @intCast(try o.optIntIn("max_level", 2, 1, 6));
+            if (max_level < min_level) return ctx.fail(try ctx.child(path, "max_level"), .out_of_range, "expected integer in {d}..6 (at least min_level), found {d}", .{ min_level, max_level });
+            return .{ .section_fingerprints = .{
+                .min_level = min_level,
+                .max_level = max_level,
+                .min_records = try o.optIntIn("min_records", 2, 2, 100_000),
+                .titles = try o.optBool("titles", true),
+            } };
+        },
     }
 }
 
@@ -751,7 +774,7 @@ fn rejectBlockScope(ctx: *Ctx, v: std.json.Value, path: []const u8) Error!void {
     if (v != .object) return;
     const scope = v.object.get("scope") orelse return;
     if (scope == .object and scope.object.get("blocks") != null)
-        return ctx.fail(try std.fmt.allocPrint(ctx.gpa, "{s}.scope.blocks", .{path}), .invalid_value, "population.companion-copies compares the blocks its population declares; set blocks on the population", .{});
+        return ctx.fail(try std.fmt.allocPrint(ctx.gpa, "{s}.scope.blocks", .{path}), .invalid_value, "this module does not select blocks: companion-copies compares the blocks its population declares, and section-fingerprints reads headings", .{});
 }
 
 fn parseJson(ctx: *Ctx, bytes: []const u8) Error!std.json.Value {
@@ -839,7 +862,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) Error
     for (items, 0..) |item, i| {
         const path = try ctx.index("$.rules", i);
         rules[i] = try parseRule(&ctx, item, path);
-        if (rules[i].module() == .companion_copies) try rejectBlockScope(&ctx, item, path);
+        if (rules[i].module() == .companion_copies or rules[i].module() == .section_fingerprints) try rejectBlockScope(&ctx, item, path);
         for (rules[0..i], 0..) |prior, j| {
             if (util.eql(prior.id, rules[i].id))
                 return ctx.fail(try ctx.child(path, "id"), .duplicate_rule_id, "rule id \"{s}\" is already used by $.rules[{d}]", .{ rules[i].id, j });
@@ -971,6 +994,7 @@ fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params,
             }
             try buf.print(gpa, "],\"report\":\"{s}\"}}", .{@tagName(p.report)});
         },
+        .section_fingerprints => |p| try buf.print(gpa, "{{\"max_level\":{d},\"min_level\":{d},\"min_records\":{d},\"titles\":{}}}", .{ p.max_level, p.min_level, p.min_records, p.titles }),
     }
 }
 
@@ -1443,4 +1467,27 @@ test "population declaration errors are exact" {
     try expectRejected(try packV2(a,
         \\{"id":"copies","module":"population.companion-copies","module_version":1,"params":{"populations":["haikus"],"report":"some"}}
     , ",\"populations\":[" ++ haiku_decl ++ "]"), "$.rules[0].params.report", .invalid_value);
+}
+
+test "section fingerprints params are range checked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const pack = try parse(a, try packWith(a,
+        \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"params":{"min_level":1,"max_level":3,"titles":false}}
+    ), &diag);
+    try std.testing.expectEqual(@as(u8, 3), pack.rules[0].params.section_fingerprints.max_level);
+    try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
+        \\"params":{"max_level":3,"min_level":1,"min_records":2,"titles":false}
+    ) != null);
+    try expectRejected(try packWith(a,
+        \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"params":{"min_level":3,"max_level":2}}
+    ), "$.rules[0].params.max_level", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"params":{"min_level":7}}
+    ), "$.rules[0].params.min_level", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"scope":{"blocks":["heading"]}}
+    ), "$.rules[0].scope.blocks", .invalid_value);
 }

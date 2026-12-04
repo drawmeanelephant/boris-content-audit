@@ -12,7 +12,7 @@
     "pack_id": "filed-populations-sample",
     "pack_version": "2026.12.0",
     "schema_version": 2,
-    "digest": "sha256:2eb3c9714c802f099c54800abc02669bde7b59aaf69e91acab14937470a8ae3b"
+    "digest": "sha256:e84f865a2fa8f80d143c56193c55a33e0ac3c1696a26a196a3a509cb1e93a668"
   },
   "inputs": {
     "discovered": 16,
@@ -95,10 +95,36 @@
       "findings_truncated": false,
       "excluded_sources": 0,
       "stale_exclusions": []
+    },
+    {
+      "id": "host-outlines",
+      "module": "structure.section-fingerprints",
+      "module_version": 1,
+      "instance_digest": "sha256:64db223eb43e13ae6fdf846aafc1e2037fd7a74acda53a800da58b664094b354",
+      "severity": "info",
+      "blocking_intent": false,
+      "finding_count": 1,
+      "candidate_count": 1,
+      "findings_truncated": false,
+      "excluded_sources": 0,
+      "stale_exclusions": []
+    },
+    {
+      "id": "record-shapes",
+      "module": "structure.section-fingerprints",
+      "module_version": 1,
+      "instance_digest": "sha256:5e030be06380c6cc9d4e1851009e452a19026d0534a7fe41d3b6a2aacf506b95",
+      "severity": "info",
+      "blocking_intent": false,
+      "finding_count": 2,
+      "candidate_count": 2,
+      "findings_truncated": false,
+      "excluded_sources": 0,
+      "stale_exclusions": []
     }
   ],
   "summary": {
-    "findings": 39,
+    "findings": 42,
     "blocking_intent_findings": 0,
     "truncated_rules": 0,
     "excepted_findings": 1,
@@ -996,6 +1022,67 @@
         {"path": "lorelog/LLG-0950-STANDING-REFRAIN.md", "record_id": "lorelog/LLG-0950-STANDING-REFRAIN", "collection": "lorelog", "block": "paragraph", "section": ["Standing Refrain", "Entry 03"], "byte_start": 411, "byte_end": 441, "line_start": 20, "line_end": 20, "column": 68, "memberships": []}
       ],
       "exception": {"id": "standing-refrain", "reason": "Deliberate refrain that closes every entry of the record. Kept visible as evidence."}
+    },
+    {
+      "finding_id": "sha256:c15422d47422d30872258daf136dfba6dd97984f1c15fce6c3be17a0307dc52a",
+      "rule_id": "host-outlines",
+      "module": "structure.section-fingerprints",
+      "module_version": 1,
+      "rule_instance_digest": "sha256:64db223eb43e13ae6fdf846aafc1e2037fd7a74acda53a800da58b664094b354",
+      "severity": "info",
+      "blocking_intent": false,
+      "subject": {"kind": "outline", "text": "## Related Limericks"},
+      "measurements": {"occurrences": 2, "records": 2, "collections": 1, "headings": 1, "bytes": 20},
+      "occurrence_count": 2,
+      "occurrences_listed": 2,
+      "occurrences": [
+        {"path": "lorelog/llg-twin-a.md", "record_id": "lorelog/LLG-TWIN", "collection": "lorelog", "block": "heading", "section": ["Twin Ledger (a)", "Related Limericks"], "byte_start": 108, "byte_end": 128, "line_start": 10, "line_end": 10, "column": 1, "memberships": []},
+        {"path": "lorelog/llg-twin-b.md", "record_id": "lorelog/LLG-TWIN", "collection": "lorelog", "block": "heading", "section": ["Twin Ledger (b)", "Related Limericks"], "byte_start": 108, "byte_end": 128, "line_start": 10, "line_end": 10, "column": 1, "memberships": []}
+      ],
+      "exception": null
+    },
+    {
+      "finding_id": "sha256:cc3be85939a3bb55d6217776d0afb8dc7846c93637e9391e9d38f5513e330d34",
+      "rule_id": "record-shapes",
+      "module": "structure.section-fingerprints",
+      "module_version": 1,
+      "rule_instance_digest": "sha256:5e030be06380c6cc9d4e1851009e452a19026d0534a7fe41d3b6a2aacf506b95",
+      "severity": "info",
+      "blocking_intent": false,
+      "subject": {"kind": "outline", "text": "#\n##"},
+      "measurements": {"occurrences": 6, "records": 6, "collections": 2, "headings": 2, "bytes": 4},
+      "occurrence_count": 6,
+      "occurrences_listed": 6,
+      "occurrences": [
+        {"path": "haikus/hai-004-boily-mcplaterton.md", "record_id": "haikus/HAI-0004", "collection": "haikus", "block": "heading", "section": ["Boily McPlaterton"], "byte_start": 155, "byte_end": 185, "line_start": 9, "line_end": 11, "column": 1, "memberships": [{"population_id": "haiku-companions:haikus/HAI-0004", "role": "standalone"}]},
+        {"path": "haikus/hai-0900-conflicting-claims.md", "record_id": "haikus/HAI-0900", "collection": "haikus", "block": "heading", "section": ["Conflicting Claims"], "byte_start": 141, "byte_end": 172, "line_start": 9, "line_end": 11, "column": 1, "memberships": [{"population_id": "haiku-companions:haikus/HAI-0900", "role": "standalone"}]},
+        {"path": "haikus/hai-0901-missing-host.md", "record_id": "haikus/HAI-0901", "collection": "haikus", "block": "heading", "section": ["Missing Host"], "byte_start": 84, "byte_end": 109, "line_start": 8, "line_end": 10, "column": 1, "memberships": [{"population_id": "haiku-companions:haikus/HAI-0901", "role": "standalone"}]},
+        {"path": "haikus/hai-0902-unclaimed-copy.md", "record_id": "haikus/HAI-0902", "collection": "haikus", "block": "heading", "section": ["Velv"], "byte_start": 76, "byte_end": 93, "line_start": 8, "line_end": 10, "column": 1, "memberships": []},
+        {"path": "lorelog/llg-twin-a.md", "record_id": "lorelog/LLG-TWIN", "collection": "lorelog", "block": "heading", "section": ["Twin Ledger (a)"], "byte_start": 89, "byte_end": 128, "line_start": 8, "line_end": 10, "column": 1, "memberships": []},
+        {"path": "lorelog/llg-twin-b.md", "record_id": "lorelog/LLG-TWIN", "collection": "lorelog", "block": "heading", "section": ["Twin Ledger (b)"], "byte_start": 89, "byte_end": 128, "line_start": 8, "line_end": 10, "column": 1, "memberships": []}
+      ],
+      "exception": null
+    },
+    {
+      "finding_id": "sha256:c6dd0d8253c7b412680f85e91ef6251b2ab15a3aad8446ffd74ae021bf7092e0",
+      "rule_id": "record-shapes",
+      "module": "structure.section-fingerprints",
+      "module_version": 1,
+      "rule_instance_digest": "sha256:5e030be06380c6cc9d4e1851009e452a19026d0534a7fe41d3b6a2aacf506b95",
+      "severity": "info",
+      "blocking_intent": false,
+      "subject": {"kind": "outline", "text": "#"},
+      "measurements": {"occurrences": 5, "records": 5, "collections": 2, "headings": 1, "bytes": 1},
+      "occurrence_count": 5,
+      "occurrences_listed": 5,
+      "occurrences": [
+        {"path": "aphorisms/APH-004.boily-mcplaterton.md", "record_id": "aphorisms/APH-0004", "collection": "aphorisms", "block": "heading", "section": ["Boily McPlaterton Aphorisms"], "byte_start": 184, "byte_end": 213, "line_start": 9, "line_end": 9, "column": 1, "memberships": [{"population_id": "mascot-aphorisms:aphorisms/APH-0004", "role": "standalone"}]},
+        {"path": "aphorisms/APH-013.htaccessius-the-doorman.md", "record_id": "aphorisms/APH-0013", "collection": "aphorisms", "block": "heading", "section": ["Htaccessius the Doorman Aphorisms"], "byte_start": 176, "byte_end": 211, "line_start": 9, "line_end": 9, "column": 1, "memberships": [{"population_id": "mascot-aphorisms:aphorisms/APH-0013", "role": "standalone"}]},
+        {"path": "limericks/LIM-LLG-0941-VEST-QUORUM.md", "record_id": "limericks/LIM-LLG-0941-VEST-QUORUM", "collection": "limericks", "block": "heading", "section": ["Badge Reader Deduplication at Founder Run Club"], "byte_start": 265, "byte_end": 313, "line_start": 10, "line_end": 10, "column": 1, "memberships": [{"population_id": "limerick-companions:limericks/LIM-LLG-0941-VEST-QUORUM", "role": "standalone"}]},
+        {"path": "limericks/lim-0903-duplicate-host.md", "record_id": "limericks/LIM-0903", "collection": "limericks", "block": "heading", "section": ["Twin Ledger"], "byte_start": 130, "byte_end": 143, "line_start": 9, "line_end": 9, "column": 1, "memberships": [{"population_id": "limerick-companions:limericks/LIM-0903", "role": "standalone"}]},
+        {"path": "limericks/lim-lc-04-soft-green-seal.md", "record_id": "limericks/LIM-LC-0004-SOFT-GREEN-SEAL", "collection": "limericks", "block": "heading", "section": ["LC-04 Soft Green Seal"], "byte_start": 166, "byte_end": 189, "line_start": 9, "line_end": 9, "column": 1, "memberships": [{"population_id": "limerick-companions:limericks/LIM-LC-0004-SOFT-GREEN-SEAL", "role": "standalone"}]}
+      ],
+      "exception": null
     }
   ],
   "exceptions": [
