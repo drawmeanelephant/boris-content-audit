@@ -208,8 +208,41 @@ Field semantics:
   a band, but the engine stays generic.
 - `exact_mappings` — policy-supplied exact mapping table keyed by canonical
   IDs (poetry id → source id).
+- `mapping_relation_kinds` — optional array of non-empty relation kind
+  strings (for example `["relates_to", "embeds"]`). Only `relations` entries
+  whose kind is listed count as poetry-ownership evidence; entries of other
+  kinds are ignored for mapping. An omitted or empty array means
+  `["relates_to"]`.
 
 `fixtures/policy.example.json` ships the example shape. Unknown top-level keys, unknown `placeholder` keys, and a non-boolean `case_sensitive` value are malformed (exit 4); misspelled policy keys are never silently ignored.
+
+## Discovery
+
+The audit walks the content root in sorted byte order and admits only regular
+files whose names end in a selected page extension.
+
+Symbolic links (to files or directories) and non-regular files such as FIFOs,
+sockets, and devices are skipped at any depth; discovery never follows them.
+Each one produces an info-severity `skipped_entry` exception naming its path,
+so a page replaced by a symlink is visible in the report. Info exceptions do
+not affect the exit code.
+
+The following reserved trees are skipped silently: they produce no record,
+no exception, and no diagnostic, and nothing inside them is examined.
+
+- Directories at any depth named exactly `.git`, `.DS_Store`,
+  `node_modules`, `dist`, `.cache`, `.zig-cache`, `zig-cache`, or
+  `__pycache__`.
+- The `includes/` directory directly under the content root. Boris reserves
+  it for include expansion. An `includes/` directory deeper in the tree is
+  walked normally.
+- Every directory whose name ends in `.assets`, at any depth. These trees
+  belong to asset publishing.
+
+Directory names match byte-for-byte and case-sensitively. A collection
+directory that uses one of these names, such as `content/dist/`, is outside
+the audit: its pages are not counted, and `--collection=dist` selects an
+empty population without a warning. Rename such a collection to audit it.
 
 ## Identity and mapping
 
@@ -222,24 +255,45 @@ diagnostics. Never used: substring filename matching, punctuation-stripped fuzzy
 matching, case-insensitive path aliasing, title similarity, numeric-prefix
 guessing, or reverse relationships invented by the audit.
 
-Poetry ownership is resolved only from explicit current-Boris graph evidence,
-in this precedence order:
+Poetry ownership is resolved only from explicit current-Boris graph evidence.
+There are three evidence kinds. The audit collects all of them independently
+for every poetry record. No kind has priority, and none overrides another:
 
-1. A poetry record whose canonical `parent` is a non-poetry source record.
-   (A `parent` naming the record's own poetry collection, e.g. `parent: haikus`,
-   is a collection grouping, not a graph edge.)
-2. An explicit semantic relationship (`relations`) between a source record and
-   a poetry record when direction and type are unambiguous.
-3. A policy-supplied exact mapping (`exact_mappings`) keyed by canonical IDs.
+1. `parent` — the poetry record's canonical `parent` names a non-poetry
+   source record. (A `parent` naming the record's own poetry collection, e.g.
+   `parent: haikus`, is a collection grouping, not a graph edge.)
+2. `relation` — a `relations` entry on the poetry record that targets a
+   source record, or a `relations` entry on a source record that targets the
+   poetry record. Only kinds listed in the policy's `mapping_relation_kinds`
+   count (default `relates_to`).
+3. `policy` — the policy's `exact_mappings` table names a source record for
+   the poetry record's canonical ID.
 
-Evidence sources disagree only when their resolved owner candidate sets
-differ; two references to the same ambiguous owner population are the same
-unresolved answer, not a conflict. When candidate sets differ, the record is
-classified as `mapping_disagreement` — the audit does not pick a winner. One
-poetry record must never silently map to multiple source records
-(`duplicate_mapping`). Reverse source relations are ownership evidence only
-when their target population contains poetry; duplicating an arbitrary
-non-poetry relation target does not create a poetry-mapping ambiguity.
+Each claim that names exactly one source record is valid evidence. The audit
+then classifies the record:
+
+- `mapped` — all valid evidence names the same source record. Every evidence
+  kind that named it is recorded with the mapping.
+- `duplicate_mapping` — valid evidence names two or more distinct source
+  records, and all of that evidence is of one kind (for example, two
+  `relation` claims to different sources).
+- `mapping_disagreement` — valid evidence names two or more distinct source
+  records, and the claims use two or more evidence kinds (for example, a
+  `parent` claim to one source and a `relation` claim to another).
+
+The audit never picks a winner. Both contested classes are structural and emit
+an exception of the same name whose participants are the poetry record and
+every claimed owner. One poetry record never silently maps to multiple source
+records.
+
+A claim whose target canonical id belongs to several physical records is
+ambiguous: the audit reports `ambiguous_mapping` and the claim cannot produce
+`mapped` by itself. When only ambiguous claims exist, evidence kinds disagree
+only when their owner candidate sets differ; two references to the same
+ambiguous owner population are the same unresolved answer (`ambiguous`), not
+a conflict. Reverse source relations are ownership evidence only when their
+target population contains poetry; duplicating an arbitrary non-poetry
+relation target does not create a poetry-mapping ambiguity.
 
 ### Alignment statuses
 
@@ -332,7 +386,14 @@ Its deliberate breaking changes are:
   `source_path` values. Malformed records are outside the canonical index even
   when their raw frontmatter carries a colliding id, so they never become
   canonical target participants; a target absent from the canonical index
-  remains a logical participant with no `source_path`;
+  remains a logical participant with no `source_path`. Two rules use a
+  different shape. A `duplicate_id` exception's `subject` is the duplicated
+  canonical id, and it lists one `{ "role": "path", "id": <source_path> }`
+  participant per physical record in path order, with no separate
+  `source_path` field. A `malformed_record` exception's `subject` is the
+  source path, and its single `record` participant carries the raw
+  frontmatter id (or the source path when no id is present) as `id`, plus
+  `source_path`;
 - top-level `missing_coverage` is a worklist of `{ "owner", "type", "state",
   "collection", "source_path" }` rows for coverage whose state is `missing`;
 - delta rows carry `source_path` so duplicated canonical ids remain
@@ -367,8 +428,16 @@ for scalar values outside the Basic Multilingual Plane, so Unicode
 normalization by a renderer cannot collapse byte-distinct identities. Each
 invalid byte appears as the literal escape text `\udc80` through `\udcff`;
 a literal backslash byte appears as `\u005c` so that escape text cannot be
-confused with input text. Exception evidence remains a JSON string literal
-and follows the JSON escaping rules above.
+confused with input text.
+
+Exception record IDs and details use a third form in Markdown and HTML: an
+ASCII-only evidence string literal in JSON string syntax. `"` and `\` use
+backslash escapes; newline, carriage return, and tab use `\n`, `\r`, and
+`\t`; other ASCII control bytes and DEL use `\u0000`-style escapes; each valid
+non-ASCII Unicode scalar value uses `\uXXXX`, with a surrogate pair outside
+the Basic Multilingual Plane; and each invalid byte uses `\udc80` through
+`\udcff`. This differs from the escaping in `report.json` and
+`report.v2.json`, which keep valid UTF-8 bytes and DEL unescaped.
 
 The `REPORT.md` reproduction command first applies the reversible byte
 display encoding inside caller-controlled argument values and then
@@ -386,10 +455,14 @@ current timestamps, nondeterministic map ordering, random IDs. A source
 revision string is permitted only when supplied via `--revision`. Every
 caller-controlled value that survives into the reproduction command
 (`--content-root`, `--revision`, `--collection`, format, fail-on) is emitted
-with shell-safe argument boundaries — values containing spaces, quotes, or
-shell metacharacters are single-quoted so each value remains exactly one
-argument boundary in the displayed command; plain printable-ASCII values
-without backslashes or control bytes are emitted byte-identical.
+with shell-safe argument boundaries. A displayed value made only of ASCII
+letters, digits, `.`, `_`, `-`, and `/` (the set `[A-Za-z0-9._/-]`) is
+emitted unquoted and byte-identical. Every other value is wrapped in single
+quotes, with each embedded `'` written as `'\''`, so it remains exactly one
+argument. This includes the empty string and any value that contains a space,
+a quote, `:`, `,`, `=`, `+`, `@`, `%`, a shell metacharacter, or a `\uXXXX`
+display escape. For example, `--revision=a:b` is rendered as
+`--revision='a:b'`.
 
 The HTML site is static — no JavaScript, no remote assets, no network
 requests, accessible tables, links between pages, works from `file://` and
@@ -504,8 +577,9 @@ The tool:
   bind mounts (the check compares filesystem identity, not only path strings);
 - resolves `..` in `--root` and `--out` lexically while still rejecting
   `--content-root` values that escape `--root`;
-- refuses symlink traversal in discovery and in every existing component of
-  the audited root, content root, and output path;
+- never follows symlinks during discovery (they are skipped; see
+  [Discovery](#discovery)), and refuses a symlink in any existing component
+  of the audited root, content root, and output path;
 - refuses replacing a non-empty unmarked output directory, and treats the
   public ownership marker as necessary but not sufficient: a non-empty output,
   stage, or backup may contain only the exact report artifacts this tool can

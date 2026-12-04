@@ -37,6 +37,8 @@ first contribution.
 
 - **Focused.** One change per PR beats one big PR every time.
 - **Tested.** `zig build test` passes before you push. If you cannot run it, say so.
+- **Formatted.** CI fails unless `zig fmt --check build.zig src` passes. Run
+  `zig fmt build.zig src` before you push.
 - **Honest.** Say what changed, why, and how you verified. "I didn't
   test X" is a perfectly acceptable thing to write — pretending you did
   is not.
