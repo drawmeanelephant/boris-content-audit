@@ -219,12 +219,17 @@ Field semantics:
 ## Discovery
 
 The audit walks the content root in sorted byte order and admits only regular
-files whose names end in a selected page extension. It skips the following
-entries silently: they produce no record, no exception, and no diagnostic.
+files whose names end in a selected page extension.
 
-- Symbolic links at any depth, to files or directories. Discovery never
-  follows them.
-- Non-regular files such as FIFOs, sockets, and devices.
+Symbolic links (to files or directories) and non-regular files such as FIFOs,
+sockets, and devices are skipped at any depth; discovery never follows them.
+Each one produces an info-severity `skipped_entry` exception naming its path,
+so a page replaced by a symlink is visible in the report. Info exceptions do
+not affect the exit code.
+
+The following reserved trees are skipped silently: they produce no record,
+no exception, and no diagnostic, and nothing inside them is examined.
+
 - Directories at any depth named exactly `.git`, `.DS_Store`,
   `node_modules`, `dist`, `.cache`, `.zig-cache`, `zig-cache`, or
   `__pycache__`.
