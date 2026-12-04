@@ -20,8 +20,10 @@ pub const schema_version: u32 = 1;
 /// in docs/generic-audit.md). Revision 5 added `evidence_digest` and
 /// `provenance`, which a baseline comparison requires; revision 6 added
 /// `rules[].limits_reached` and the phrase and placeholder modules;
-/// revision 7 added near-duplicate passages and their matched spans.
-pub const revision: u32 = 7;
+/// revision 7 added near-duplicate passages and their matched spans;
+/// revision 8 added the `inlines` index, link inventory, and formatting
+/// composition.
+pub const revision: u32 = 8;
 pub const file_name = "findings.v1.json";
 /// Per-list cap for the input diagnostics lists (counts stay exact).
 pub const max_listed_inputs: usize = 1000;
