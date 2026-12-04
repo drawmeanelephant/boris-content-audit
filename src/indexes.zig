@@ -11,6 +11,7 @@ const std = @import("std");
 const catalog = @import("catalog.zig");
 const inspect = @import("inspect.zig");
 const rulepack = @import("rulepack.zig");
+const populations = @import("populations.zig");
 
 pub const IndexKind = enum {
     /// Inspection blocks and sections per source.
@@ -21,11 +22,13 @@ pub const IndexKind = enum {
     passages,
     /// Sentences segmented from the content mask.
     sentences,
+    /// Declared logical populations, resolved and aligned.
+    populations,
 
     fn dependencies(self: IndexKind) []const IndexKind {
         return switch (self) {
             .blocks => &.{},
-            .content_mask, .passages => &.{.blocks},
+            .content_mask, .passages, .populations => &.{.blocks},
             .sentences => &.{.content_mask},
         };
     }
@@ -38,15 +41,19 @@ pub fn moduleRequires(module: rulepack.ModuleId) []const IndexKind {
         .exact_duplicate_passages => &.{.passages},
         .repeated_sentences => &.{.sentences},
         .literal_inventory, .punctuation_inventory => &.{.content_mask},
+        .companion_copies => &.{.populations},
     };
 }
 
 /// Union of the indexes the pack's rules need, closed under dependencies.
-pub fn plan(rules: []const rulepack.Rule) Plan {
+/// Declared populations are always resolved: every finding's occurrences
+/// carry their memberships.
+pub fn plan(rules: []const rulepack.Rule, declares_populations: bool) Plan {
     var p: Plan = .empty;
     for (rules) |*rule| {
         for (moduleRequires(rule.module())) |kind| addWithDependencies(&p, kind);
     }
+    if (declares_populations) addWithDependencies(&p, .populations);
     return p;
 }
 
@@ -57,7 +64,7 @@ fn addWithDependencies(p: *Plan, kind: IndexKind) void {
 }
 
 /// Build order: every index after its dependencies.
-pub const build_order = [_]IndexKind{ .blocks, .content_mask, .passages, .sentences };
+pub const build_order = [_]IndexKind{ .blocks, .content_mask, .passages, .sentences, .populations };
 
 comptime {
     for (build_order, 0..) |kind, i| {
@@ -105,15 +112,21 @@ pub const Indexes = struct {
     sources: []const SourceIndex,
     /// How many corpus-wide builds each index had: 1 if planned, else 0.
     builds: std.EnumArray(IndexKind, u32),
+    populations: populations.Index = .{},
 };
 
-pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan) !Indexes {
+pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan, decls: []const rulepack.PopulationDecl) !Indexes {
     const sources = try gpa.alloc(SourceIndex, cat.entries.len);
     @memset(sources, .{});
     var builds: std.EnumArray(IndexKind, u32) = .initFill(0);
+    var pops: populations.Index = .{};
     for (build_order) |kind| {
         if (!p.contains(kind)) continue;
         builds.getPtr(kind).* += 1;
+        if (kind == .populations) {
+            pops = try populations.build(gpa, cat, sources, decls);
+            continue;
+        }
         for (cat.entries, sources) |*entry, *src| {
             if (entry.status != .inspectable) continue;
             switch (kind) {
@@ -131,10 +144,11 @@ pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan) !Inde
                 .sentences => if (src.inspection) |*insp| {
                     src.sentences = try buildSentences(gpa, src.mask, insp);
                 },
+                .populations => unreachable,
             }
         }
     }
-    return .{ .plan = p, .sources = sources, .builds = builds };
+    return .{ .plan = p, .sources = sources, .builds = builds, .populations = pops };
 }
 
 fn buildPassages(gpa: std.mem.Allocator, bytes: []const u8, insp: *const inspect.Inspection) ![]const Passage {
@@ -293,14 +307,17 @@ fn ruleFor(module: rulepack.ModuleId) rulepack.Rule {
         .repeated_sentences => .{ .repeated_sentences = .{} },
         .literal_inventory => .{ .literal_inventory = .{ .literals = &.{"x"} } },
         .punctuation_inventory => .{ .punctuation_inventory = .{ .characters = &.{";"} } },
+        .companion_copies => .{ .companion_copies = .{ .populations = &.{} } },
     } };
 }
 
 test "planner builds only what selected modules need, closed under dependencies" {
-    try std.testing.expectEqual(Plan.empty, plan(&.{}));
-    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .passages }), plan(&.{ruleFor(.exact_duplicate_passages)}));
-    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask }), plan(&.{ ruleFor(.literal_inventory), ruleFor(.punctuation_inventory) }));
-    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .sentences }), plan(&.{ ruleFor(.repeated_sentences), ruleFor(.repeated_sentences) }));
+    try std.testing.expectEqual(Plan.empty, plan(&.{}, false));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .passages }), plan(&.{ruleFor(.exact_duplicate_passages)}, false));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask }), plan(&.{ ruleFor(.literal_inventory), ruleFor(.punctuation_inventory) }, false));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .sentences }), plan(&.{ ruleFor(.repeated_sentences), ruleFor(.repeated_sentences) }, false));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .populations }), plan(&.{ruleFor(.companion_copies)}, false));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .populations }), plan(&.{ruleFor(.punctuation_inventory)}, true));
 }
 
 fn sentencesOf(a: std.mem.Allocator, src: []const u8) ![]const Sentence {
