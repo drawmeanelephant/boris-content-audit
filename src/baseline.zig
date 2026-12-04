@@ -121,47 +121,49 @@ pub const Diagnostic = struct {
     }
 };
 
-pub const Error = error{ IncompatiblePrevious, OutOfMemory };
+pub const Error = error{ IncompatibleInput, OutOfMemory };
 
 /// The current run's contract that a previous document must share.
 pub const Expect = struct { content_root: []const u8, pack_id: []const u8 };
 
-const Reader = struct {
+/// Typed access to an untrusted JSON document; the first violation is
+/// recorded in `diag` with its JSON path.
+pub const Reader = struct {
     gpa: std.mem.Allocator,
     diag: *Diagnostic,
 
-    fn fail(self: *const Reader, path: []const u8, code: Code, comptime fmt: []const u8, args: anytype) Error {
+    pub fn fail(self: *const Reader, path: []const u8, code: Code, comptime fmt: []const u8, args: anytype) Error {
         self.diag.* = .{ .path = path, .code = code, .detail = try std.fmt.allocPrint(self.gpa, fmt, args) };
-        return error.IncompatiblePrevious;
+        return error.IncompatibleInput;
     }
 
-    fn at(self: *const Reader, path: []const u8, key: []const u8) Error![]const u8 {
+    pub fn at(self: *const Reader, path: []const u8, key: []const u8) Error![]const u8 {
         return std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ path, key });
     }
 
-    fn get(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!std.json.Value {
-        return o.get(key) orelse self.fail(try self.at(path, key), .missing_key, "required by findings revision {d}", .{min_previous_revision});
+    pub fn get(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!std.json.Value {
+        return o.get(key) orelse self.fail(try self.at(path, key), .missing_key, "required key is absent", .{});
     }
 
-    fn object(self: *const Reader, v: std.json.Value, path: []const u8) Error!std.json.ObjectMap {
+    pub fn object(self: *const Reader, v: std.json.Value, path: []const u8) Error!std.json.ObjectMap {
         return if (v == .object) v.object else self.fail(path, .wrong_type, "expected object", .{});
     }
 
-    fn objectAt(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!std.json.ObjectMap {
+    pub fn objectAt(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!std.json.ObjectMap {
         return self.object(try self.get(o, path, key), try self.at(path, key));
     }
 
-    fn array(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error![]const std.json.Value {
+    pub fn array(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error![]const std.json.Value {
         const v = try self.get(o, path, key);
         return if (v == .array) v.array.items else self.fail(try self.at(path, key), .wrong_type, "expected array", .{});
     }
 
-    fn string(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error![]const u8 {
+    pub fn string(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error![]const u8 {
         const v = try self.get(o, path, key);
         return if (v == .string) v.string else self.fail(try self.at(path, key), .wrong_type, "expected string", .{});
     }
 
-    fn optString(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!?[]const u8 {
+    pub fn optString(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!?[]const u8 {
         const v = try self.get(o, path, key);
         return switch (v) {
             .null => null,
@@ -170,17 +172,17 @@ const Reader = struct {
         };
     }
 
-    fn integer(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!i64 {
+    pub fn integer(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!i64 {
         const v = try self.get(o, path, key);
         return if (v == .integer) v.integer else self.fail(try self.at(path, key), .wrong_type, "expected integer", .{});
     }
 
-    fn boolean(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!bool {
+    pub fn boolean(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error!bool {
         const v = try self.get(o, path, key);
         return if (v == .bool) v.bool else self.fail(try self.at(path, key), .wrong_type, "expected boolean", .{});
     }
 
-    fn digest(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error![]const u8 {
+    pub fn digest(self: *const Reader, o: std.json.ObjectMap, path: []const u8, key: []const u8) Error![]const u8 {
         const s = try self.string(o, path, key);
         if (!validDigest(s)) return self.fail(try self.at(path, key), .invalid_value, "expected sha256: followed by 64 lowercase hex digits", .{});
         return s;
@@ -207,7 +209,7 @@ fn parseOccurrences(r: *const Reader, o: std.json.ObjectMap, path: []const u8) E
 /// Parse and validate an earlier `findings.v1.json`. The document must be a
 /// findings document of revision 5 or later over the same content root and
 /// rule pack id, and every finding id must be the hash of its rule instance
-/// and subject. On `error.IncompatiblePrevious`, `diag` names the first
+/// and subject. On `error.IncompatibleInput`, `diag` names the first
 /// violation.
 pub fn parsePrevious(gpa: std.mem.Allocator, bytes: []const u8, expect: Expect, diag: *Diagnostic) Error!Previous {
     const r: Reader = .{ .gpa = gpa, .diag = diag };
@@ -585,7 +587,7 @@ test "previous findings contract is checked before comparison" {
     };
     for (cases) |c| {
         var diag: Diagnostic = .{};
-        try std.testing.expectError(error.IncompatiblePrevious, parsePrevious(a, c.json, expect, &diag));
+        try std.testing.expectError(error.IncompatibleInput, parsePrevious(a, c.json, expect, &diag));
         try std.testing.expectEqualStrings(c.path, diag.path);
         try std.testing.expectEqual(c.code, diag.code);
     }

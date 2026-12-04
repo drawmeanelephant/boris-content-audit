@@ -104,6 +104,8 @@ pub const Options = struct {
     previous_findings_path: ?[]const u8 = null,
     /// Generic mode only: also write the noncanonical run-cost.v1.json.
     run_cost: bool = false,
+    /// Generic mode only: a `boris scan` document to check conformance with.
+    scan_model_path: ?[]const u8 = null,
     /// Whether --format / --fail-on were given explicitly (poetry-only
     /// flags are refused in generic mode even when they name a default).
     format_explicit: bool = false,
@@ -243,6 +245,14 @@ pub fn parseOptions(gpa: std.mem.Allocator, args: []const []const u8) ParseError
             index += 1;
             if (index >= args.len or args[index].len == 0) return error.MissingValue;
             options.previous_findings_path = args[index];
+        } else if (std.mem.startsWith(u8, arg, "--scan-model=")) {
+            const value = arg["--scan-model=".len..];
+            if (value.len == 0) return error.MissingValue;
+            options.scan_model_path = value;
+        } else if (util.eql(arg, "--scan-model")) {
+            index += 1;
+            if (index >= args.len or args[index].len == 0) return error.MissingValue;
+            options.scan_model_path = args[index];
         } else if (std.mem.startsWith(u8, arg, "--revision=")) {
             const value = arg["--revision=".len..];
             if (value.len == 0) return error.MissingValue;
@@ -279,7 +289,7 @@ pub fn parseOptions(gpa: std.mem.Allocator, args: []const []const u8) ParseError
 /// mistaken for a poetry run with ignored arguments (or the reverse).
 fn checkModeFlags(options: *const Options) ParseError!void {
     switch (options.mode) {
-        .poetry => if (options.rules_path != null or options.previous_findings_path != null or options.run_cost) return error.FlagNotInMode,
+        .poetry => if (options.rules_path != null or options.previous_findings_path != null or options.run_cost or options.scan_model_path != null) return error.FlagNotInMode,
         .generic => {
             if (options.policy_path != null or options.previous_report_path != null or options.collections.len > 0 or
                 options.format_explicit or options.fail_on_explicit or options.page_family != .markdown) return error.FlagNotInMode;
@@ -299,11 +309,15 @@ pub const help_text =
     \\  --mode=poetry|generic         Audit mode (default poetry). generic runs a JSON rule
     \\                                pack and writes findings.v1.json; it accepts only
     \\                                --rules, --root, --content-root, --out, --revision,
-    \\                                --previous-findings, --run-cost, and --quiet.
+    \\                                --previous-findings, --run-cost, --scan-model, and
+    \\                                --quiet.
     \\  --rules=FILE                  Rule pack (generic mode only, required there).
     \\  --previous-findings=FILE      Generic mode: an earlier findings.v1.json (revision 5
     \\                                or later, same content root and pack id). Also writes
     \\                                baseline.v1.json with factual comparison classes.
+    \\  --scan-model=FILE             Generic mode: optional `boris scan` JSON
+    \\                                (boris-source-model/1.0.0) for the same content root.
+    \\                                Also writes scan-conformance.v1.json. Boris is never run.
     \\  --run-cost                    Generic mode: also write run-cost.v1.json, the
     \\                                noncanonical timings of this run (never byte-stable).
     \\  --root=DIR                    Project root (default "."). Never mutated.
@@ -339,7 +353,7 @@ pub const help_text =
     \\  2  usage error
     \\  3  I/O or output-ownership error
     \\  4  missing/unreadable or malformed policy/previous-report/rule-pack/
-    \\     previous-findings input
+    \\     previous-findings/scan-model input
     \\     (malformed source files are findings and can trigger exit 1)
     \\
     \\Examples:

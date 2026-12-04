@@ -29,6 +29,7 @@ const modules = @import("modules.zig");
 const findings_v1 = @import("findings.zig");
 const baseline_mod = @import("baseline.zig");
 const run_cost = @import("run_cost.zig");
+const scan_conformance = @import("scan_conformance.zig");
 const build_info = @import("build_info");
 
 const ExitCode = enum(u8) {
@@ -544,8 +545,29 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
                 diag("boris-content-audit: out of memory reading previous findings\n", .{});
                 return @backingInt(ExitCode.io_error);
             },
-            error.IncompatiblePrevious => {
+            error.IncompatibleInput => {
                 diag("boris-content-audit: incompatible previous findings '{s}': {s}\n", .{ p, prev_diag.render(gpa) catch prev_diag.path });
+                return @backingInt(ExitCode.contract);
+            },
+        };
+    }
+
+    var scan: ?scan_conformance.Scan = null;
+    if (options.scan_model_path) |p| {
+        mark = rec.begin();
+        defer rec.end(mark, "input", "scan_model") catch {};
+        const scan_bytes = output.readAuxInputAlloc(io, std.Io.Dir.cwd(), p, gpa, scan_conformance.max_scan_bytes) catch |err| {
+            diag("boris-content-audit: could not read scan model '{s}': {s}\n", .{ p, @errorName(err) });
+            return @backingInt(if (err == error.OutOfMemory) ExitCode.io_error else ExitCode.contract);
+        };
+        var scan_diag: baseline_mod.Diagnostic = .{};
+        scan = scan_conformance.parse(gpa, scan_bytes, options.content_root, &scan_diag) catch |err| switch (err) {
+            error.OutOfMemory => {
+                diag("boris-content-audit: out of memory reading scan model\n", .{});
+                return @backingInt(ExitCode.io_error);
+            },
+            error.IncompatibleInput => {
+                diag("boris-content-audit: incompatible scan model '{s}': {s}\n", .{ p, scan_diag.render(gpa) catch scan_diag.path });
                 return @backingInt(ExitCode.contract);
             },
         };
@@ -602,6 +624,16 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
         return @backingInt(ExitCode.io_error);
     } else null;
     if (baseline_json != null) rec.end(mark, "emit", baseline_mod.file_name) catch {};
+    mark = rec.begin();
+    var conformance: ?scan_conformance.Result = null;
+    const conformance_json: ?[]const u8 = if (scan) |*s| emit: {
+        conformance = scan_conformance.compare(gpa, &cat, s) catch break :emit null;
+        break :emit scan_conformance.emit(gpa, &cat, s, &conformance.?) catch null;
+    } orelse {
+        diag("boris-content-audit: out of memory building {s}\n", .{scan_conformance.file_name});
+        return @backingInt(ExitCode.io_error);
+    } else null;
+    if (conformance_json != null) rec.end(mark, "emit", scan_conformance.file_name) catch {};
     const run_cost_json: ?[]const u8 = if (options.run_cost) emit: {
         var total: u64 = 0;
         var inspected: u64 = 0;
@@ -636,6 +668,11 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
         stage.discard(io);
         return @backingInt(ExitCode.io_error);
     };
+    if (conformance_json) |bytes_out| output.writeBytes(io, stage.dir, scan_conformance.file_name, bytes_out) catch |err| {
+        diag("boris-content-audit: {s} write failed: {s}\n", .{ scan_conformance.file_name, @errorName(err) });
+        stage.discard(io);
+        return @backingInt(ExitCode.io_error);
+    };
     if (run_cost_json) |bytes_out| output.writeBytes(io, stage.dir, run_cost.file_name, bytes_out) catch |err| {
         diag("boris-content-audit: {s} write failed: {s}\n", .{ run_cost.file_name, @errorName(err) });
         stage.discard(io);
@@ -659,6 +696,7 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
             c.counts.get(.evidence_changed),                                                                                                            c.counts.get(.no_longer_observed),
             c.entries.len - c.counts.get(.introduced) - c.counts.get(.unchanged) - c.counts.get(.evidence_changed) - c.counts.get(.no_longer_observed),
         });
+        if (conformance) |c| diag("boris-content-audit: wrote {s}/{s} · {d} differences from boris scan\n", .{ out_abs, scan_conformance.file_name, c.differences.len });
     }
     return @backingInt(ExitCode.success);
 }
@@ -823,6 +861,7 @@ test {
     _ = @import("json_writer.zig");
     _ = @import("baseline.zig");
     _ = @import("run_cost.zig");
+    _ = @import("scan_conformance.zig");
 }
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]u8 {
