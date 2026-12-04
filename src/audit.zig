@@ -17,8 +17,10 @@
 //!   - When evidence names two or more distinct source records via different
 //!     evidence kinds (parent vs relation vs policy), the record is
 //!     `mapping_disagreement`.
-//!   - `ambiguous` is the umbrella status for both contested forms; the
-//!     specific flavor is reported alongside it.
+//!   - When the only evidence names a duplicated canonical population rather
+//!     than a single physical record, and that evidence does not itself
+//!     disagree, the record is `ambiguous`: such claims stay visible for
+//!     coverage but never validate ownership.
 //!   - One poetry record is never silently assigned to multiple sources.
 //!
 //! Forbidden resolution (never used): filename matching, punctuation
