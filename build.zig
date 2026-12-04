@@ -64,15 +64,27 @@ pub fn build(b: *std.Build) void {
 
 /// Best-effort VCS revision detection for build provenance. Any failure (no
 /// git, not a repository, or unusual plumbing) yields an empty token so a
-/// source tarball simply carries no revision.
+/// source tarball simply carries no revision. The child process is pinned to
+/// the package root because `--build-file` callers may invoke the build from
+/// a different repository.
+fn runGitStdout(b: *std.Build, argv: []const []const u8) ?[]const u8 {
+    return switch (b.runFallible(argv, .{
+        .stderr_behavior = .ignore,
+        // `--build-file` may be invoked from a consumer repository. Build
+        // provenance must describe this package, so run git in the package
+        // root rather than inheriting that caller's working directory.
+        .cwd = .{ .dir = b.root.root_dir.handle },
+    })) {
+        .success => |stdout| stdout,
+        else => null,
+    };
+}
+
 fn detectVcsRevision(b: *std.Build) []const u8 {
-    const argv = [_][]const u8{ "git", "rev-parse", "--short", "HEAD" };
-    var code: u8 = 0;
-    const raw = b.runAllowFail(&argv, &code, .ignore) catch return "";
+    const raw = runGitStdout(b, &.{ "git", "rev-parse", "--short", "HEAD" }) orelse return "";
     const trimmed = std.mem.trim(u8, raw, " \n\r\t");
     if (trimmed.len == 0) return "";
-    const dirty_argv = [_][]const u8{ "git", "status", "--porcelain" };
-    const dirty = b.runAllowFail(&dirty_argv, &code, .ignore) catch "";
+    const dirty = runGitStdout(b, &.{ "git", "status", "--porcelain" }) orelse "";
     if (std.mem.trim(u8, dirty, " \n\r\t").len > 0) {
         return std.fmt.allocPrint(b.allocator, "{s}.dirty", .{trimmed}) catch trimmed;
     }
