@@ -18,7 +18,11 @@ const util = @import("util.zig");
 const inspect = @import("inspect.zig");
 
 pub const format_id = "boris-content-audit-rule-pack";
-pub const supported_schema_version: u32 = 1;
+/// Schema versions this build reads. Version 2 is version 1 plus scoped
+/// exclusions and reviewed exceptions (docs/rule-pack-v2.md); a version 1
+/// pack canonicalizes to the same bytes it always did.
+pub const min_schema_version: u32 = 1;
+pub const max_schema_version: u32 = 2;
 pub const max_pack_bytes: usize = util.max_policy_bytes;
 pub const max_rules: usize = 128;
 pub const max_id_bytes: usize = 64;
@@ -28,6 +32,15 @@ pub const max_collection_bytes: usize = 255;
 pub const max_literals: usize = 256;
 pub const max_literal_bytes: usize = 128;
 pub const max_characters: usize = 64;
+pub const max_exclusions: usize = 1024;
+pub const max_exclusion_bytes: usize = 1024;
+pub const max_exceptions: usize = 10_000;
+pub const max_reason_bytes: usize = 1024;
+pub const max_populations: usize = 64;
+pub const max_host_sections: usize = 64;
+pub const max_relation_kinds: usize = 32;
+pub const max_mappings: usize = 100_000;
+pub const max_record_id_bytes: usize = 255;
 
 /// Native module registry. A module's version changes whenever the findings
 /// it emits for unchanged input and parameters could change.
@@ -36,6 +49,8 @@ pub const ModuleId = enum {
     repeated_sentences,
     literal_inventory,
     punctuation_inventory,
+    companion_copies,
+    section_fingerprints,
 
     pub fn name(self: ModuleId) []const u8 {
         return switch (self) {
@@ -43,12 +58,14 @@ pub const ModuleId = enum {
             .repeated_sentences => "text.repeated-sentences",
             .literal_inventory => "text.literal-inventory",
             .punctuation_inventory => "text.punctuation-inventory",
+            .companion_copies => "population.companion-copies",
+            .section_fingerprints => "structure.section-fingerprints",
         };
     }
 
     pub fn version(self: ModuleId) u32 {
         return switch (self) {
-            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory => 1,
+            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints => 1,
         };
     }
 
@@ -86,6 +103,10 @@ pub const Scope = struct {
     /// Sorted, unique collection names. Empty selects every collection.
     collections: []const []const u8 = &.{},
     blocks: inspect.BlockSet = inspect.default_blocks,
+    /// Schema 2: content-root-relative paths and record ids the rule never
+    /// inspects. Sorted, unique.
+    exclude_paths: []const []const u8 = &.{},
+    exclude_records: []const []const u8 = &.{},
 
     pub fn includesCollection(self: *const Scope, collection: []const u8) bool {
         if (self.collections.len == 0) return true;
@@ -123,12 +144,94 @@ pub const PunctuationInventory = struct {
     characters: []const []const u8,
 };
 
+pub const Report = enum {
+    /// Populations whose association is not resolved or whose copies differ.
+    divergent,
+    /// Every population, including exact copies.
+    all,
+
+    pub fn parse(s: []const u8) ?Report {
+        if (util.eql(s, "divergent")) return .divergent;
+        if (util.eql(s, "all")) return .all;
+        return null;
+    }
+};
+
+pub const CompanionCopies = struct {
+    /// Indexes into `Pack.populations`, ascending (so in declaration id order).
+    populations: []const usize,
+    report: Report = .divergent,
+};
+
+pub const SectionFingerprints = struct {
+    min_level: u8 = 2,
+    max_level: u8 = 2,
+    min_records: u32 = 2,
+    /// Include heading titles; false fingerprints heading levels only.
+    titles: bool = true,
+};
+
 pub const Params = union(ModuleId) {
     exact_duplicate_passages: ExactDuplicatePassages,
     repeated_sentences: RepeatedSentences,
     literal_inventory: LiteralInventory,
     punctuation_inventory: PunctuationInventory,
+    companion_copies: CompanionCopies,
+    section_fingerprints: SectionFingerprints,
 };
+
+/// One configured standalone-to-host mapping: explicit companion evidence.
+pub const Mapping = struct { standalone: []const u8, host: []const u8 };
+
+/// A population declaration (schema 2): which records are standalone
+/// companions, which records host their embedded copies, and which explicit
+/// evidence associates the two. The engine never groups records on any
+/// other basis. See docs/populations.md.
+pub const PopulationDecl = struct {
+    id: []const u8,
+    description: ?[]const u8 = null,
+    /// Sorted, unique, disjoint from `host_collections`.
+    standalone_collections: []const []const u8,
+    host_collections: []const []const u8,
+    /// Sorted, unique heading titles that open embedded-copy regions in a
+    /// host. Empty means the whole host body.
+    host_sections: []const []const u8 = &.{},
+    blocks: inspect.BlockSet = inspect.default_blocks,
+    parent: bool = false,
+    /// Sorted, unique frontmatter relation kinds that count as evidence.
+    relation_kinds: []const []const u8 = &.{},
+    /// Sorted by `standalone`, unique.
+    mappings: []const Mapping = &.{},
+
+    pub fn isStandaloneCollection(self: *const PopulationDecl, c: []const u8) bool {
+        return containsSorted(self.standalone_collections, c);
+    }
+
+    pub fn isHostCollection(self: *const PopulationDecl, c: []const u8) bool {
+        return containsSorted(self.host_collections, c);
+    }
+
+    pub fn countsRelation(self: *const PopulationDecl, kind: []const u8) bool {
+        return containsSorted(self.relation_kinds, kind);
+    }
+
+    pub fn mappedHost(self: *const PopulationDecl, standalone: []const u8) ?[]const u8 {
+        const i = std.sort.binarySearch(Mapping, self.mappings, standalone, struct {
+            fn order(key: []const u8, m: Mapping) std.math.Order {
+                return std.mem.order(u8, key, m.standalone);
+            }
+        }.order) orelse return null;
+        return self.mappings[i].host;
+    }
+};
+
+pub fn containsSorted(list: []const []const u8, s: []const u8) bool {
+    return std.sort.binarySearch([]const u8, list, s, struct {
+        fn order(key: []const u8, item: []const u8) std.math.Order {
+            return std.mem.order(u8, key, item);
+        }
+    }.order) != null;
+}
 
 pub const Rule = struct {
     id: []const u8,
@@ -147,11 +250,27 @@ pub const Rule = struct {
     }
 };
 
+/// A reviewed exception: a reviewer's note attached to one finding. It never
+/// removes the finding or changes its measurements.
+pub const Exception = struct {
+    id: []const u8,
+    /// Index into `Pack.rules` of the rule the exception names.
+    rule: usize,
+    /// `sha256:<hex>` finding id the exception applies to.
+    finding_id: []const u8,
+    reason: []const u8,
+};
+
 pub const Pack = struct {
+    schema_version: u32 = 1,
     pack_id: []const u8,
     pack_version: []const u8,
     description: ?[]const u8 = null,
     rules: []const Rule,
+    /// Sorted by id.
+    exceptions: []const Exception = &.{},
+    /// Sorted by id.
+    populations: []const PopulationDecl = &.{},
     /// Canonical serialization and its `sha256:<hex>` digest.
     canonical: []const u8,
     digest: []const u8,
@@ -173,6 +292,8 @@ pub const Code = enum {
     duplicate_rule_id,
     duplicate_rule_instance,
     too_many,
+    unknown_rule,
+    unknown_population,
 };
 
 /// One exact rejection: `$.rules[2].params.min_words: out_of_range: ...`.
@@ -191,6 +312,9 @@ pub const Error = error{ InvalidRulePack, OutOfMemory };
 const Ctx = struct {
     gpa: std.mem.Allocator,
     diag: *Diagnostic,
+    schema_version: u32 = 1,
+    /// Parsed before rules, so module params can name declarations.
+    populations: []const PopulationDecl = &.{},
 
     fn fail(self: *Ctx, path: []const u8, code: Code, comptime fmt: []const u8, args: anytype) Error {
         self.diag.* = .{ .path = path, .code = code, .detail = try std.fmt.allocPrint(self.gpa, fmt, args) };
@@ -342,7 +466,11 @@ fn parseScope(ctx: *Ctx, v: ?std.json.Value, path: []const u8) Error!Scope {
     var scope: Scope = .{};
     const value = v orelse return scope;
     const o = try Obj.of(ctx, value, path);
-    try o.closed(&.{ "collections", "blocks" });
+    if (ctx.schema_version >= 2) {
+        try o.closed(&.{ "collections", "blocks", "exclude_paths", "exclude_records" });
+        scope.exclude_paths = try exclusionList(o, "exclude_paths", validExcludedPath, "a content-root-relative path of 1..{d} bytes without control characters, a leading '/', or a '.'/'..' segment");
+        scope.exclude_records = try exclusionList(o, "exclude_records", validExcludedRecord, "a record id of 1..{d} bytes without control characters");
+    } else try o.closed(&.{ "collections", "blocks" });
     if (o.get("collections")) |cv| {
         const items = try o.array("collections", cv, 0, max_collections);
         const list = try ctx.gpa.alloc([]const u8, items.len);
@@ -358,20 +486,49 @@ fn parseScope(ctx: *Ctx, v: ?std.json.Value, path: []const u8) Error!Scope {
         try sortUnique(o, "collections", list, util.eql);
         scope.collections = list;
     }
-    if (o.get("blocks")) |bv| {
-        const items = try o.array("blocks", bv, 1, std.meta.tags(inspect.BlockKind).len);
-        const bpath = try ctx.child(path, "blocks");
-        scope.blocks = .empty;
-        for (items, 0..) |item, i| {
-            const ipath = try ctx.index(bpath, i);
-            if (item != .string) return ctx.fail(ipath, .wrong_type, "expected string, found {s}", .{typeName(item)});
-            const kind = inspect.BlockKind.parse(item.string) orelse
-                return ctx.fail(ipath, .invalid_value, "expected one of heading, paragraph, blockquote, list_item, table, html, code, comment", .{});
-            if (scope.blocks.contains(kind)) return ctx.fail(bpath, .duplicate_entry, "entry \"{s}\" appears more than once", .{item.string});
-            scope.blocks.insert(kind);
-        }
-    }
+    if (o.get("blocks")) |bv| scope.blocks = try parseBlocks(o, bv);
     return scope;
+}
+
+fn parseBlocks(o: Obj, bv: std.json.Value) Error!inspect.BlockSet {
+    const ctx = o.ctx;
+    const items = try o.array("blocks", bv, 1, std.meta.tags(inspect.BlockKind).len);
+    const bpath = try ctx.child(o.path, "blocks");
+    var blocks: inspect.BlockSet = .empty;
+    for (items, 0..) |item, i| {
+        const ipath = try ctx.index(bpath, i);
+        if (item != .string) return ctx.fail(ipath, .wrong_type, "expected string, found {s}", .{typeName(item)});
+        const kind = inspect.BlockKind.parse(item.string) orelse
+            return ctx.fail(ipath, .invalid_value, "expected one of heading, paragraph, blockquote, list_item, table, html, code, comment", .{});
+        if (blocks.contains(kind)) return ctx.fail(bpath, .duplicate_entry, "entry \"{s}\" appears more than once", .{item.string});
+        blocks.insert(kind);
+    }
+    return blocks;
+}
+
+fn validExcludedPath(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_exclusion_bytes or hasControl(s) or s[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or util.eql(seg, ".") or util.eql(seg, "..")) return false;
+    }
+    return true;
+}
+
+fn validExcludedRecord(s: []const u8) bool {
+    return s.len > 0 and s.len <= max_exclusion_bytes and !hasControl(s);
+}
+
+/// An optional sorted, unique list of exclusion strings.
+fn exclusionList(o: Obj, key: []const u8, comptime valid: fn ([]const u8) bool, comptime expected: []const u8) Error![]const []const u8 {
+    if (o.get(key) == null) return &.{};
+    const list = try stringList(o, key, 0, max_exclusions);
+    const lpath = try o.ctx.child(o.path, key);
+    for (list, 0..) |s, i| {
+        if (!valid(s)) return o.ctx.fail(try o.ctx.index(lpath, i), .invalid_value, "expected " ++ expected, .{max_exclusion_bytes});
+    }
+    try sortUnique(o, key, list, util.eql);
+    return list;
 }
 
 fn asciiCaseEql(a: []const u8, b: []const u8) bool {
@@ -465,7 +622,132 @@ fn parseParams(ctx: *Ctx, module: ModuleId, v: ?std.json.Value, path: []const u8
             try sortUnique(o, "characters", list, util.eql);
             return .{ .punctuation_inventory = .{ .characters = list } };
         },
+        .companion_copies => {
+            try o.closed(&.{ "populations", "report" });
+            const list = try stringList(o, "populations", 1, max_populations);
+            const ppath = try ctx.child(path, "populations");
+            const indexes = try ctx.gpa.alloc(usize, list.len);
+            for (list, indexes, 0..) |s, *ix, i| {
+                ix.* = for (ctx.populations, 0..) |decl, di| {
+                    if (util.eql(decl.id, s)) break di;
+                } else return ctx.fail(try ctx.index(ppath, i), .unknown_population, "no population declaration has id \"{s}\"", .{s});
+            }
+            try sortUnique(o, "populations", list, util.eql);
+            std.mem.sort(usize, indexes, {}, std.sort.asc(usize));
+            return .{ .companion_copies = .{
+                .populations = indexes,
+                .report = try o.optEnum(Report, "report", .divergent, "divergent, all"),
+            } };
+        },
+        .section_fingerprints => {
+            try o.closed(&.{ "min_level", "max_level", "min_records", "titles" });
+            const min_level: u8 = @intCast(try o.optIntIn("min_level", 2, 1, 6));
+            const max_level: u8 = @intCast(try o.optIntIn("max_level", 2, 1, 6));
+            if (max_level < min_level) return ctx.fail(try ctx.child(path, "max_level"), .out_of_range, "expected integer in {d}..6 (at least min_level), found {d}", .{ min_level, max_level });
+            return .{ .section_fingerprints = .{
+                .min_level = min_level,
+                .max_level = max_level,
+                .min_records = try o.optIntIn("min_records", 2, 2, 100_000),
+                .titles = try o.optBool("titles", true),
+            } };
+        },
     }
+}
+
+fn validRecordId(s: []const u8) bool {
+    return s.len > 0 and s.len <= max_record_id_bytes and !hasControl(s);
+}
+
+fn validRelationKind(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_id_bytes) return false;
+    for (s) |c| if (!((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-')) return false;
+    return true;
+}
+
+fn collectionList(o: Obj, key: []const u8, min: usize) Error![]const []const u8 {
+    const list = try stringList(o, key, min, max_collections);
+    const lpath = try o.ctx.child(o.path, key);
+    for (list, 0..) |s, i| {
+        if (s.len == 0 or s.len > max_collection_bytes or hasControl(s) or std.mem.indexOfScalar(u8, s, '/') != null)
+            return o.ctx.fail(try o.ctx.index(lpath, i), .invalid_value, "expected a top-level collection name of 1..{d} bytes without '/' or control characters", .{max_collection_bytes});
+    }
+    try sortUnique(o, key, list, util.eql);
+    return list;
+}
+
+fn optStringSet(o: Obj, key: []const u8, max: usize, comptime valid: fn ([]const u8) bool, comptime expected: []const u8) Error![]const []const u8 {
+    if (o.get(key) == null) return &.{};
+    const list = try stringList(o, key, 0, max);
+    const lpath = try o.ctx.child(o.path, key);
+    for (list, 0..) |s, i| {
+        if (!valid(s)) return o.ctx.fail(try o.ctx.index(lpath, i), .invalid_value, "expected " ++ expected, .{});
+    }
+    try sortUnique(o, key, list, util.eql);
+    return list;
+}
+
+fn validSectionTitle(s: []const u8) bool {
+    return s.len > 0 and s.len <= inspect.max_section_title_bytes and !hasControl(s) and s[0] != ' ' and s[s.len - 1] != ' ';
+}
+
+fn lessMapping(_: void, a: Mapping, b: Mapping) bool {
+    return std.mem.order(u8, a.standalone, b.standalone) == .lt;
+}
+
+fn parsePopulation(ctx: *Ctx, v: std.json.Value, path: []const u8) Error!PopulationDecl {
+    const o = try Obj.of(ctx, v, path);
+    try o.closed(&.{ "id", "description", "standalone_collections", "host_collections", "host_sections", "blocks", "parent", "relation_kinds", "mappings" });
+    var decl: PopulationDecl = .{
+        .id = try idField(o, "id"),
+        .description = try descriptionField(o),
+        .standalone_collections = try collectionList(o, "standalone_collections", 1),
+        .host_collections = try collectionList(o, "host_collections", 1),
+        .host_sections = try optStringSet(o, "host_sections", max_host_sections, validSectionTitle, "a heading title of 1..256 bytes without control characters or edge spaces"),
+        .parent = try o.optBool("parent", false),
+        .relation_kinds = try optStringSet(o, "relation_kinds", max_relation_kinds, validRelationKind, "a relation kind of 1..64 bytes of [a-z0-9_-]"),
+    };
+    for (decl.host_collections) |c| {
+        if (decl.isStandaloneCollection(c)) return ctx.fail(try ctx.child(path, "host_collections"), .invalid_value, "collection \"{s}\" is also a standalone collection", .{c});
+    }
+    if (o.get("blocks")) |bv| decl.blocks = try parseBlocks(o, bv);
+    if (o.get("mappings")) |mv| {
+        const mpath = try ctx.child(path, "mappings");
+        if (mv != .object) return ctx.fail(mpath, .wrong_type, "expected object, found {s}", .{typeName(mv)});
+        if (mv.object.count() > max_mappings) return ctx.fail(mpath, .too_many, "expected at most {d} entries, found {d}", .{ max_mappings, mv.object.count() });
+        const list = try ctx.gpa.alloc(Mapping, mv.object.count());
+        for (mv.object.keys(), mv.object.values(), list) |k, val, *m| {
+            const kpath = try ctx.child(mpath, k);
+            if (!validRecordId(k)) return ctx.fail(kpath, .invalid_value, "expected a standalone record id of 1..{d} bytes without control characters", .{max_record_id_bytes});
+            if (val != .string) return ctx.fail(kpath, .wrong_type, "expected string, found {s}", .{typeName(val)});
+            if (!validRecordId(val.string)) return ctx.fail(kpath, .invalid_value, "expected a host record id of 1..{d} bytes without control characters", .{max_record_id_bytes});
+            m.* = .{ .standalone = k, .host = val.string };
+        }
+        // Keys are unique: the JSON parser rejects duplicate keys.
+        std.mem.sort(Mapping, list, {}, lessMapping);
+        decl.mappings = list;
+    }
+    if (!decl.parent and decl.relation_kinds.len == 0 and decl.mappings.len == 0)
+        return ctx.fail(path, .invalid_value, "a population needs evidence: parent, relation_kinds, or mappings", .{});
+    return decl;
+}
+
+fn lessPopulation(_: void, a: PopulationDecl, b: PopulationDecl) bool {
+    return std.mem.order(u8, a.id, b.id) == .lt;
+}
+
+fn parsePopulations(ctx: *Ctx, root: Obj) Error![]const PopulationDecl {
+    const v = root.get("populations") orelse return &.{};
+    const items = try root.array("populations", v, 0, max_populations);
+    const out = try ctx.gpa.alloc(PopulationDecl, items.len);
+    for (items, out, 0..) |item, *decl, i| {
+        const path = try ctx.index("$.populations", i);
+        decl.* = try parsePopulation(ctx, item, path);
+        for (out[0..i], 0..) |prior, j| {
+            if (util.eql(prior.id, decl.id)) return ctx.fail(try ctx.child(path, "id"), .duplicate_entry, "population id \"{s}\" is already used by $.populations[{d}]", .{ decl.id, j });
+        }
+    }
+    std.mem.sort(PopulationDecl, out, {}, lessPopulation);
+    return out;
 }
 
 fn parseRule(ctx: *Ctx, v: std.json.Value, path: []const u8) Error!Rule {
@@ -488,6 +770,13 @@ fn parseRule(ctx: *Ctx, v: std.json.Value, path: []const u8) Error!Rule {
     };
 }
 
+fn rejectBlockScope(ctx: *Ctx, v: std.json.Value, path: []const u8) Error!void {
+    if (v != .object) return;
+    const scope = v.object.get("scope") orelse return;
+    if (scope == .object and scope.object.get("blocks") != null)
+        return ctx.fail(try std.fmt.allocPrint(ctx.gpa, "{s}.scope.blocks", .{path}), .invalid_value, "this module does not select blocks: companion-copies compares the blocks its population declares, and section-fingerprints reads headings", .{});
+}
+
 fn parseJson(ctx: *Ctx, bytes: []const u8) Error!std.json.Value {
     var scanner = std.json.Scanner.initCompleteInput(ctx.gpa, bytes);
     defer scanner.deinit();
@@ -498,6 +787,48 @@ fn parseJson(ctx: *Ctx, bytes: []const u8) Error!std.json.Value {
         error.DuplicateField => ctx.fail("$", .duplicate_key, "duplicate object key at line {d} column {d}", .{ json_diag.getLine(), json_diag.getColumn() }),
         else => ctx.fail("$", .invalid_json, "{s} at line {d} column {d}", .{ @errorName(err), json_diag.getLine(), json_diag.getColumn() }),
     };
+}
+
+fn validFindingId(s: []const u8) bool {
+    if (s.len != "sha256:".len + 64 or !std.mem.startsWith(u8, s, "sha256:")) return false;
+    for (s["sha256:".len..]) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    return true;
+}
+
+fn lessException(_: void, a: Exception, b: Exception) bool {
+    return std.mem.order(u8, a.id, b.id) == .lt;
+}
+
+fn parseExceptions(ctx: *Ctx, root: Obj, rules: []const Rule) Error![]const Exception {
+    const v = root.get("exceptions") orelse return &.{};
+    const items = try root.array("exceptions", v, 0, max_exceptions);
+    const out = try ctx.gpa.alloc(Exception, items.len);
+    var ids: std.StringHashMapUnmanaged(usize) = .empty;
+    var targets: std.StringHashMapUnmanaged(usize) = .empty;
+    for (items, out, 0..) |item, *ex, i| {
+        const path = try ctx.index("$.exceptions", i);
+        const o = try Obj.of(ctx, item, path);
+        try o.closed(&.{ "id", "rule", "finding_id", "reason" });
+        const id = try idField(o, "id");
+        const rule_id = try idField(o, "rule");
+        const rule = for (rules, 0..) |r, ri| {
+            if (util.eql(r.id, rule_id)) break ri;
+        } else return ctx.fail(try ctx.child(path, "rule"), .unknown_rule, "no rule has id \"{s}\"", .{rule_id});
+        const finding_id = try o.string("finding_id", try o.require("finding_id"));
+        if (!validFindingId(finding_id)) return ctx.fail(try ctx.child(path, "finding_id"), .invalid_value, "expected sha256: followed by 64 lowercase hex digits", .{});
+        const reason = try o.string("reason", try o.require("reason"));
+        if (reason.len == 0 or reason.len > max_reason_bytes or hasControl(reason))
+            return ctx.fail(try ctx.child(path, "reason"), .invalid_value, "expected 1..{d} bytes without control characters", .{max_reason_bytes});
+        ex.* = .{ .id = id, .rule = rule, .finding_id = finding_id, .reason = reason };
+        const id_gop = try ids.getOrPut(ctx.gpa, id);
+        if (id_gop.found_existing) return ctx.fail(try ctx.child(path, "id"), .duplicate_entry, "exception id \"{s}\" is already used by $.exceptions[{d}]", .{ id, id_gop.value_ptr.* });
+        id_gop.value_ptr.* = i;
+        const target_gop = try targets.getOrPut(ctx.gpa, try std.fmt.allocPrint(ctx.gpa, "{d}\n{s}", .{ rule, finding_id }));
+        if (target_gop.found_existing) return ctx.fail(path, .duplicate_entry, "same rule and finding_id as $.exceptions[{d}]", .{target_gop.value_ptr.*});
+        target_gop.value_ptr.* = i;
+    }
+    std.mem.sort(Exception, out, {}, lessException);
+    return out;
 }
 
 /// Parse, validate, and canonicalize a rule pack. All returned memory is
@@ -513,25 +844,30 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) Error
     const fmt = try root.string("format", try root.require("format"));
     if (!util.eql(fmt, format_id)) return ctx.fail("$.format", .unsupported_format, "expected \"{s}\"", .{format_id});
     const sv = try root.require("schema_version");
-    if (sv != .integer or sv.integer != supported_schema_version)
-        return ctx.fail("$.schema_version", .unsupported_schema_version, "expected integer {d}", .{supported_schema_version});
-    try root.closed(&.{ "format", "schema_version", "pack_id", "pack_version", "description", "rules" });
+    if (sv != .integer or sv.integer < min_schema_version or sv.integer > max_schema_version)
+        return ctx.fail("$.schema_version", .unsupported_schema_version, "expected integer {d}..{d}", .{ min_schema_version, max_schema_version });
+    ctx.schema_version = @intCast(sv.integer);
+    if (ctx.schema_version >= 2) {
+        try root.closed(&.{ "format", "schema_version", "pack_id", "pack_version", "description", "rules", "exceptions", "populations" });
+    } else try root.closed(&.{ "format", "schema_version", "pack_id", "pack_version", "description", "rules" });
 
     const pack_id = try idField(root, "pack_id");
     const pack_version = try root.string("pack_version", try root.require("pack_version"));
     if (!validVersion(pack_version)) return ctx.fail("$.pack_version", .invalid_value, "expected 1..{d} bytes of [A-Za-z0-9._+-]", .{max_id_bytes});
     const description = try descriptionField(root);
 
+    ctx.populations = try parsePopulations(&ctx, root);
     const items = try root.array("rules", try root.require("rules"), 1, max_rules);
     const rules = try gpa.alloc(Rule, items.len);
     for (items, 0..) |item, i| {
         const path = try ctx.index("$.rules", i);
         rules[i] = try parseRule(&ctx, item, path);
+        if (rules[i].module() == .companion_copies or rules[i].module() == .section_fingerprints) try rejectBlockScope(&ctx, item, path);
         for (rules[0..i], 0..) |prior, j| {
             if (util.eql(prior.id, rules[i].id))
                 return ctx.fail(try ctx.child(path, "id"), .duplicate_rule_id, "rule id \"{s}\" is already used by $.rules[{d}]", .{ rules[i].id, j });
         }
-        rules[i].instance_digest = try digestOf(gpa, try canonicalInstance(gpa, &rules[i]));
+        rules[i].instance_digest = try digestOf(gpa, try canonicalInstanceIn(gpa, &rules[i], ctx.populations));
         for (rules[0..i], 0..) |prior, j| {
             if (util.eql(prior.instance_digest, rules[i].instance_digest))
                 return ctx.fail(path, .duplicate_rule_instance, "same module, scope, and params as $.rules[{d}]", .{j});
@@ -539,10 +875,13 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) Error
     }
 
     var pack: Pack = .{
+        .schema_version = ctx.schema_version,
         .pack_id = pack_id,
         .pack_version = pack_version,
         .description = description,
         .rules = rules,
+        .exceptions = try parseExceptions(&ctx, root, rules),
+        .populations = ctx.populations,
         .canonical = "",
         .digest = "",
     };
@@ -570,21 +909,70 @@ fn appendStringArray(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, items: []c
 
 fn appendScope(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, scope: Scope) !void {
     // Block names in enum order, which is also their canonical order.
-    try buf.appendSlice(gpa, "{\"blocks\":[");
+    try buf.appendSlice(gpa, "{\"blocks\":");
+    try appendBlocks(buf, gpa, scope.blocks);
+    try buf.appendSlice(gpa, ",\"collections\":");
+    try appendStringArray(buf, gpa, scope.collections);
+    // Empty exclusion lists are omitted, so a rule without exclusions keeps
+    // the instance digest it has in a schema 1 pack.
+    if (scope.exclude_paths.len > 0) {
+        try buf.appendSlice(gpa, ",\"exclude_paths\":");
+        try appendStringArray(buf, gpa, scope.exclude_paths);
+    }
+    if (scope.exclude_records.len > 0) {
+        try buf.appendSlice(gpa, ",\"exclude_records\":");
+        try appendStringArray(buf, gpa, scope.exclude_records);
+    }
+    try buf.append(gpa, '}');
+}
+
+fn appendBlocks(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, blocks: inspect.BlockSet) !void {
+    try buf.append(gpa, '[');
     var first = true;
     for (std.meta.tags(inspect.BlockKind)) |kind| {
-        if (scope.blocks.contains(kind)) {
+        if (blocks.contains(kind)) {
             if (!first) try buf.append(gpa, ',');
             first = false;
             try util.appendJsonString(buf, gpa, kind.jsonName());
         }
     }
-    try buf.appendSlice(gpa, "],\"collections\":");
-    try appendStringArray(buf, gpa, scope.collections);
+    try buf.append(gpa, ']');
+}
+
+/// A declaration's canonical object. With `behavior_only`, the description
+/// is left out: the result is what a rule instance digest covers.
+fn appendPopulation(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, decl: *const PopulationDecl, behavior_only: bool) !void {
+    try buf.appendSlice(gpa, "{\"blocks\":");
+    try appendBlocks(buf, gpa, decl.blocks);
+    if (!behavior_only) if (decl.description) |d| {
+        try buf.appendSlice(gpa, ",\"description\":");
+        try util.appendJsonString(buf, gpa, d);
+    };
+    try buf.appendSlice(gpa, ",\"host_collections\":");
+    try appendStringArray(buf, gpa, decl.host_collections);
+    try buf.appendSlice(gpa, ",\"host_sections\":");
+    try appendStringArray(buf, gpa, decl.host_sections);
+    try buf.appendSlice(gpa, ",\"id\":");
+    try util.appendJsonString(buf, gpa, decl.id);
+    try buf.appendSlice(gpa, ",\"mappings\":{");
+    for (decl.mappings, 0..) |m, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try util.appendJsonString(buf, gpa, m.standalone);
+        try buf.append(gpa, ':');
+        try util.appendJsonString(buf, gpa, m.host);
+    }
+    try buf.print(gpa, "}},\"parent\":{},\"relation_kinds\":", .{decl.parent});
+    try appendStringArray(buf, gpa, decl.relation_kinds);
+    try buf.appendSlice(gpa, ",\"standalone_collections\":");
+    try appendStringArray(buf, gpa, decl.standalone_collections);
     try buf.append(gpa, '}');
 }
 
-fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params) !void {
+/// `decls` names the pack's declarations. In the pack's canonical form a
+/// companion-copies rule lists declaration ids; in its instance object
+/// (`expand`) it embeds their behavior, so editing a declaration changes the
+/// digest of every rule that reads it.
+fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params, decls: []const PopulationDecl, expand: bool) !void {
     switch (params) {
         .exact_duplicate_passages => |p| try buf.print(gpa, "{{\"min_lines\":{d},\"min_records\":{d}}}", .{ p.min_lines, p.min_records }),
         .repeated_sentences => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"ignore_emphasis\":{},\"min_occurrences\":{d},\"min_records\":{d},\"min_words\":{d},\"position\":\"{s}\"}}", .{ p.case_sensitive, p.ignore_emphasis, p.min_occurrences, p.min_records, p.min_words, @tagName(p.position) }),
@@ -598,39 +986,74 @@ fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params)
             try appendStringArray(buf, gpa, p.characters);
             try buf.append(gpa, '}');
         },
+        .companion_copies => |p| {
+            try buf.appendSlice(gpa, "{\"populations\":[");
+            for (p.populations, 0..) |di, i| {
+                if (i > 0) try buf.append(gpa, ',');
+                if (expand) try appendPopulation(buf, gpa, &decls[di], true) else try util.appendJsonString(buf, gpa, decls[di].id);
+            }
+            try buf.print(gpa, "],\"report\":\"{s}\"}}", .{@tagName(p.report)});
+        },
+        .section_fingerprints => |p| try buf.print(gpa, "{{\"max_level\":{d},\"min_level\":{d},\"min_records\":{d},\"titles\":{}}}", .{ p.max_level, p.min_level, p.min_records, p.titles }),
     }
 }
 
-fn appendInstanceFields(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, rule: *const Rule) !void {
+fn appendInstanceFields(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, rule: *const Rule, decls: []const PopulationDecl, expand: bool) !void {
     try buf.appendSlice(gpa, "\"module\":");
     try util.appendJsonString(buf, gpa, rule.module().name());
     try buf.print(gpa, ",\"module_version\":{d},\"params\":", .{rule.module().version()});
-    try appendParams(buf, gpa, rule.params);
+    try appendParams(buf, gpa, rule.params, decls, expand);
     try buf.appendSlice(gpa, ",\"scope\":");
     try appendScope(buf, gpa, rule.scope);
 }
 
 /// The behavior-only object hashed into `instance_digest`.
-pub fn canonicalInstance(gpa: std.mem.Allocator, rule: *const Rule) ![]const u8 {
+pub fn canonicalInstanceIn(gpa: std.mem.Allocator, rule: *const Rule, decls: []const PopulationDecl) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     try buf.append(gpa, '{');
-    try appendInstanceFields(&buf, gpa, rule);
+    try appendInstanceFields(&buf, gpa, rule, decls, true);
     try buf.append(gpa, '}');
     return buf.toOwnedSlice(gpa);
 }
 
 fn canonicalPack(gpa: std.mem.Allocator, pack: *const Pack) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
+    try buf.append(gpa, '{');
     if (pack.description) |d| {
-        try buf.appendSlice(gpa, "{\"description\":");
+        try buf.appendSlice(gpa, "\"description\":");
         try util.appendJsonString(&buf, gpa, d);
-        try buf.appendSlice(gpa, ",\"format\":");
-    } else try buf.appendSlice(gpa, "{\"format\":");
+        try buf.append(gpa, ',');
+    }
+    if (pack.schema_version >= 2) {
+        try buf.appendSlice(gpa, "\"exceptions\":[");
+        for (pack.exceptions, 0..) |ex, i| {
+            if (i > 0) try buf.append(gpa, ',');
+            try buf.appendSlice(gpa, "{\"finding_id\":");
+            try util.appendJsonString(&buf, gpa, ex.finding_id);
+            try buf.appendSlice(gpa, ",\"id\":");
+            try util.appendJsonString(&buf, gpa, ex.id);
+            try buf.appendSlice(gpa, ",\"reason\":");
+            try util.appendJsonString(&buf, gpa, ex.reason);
+            try buf.appendSlice(gpa, ",\"rule\":");
+            try util.appendJsonString(&buf, gpa, pack.rules[ex.rule].id);
+            try buf.append(gpa, '}');
+        }
+        try buf.appendSlice(gpa, "],");
+    }
+    try buf.appendSlice(gpa, "\"format\":");
     try util.appendJsonString(&buf, gpa, format_id);
     try buf.appendSlice(gpa, ",\"pack_id\":");
     try util.appendJsonString(&buf, gpa, pack.pack_id);
     try buf.appendSlice(gpa, ",\"pack_version\":");
     try util.appendJsonString(&buf, gpa, pack.pack_version);
+    if (pack.schema_version >= 2) {
+        try buf.appendSlice(gpa, ",\"populations\":[");
+        for (pack.populations, 0..) |*decl, i| {
+            if (i > 0) try buf.append(gpa, ',');
+            try appendPopulation(&buf, gpa, decl, false);
+        }
+        try buf.append(gpa, ']');
+    }
     try buf.appendSlice(gpa, ",\"rules\":[");
     for (pack.rules, 0..) |*rule, i| {
         if (i > 0) try buf.append(gpa, ',');
@@ -642,10 +1065,10 @@ fn canonicalPack(gpa: std.mem.Allocator, pack: *const Pack) ![]const u8 {
         try buf.appendSlice(gpa, ",\"id\":");
         try util.appendJsonString(&buf, gpa, rule.id);
         try buf.append(gpa, ',');
-        try appendInstanceFields(&buf, gpa, rule);
+        try appendInstanceFields(&buf, gpa, rule, pack.populations, false);
         try buf.print(gpa, ",\"severity\":\"{s}\"}}", .{@tagName(rule.severity)});
     }
-    try buf.print(gpa, "],\"schema_version\":{d}}}", .{supported_schema_version});
+    try buf.print(gpa, "],\"schema_version\":{d}}}", .{pack.schema_version});
     return buf.toOwnedSlice(gpa);
 }
 
@@ -749,7 +1172,7 @@ test "document identity errors are exact" {
     try expectRejected("[]", "$", .wrong_type);
     try expectRejected("{\"format\":\"x\",\"schema_version\":1}", "$.format", .unsupported_format);
     try expectRejected("{\"schema_version\":1}", "$.format", .missing_key);
-    try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":2}", "$.schema_version", .unsupported_schema_version);
+    try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":3}", "$.schema_version", .unsupported_schema_version);
     try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1.0}", "$.schema_version", .unsupported_schema_version);
     try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1}", "$", .duplicate_key);
 }
@@ -877,4 +1300,194 @@ test "diagnostic renders path, code, and detail" {
         \\{"id":"r","module":"text.repeated-sentences","module_version":1,"params":{"min_words":65}}
     ), &diag));
     try std.testing.expectEqualStrings("$.rules[0].params.min_words: out_of_range: expected integer in 1..64, found 65", try diag.render(a));
+}
+
+fn packV2(a: std.mem.Allocator, rules_json: []const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":2,\"pack_id\":\"p\",\"pack_version\":\"1\",\"rules\":[{s}]{s}}}", .{ rules_json, extra });
+}
+
+const fid_a = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const fid_b = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+test "schema 2 keeps schema 1 rule identity and adds exclusions and exceptions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const v1 = try parse(a, try packWith(a, minimal_rule), &diag);
+    const v2 = try parse(a, try packV2(a, minimal_rule, ""), &diag);
+    try std.testing.expectEqual(@as(u32, 2), v2.schema_version);
+    // Same behavior, same instance digest, so finding ids survive the upgrade.
+    try std.testing.expectEqualStrings(v1.rules[0].instance_digest, v2.rules[0].instance_digest);
+    try std.testing.expect(!util.eql(v1.digest, v2.digest));
+
+    const scoped = try parse(a, try packV2(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{"exclude_records":["x/B","x/A"],"exclude_paths":["x/b.md"]},"params":{"characters":["—"]}}
+    ,
+        \\,"exceptions":[{"id":"z","rule":"r","finding_id":"
+    ++ fid_b ++
+        \\","reason":"Reviewed."},{"id":"y","rule":"r","finding_id":"
+    ++ fid_a ++
+        \\","reason":"Intentional refrain."}]
+    ), &diag);
+    try std.testing.expectEqualStrings("x/A", scoped.rules[0].scope.exclude_records[0]);
+    // Exclusions change what the rule measures; exceptions do not.
+    try std.testing.expect(!util.eql(v1.rules[0].instance_digest, scoped.rules[0].instance_digest));
+    try std.testing.expectEqualStrings("y", scoped.exceptions[0].id);
+    try std.testing.expectEqualStrings(
+        \\{"exceptions":[{"finding_id":"
+    ++ fid_a ++
+        \\","id":"y","reason":"Intentional refrain.","rule":"r"},{"finding_id":"
+    ++ fid_b ++
+        \\","id":"z","reason":"Reviewed.","rule":"r"}],"format":"boris-content-audit-rule-pack","pack_id":"p","pack_version":"1","populations":[],"rules":[{"blocking":false,"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]},"scope":{"blocks":["paragraph","blockquote","list_item"],"collections":[],"exclude_paths":["x/b.md"],"exclude_records":["x/A","x/B"]},"severity":"info"}],"schema_version":2}
+    , scoped.canonical);
+}
+
+test "schema 2 keys are rejected in schema 1 packs and validated in schema 2" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const excl_rule =
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{"exclude_paths":["a.md"]},"params":{"characters":["—"]}}
+    ;
+    try expectRejected(try packWith(a, excl_rule), "$.rules[0].scope.exclude_paths", .unknown_key);
+    try expectRejected(try std.fmt.allocPrint(a, "{{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1,\"exceptions\":[]}}", .{}), "$.exceptions", .unknown_key);
+    for ([_][]const u8{ "/a.md", "a/../b.md", "a//b.md", "./a.md", "" }) |bad| {
+        try expectRejected(try packV2(a, try std.fmt.allocPrint(a,
+            \\{{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{{"exclude_paths":["{s}"]}},"params":{{"characters":["—"]}}}}
+        , .{bad}), ""), "$.rules[0].scope.exclude_paths[0]", .invalid_value);
+    }
+    try expectRejected(try packV2(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{"exclude_records":["a","a"]},"params":{"characters":["—"]}}
+    , ""), "$.rules[0].scope.exclude_records", .duplicate_entry);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"exceptions":[{"id":"e","rule":"nope","finding_id":"
+    ++ fid_a ++
+        \\","reason":"x"}]
+    ), "$.exceptions[0].rule", .unknown_rule);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"exceptions":[{"id":"e","rule":"r","finding_id":"sha256:ABC","reason":"x"}]
+    ), "$.exceptions[0].finding_id", .invalid_value);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"exceptions":[{"id":"e","rule":"r","finding_id":"
+    ++ fid_a ++
+        \\","reason":""}]
+    ), "$.exceptions[0].reason", .invalid_value);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"exceptions":[{"id":"e","rule":"r","finding_id":"
+    ++ fid_a ++
+        \\"}]
+    ), "$.exceptions[0].reason", .missing_key);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"exceptions":[{"id":"e","rule":"r","finding_id":"
+    ++ fid_a ++
+        \\","reason":"x","expires":"never"}]
+    ), "$.exceptions[0].expires", .unknown_key);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"exceptions":[{"id":"e","rule":"r","finding_id":"
+    ++ fid_a ++
+        \\","reason":"x"},{"id":"e","rule":"r","finding_id":"
+    ++ fid_b ++
+        \\","reason":"x"}]
+    ), "$.exceptions[1].id", .duplicate_entry);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"exceptions":[{"id":"e","rule":"r","finding_id":"
+    ++ fid_a ++
+        \\","reason":"x"},{"id":"f","rule":"r","finding_id":"
+    ++ fid_a ++
+        \\","reason":"x"}]
+    ), "$.exceptions[1]", .duplicate_entry);
+}
+
+const haiku_decl =
+    \\{"id":"haikus","standalone_collections":["haikus"],"host_collections":["mascots"],"host_sections":["Haikus","Haiku Log"],"mappings":{"haikus/HAI-0002":"mascots/M-0002","haikus/HAI-0001":"mascots/M-0001"}}
+;
+const copies_rule =
+    \\{"id":"copies","module":"population.companion-copies","module_version":1,"params":{"populations":["haikus"]}}
+;
+
+test "population declarations canonicalize and feed companion-copies instance digests" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const pack = try parse(a, try packV2(a, copies_rule, ",\"populations\":[" ++ haiku_decl ++ "]"), &diag);
+    const decl = pack.populations[0];
+    try std.testing.expectEqualStrings("Haiku Log", decl.host_sections[0]);
+    try std.testing.expectEqualStrings("haikus/HAI-0001", decl.mappings[0].standalone);
+    try std.testing.expectEqualStrings("mascots/M-0002", decl.mappedHost("haikus/HAI-0002").?);
+    try std.testing.expect(decl.mappedHost("haikus/HAI-0003") == null);
+    try std.testing.expectEqual(Report.divergent, pack.rules[0].params.companion_copies.report);
+    try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
+        \\"params":{"populations":["haikus"],"report":"divergent"}
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
+        \\"populations":[{"blocks":["paragraph","blockquote","list_item"],"host_collections":["mascots"],"host_sections":["Haiku Log","Haikus"],"id":"haikus","mappings":{"haikus/HAI-0001":"mascots/M-0001","haikus/HAI-0002":"mascots/M-0002"},"parent":false,"relation_kinds":[],"standalone_collections":["haikus"]}]
+    ) != null);
+
+    // Editing the declaration changes the rule's identity; editing only its
+    // description does not.
+    const described = try parse(a, try packV2(a, copies_rule,
+        \\,"populations":[{"id":"haikus","description":"d","standalone_collections":["haikus"],"host_collections":["mascots"],"host_sections":["Haikus","Haiku Log"],"mappings":{"haikus/HAI-0002":"mascots/M-0002","haikus/HAI-0001":"mascots/M-0001"}}]
+    ), &diag);
+    try std.testing.expectEqualStrings(pack.rules[0].instance_digest, described.rules[0].instance_digest);
+    const remapped = try parse(a, try packV2(a, copies_rule,
+        \\,"populations":[{"id":"haikus","standalone_collections":["haikus"],"host_collections":["mascots"],"host_sections":["Haikus","Haiku Log"],"mappings":{"haikus/HAI-0002":"mascots/M-0009","haikus/HAI-0001":"mascots/M-0001"}}]
+    ), &diag);
+    try std.testing.expect(!util.eql(pack.rules[0].instance_digest, remapped.rules[0].instance_digest));
+}
+
+test "population declaration errors are exact" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectRejected(try std.fmt.allocPrint(a, "{{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1,\"populations\":[]}}", .{}), "$.populations", .unknown_key);
+    try expectRejected(try packV2(a, copies_rule, ""), "$.rules[0].params.populations[0]", .unknown_population);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"populations":[{"id":"p","standalone_collections":["haikus"],"host_collections":["mascots"]}]
+    ), "$.populations[0]", .invalid_value);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"populations":[{"id":"p","standalone_collections":["haikus"],"host_collections":["haikus","mascots"],"parent":true}]
+    ), "$.populations[0].host_collections", .invalid_value);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"populations":[{"id":"p","standalone_collections":["haikus"],"host_collections":["mascots"],"relation_kinds":["Relates To"]}]
+    ), "$.populations[0].relation_kinds[0]", .invalid_value);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"populations":[{"id":"p","standalone_collections":["haikus"],"host_collections":["mascots"],"mappings":{"haikus/A":7}}]
+    ), "$.populations[0].mappings.haikus/A", .wrong_type);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"populations":[{"id":"p","standalone_collections":["haikus"],"host_collections":["mascots"],"parent":true,"match":"fuzzy"}]
+    ), "$.populations[0].match", .unknown_key);
+    try expectRejected(try packV2(a, minimal_rule,
+        \\,"populations":[{"id":"p","standalone_collections":["haikus"],"host_collections":["mascots"],"parent":true},{"id":"p","standalone_collections":["limericks"],"host_collections":["mascots"],"parent":true}]
+    ), "$.populations[1].id", .duplicate_entry);
+    try expectRejected(try packV2(a,
+        \\{"id":"copies","module":"population.companion-copies","module_version":1,"scope":{"blocks":["paragraph"]},"params":{"populations":["haikus"]}}
+    , ",\"populations\":[" ++ haiku_decl ++ "]"), "$.rules[0].scope.blocks", .invalid_value);
+    try expectRejected(try packV2(a,
+        \\{"id":"copies","module":"population.companion-copies","module_version":1,"params":{"populations":["haikus"],"report":"some"}}
+    , ",\"populations\":[" ++ haiku_decl ++ "]"), "$.rules[0].params.report", .invalid_value);
+}
+
+test "section fingerprints params are range checked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const pack = try parse(a, try packWith(a,
+        \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"params":{"min_level":1,"max_level":3,"titles":false}}
+    ), &diag);
+    try std.testing.expectEqual(@as(u8, 3), pack.rules[0].params.section_fingerprints.max_level);
+    try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
+        \\"params":{"max_level":3,"min_level":1,"min_records":2,"titles":false}
+    ) != null);
+    try expectRejected(try packWith(a,
+        \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"params":{"min_level":3,"max_level":2}}
+    ), "$.rules[0].params.max_level", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"params":{"min_level":7}}
+    ), "$.rules[0].params.min_level", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"scope":{"blocks":["heading"]}}
+    ), "$.rules[0].scope.blocks", .invalid_value);
 }

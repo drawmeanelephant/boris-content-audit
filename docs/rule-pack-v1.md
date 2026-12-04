@@ -44,6 +44,8 @@ or `2e0`).
 
 `format` and `schema_version` are checked before unknown keys, so a future
 schema is reported as `unsupported_schema_version`, not as unknown keys.
+This build also reads [schema version 2](rule-pack-v2.md), which adds scoped
+exclusions and reviewed exceptions.
 
 ### Rule
 
@@ -102,6 +104,19 @@ Only body blocks are inspected. Frontmatter is never an audit target in v1.
 | --- | --- | --- |
 | `characters` | required | 1–64 unique strings, each exactly one Unicode scalar value that is not an ASCII letter, digit, space, or control character. |
 
+### `structure.section-fingerprints` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `min_level` | `2` | 1–6 |
+| `max_level` | `2` | `min_level`–6 |
+| `min_records` | `2` | 2–100000 |
+| `titles` | `true` | boolean |
+
+This module reads headings only, so its `scope` must not set `blocks`.
+`population.companion-copies` needs population declarations, so it is
+specified with [schema 2](rule-pack-v2.md#populationcompanion-copies-version-1).
+
 Module semantics and the findings contract are in
 [generic-audit.md](generic-audit.md).
 
@@ -128,7 +143,7 @@ exits 4 for a missing, unreadable, or rejected rule pack.
 | `out_of_range` | An integer or list length is outside its range. |
 | `too_many` | A list, or the document (over 1 MiB), exceeds its bound. |
 | `unsupported_format` | `format` is not `boris-content-audit-rule-pack`. |
-| `unsupported_schema_version` | `schema_version` is not the integer `1`. |
+| `unsupported_schema_version` | `schema_version` is not an integer this build reads (`1` or `2`). |
 | `unknown_module` | No native module has that name. |
 | `unsupported_module_version` | The pack pins a module version this build does not implement. |
 | `duplicate_entry` | A list repeats an entry. |
