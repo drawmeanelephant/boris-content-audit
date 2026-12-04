@@ -101,15 +101,15 @@ boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [o
 | `--policy=FILE` | Optional versioned JSON policy defining editorial expectations. |
 | `--previous-report=FILE` | Optional earlier schema-v1 `report.json` for delta comparison. |
 | `--collection=NAME` | Repeatable scope: records physically in the named collection, plus poetry mapped to selected source collections (see “Collection scoping” below). |
-| `--format=json\|markdown\|html\|all` | Report formats to emit (default `all`). |
-| `--quiet` | Suppress the summary line. |
+| `--format=json\|markdown\|md\|html\|all` | Report formats to emit (default `all`). Every `--flag=value` option also accepts `--flag value`. |
+| `-q`, `--quiet` | Suppress the summary line. |
 | `--fail-on=none\|structural\|policy` | Failure class that makes exit code 1 (default `structural`). |
 | `--revision=STRING` | Optional explicit source revision (never host-derived). |
 | `--textile` | Audit lowercase `.textile` pages instead of the default `.md`/`.mdx` family. Mutually exclusive with `--cooklang`. |
 | `--cooklang` | Audit lowercase `.cook` pages instead of the default `.md`/`.mdx` family. Mutually exclusive with `--textile`. |
-| `--version` | Print the audit implementation release id and exit 0. |
+| `-V`, `--version` | Print the audit implementation release id and exit 0. |
 | `--build-info` | Print one-line build-provenance JSON and exit 0. |
-| `--help` | Show help. |
+| `-h`, `--help` | Show help. |
 
 ### Exit codes
 
@@ -205,7 +205,7 @@ Field semantics:
 - `exact_mappings` — policy-supplied exact mapping table keyed by canonical
   IDs (poetry id → source id).
 
-`fixtures/policy.example.json` ships the example shape.
+`fixtures/policy.example.json` ships the example shape. Unknown top-level keys, unknown `placeholder` keys, and a non-boolean `case_sensitive` value are malformed (exit 4); misspelled policy keys are never silently ignored.
 
 ## Identity and mapping
 

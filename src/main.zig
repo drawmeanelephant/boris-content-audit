@@ -112,12 +112,19 @@ fn buildInfoJson(gpa: std.mem.Allocator) ![]u8 {
     return try buf.toOwnedSlice(gpa);
 }
 
-fn writeStdoutLine(io: std.Io, line: []const u8) void {
+fn writeStdoutAll(io: std.Io, text: []const u8) !void {
     var stdout_buffer: [512]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
-    stdout_writer.interface.writeAll(line) catch {};
-    stdout_writer.interface.writeAll("\n") catch {};
-    stdout_writer.interface.flush() catch {};
+    try stdout_writer.interface.writeAll(text);
+    try stdout_writer.interface.flush();
+}
+
+fn writeStdoutLine(io: std.Io, line: []const u8) !void {
+    var stdout_buffer: [512]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    try stdout_writer.interface.writeAll(line);
+    try stdout_writer.interface.writeAll("\n");
+    try stdout_writer.interface.flush();
 }
 
 fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
@@ -128,12 +135,18 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     };
 
     if (options.help) {
-        diag("{s}", .{cli.help_text});
+        writeStdoutAll(io, cli.help_text) catch {
+            diag("boris-content-audit: could not write help to stdout\n", .{});
+            return @backingInt(ExitCode.io_error);
+        };
         return @backingInt(ExitCode.success);
     }
 
     if (options.version) {
-        writeStdoutLine(io, cli.tool_id);
+        writeStdoutLine(io, cli.tool_id) catch {
+            diag("boris-content-audit: could not write version to stdout\n", .{});
+            return @backingInt(ExitCode.io_error);
+        };
         return @backingInt(ExitCode.success);
     }
 
@@ -142,7 +155,10 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
             diag("boris-content-audit: out of memory building build-info output\n", .{});
             return @backingInt(ExitCode.io_error);
         };
-        writeStdoutLine(io, line);
+        writeStdoutLine(io, line) catch {
+            diag("boris-content-audit: could not write build-info to stdout\n", .{});
+            return @backingInt(ExitCode.io_error);
+        };
         return @backingInt(ExitCode.success);
     }
 
@@ -329,6 +345,7 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     // Reproduction command.
     const repro = buildRepro(gpa, &options) catch |err| {
         diag("boris-content-audit: repro build failed: {s}\n", .{@errorName(err)});
+        output.cleanupPath(io, stage_path);
         return @backingInt(ExitCode.io_error);
     };
 
@@ -414,15 +431,21 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     if (!options.quiet) {
         // List only the report files actually emitted for the selected
         // format: a json-only run must not claim REPORT.md or site/.
-        const artifacts = buildSummaryList(gpa, final_path, options.format) catch {
-            diag("boris-content-audit: out of memory building summary\n", .{});
-            return @backingInt(ExitCode.io_error);
-        };
-        defer gpa.free(artifacts);
-        diag(
-            "boris-content-audit: wrote {s} · {d} source records, {d} poetry records, {d} exceptions, exit {d}\n",
-            .{ artifacts, findings.source_count, findings.poetry_count, findings.exceptions, @backingInt(exit_code) },
-        );
+        if (buildSummaryList(gpa, final_path, options.format)) |artifacts| {
+            defer gpa.free(artifacts);
+            diag(
+                "boris-content-audit: wrote {s} · {d} source records, {d} poetry records, {d} exceptions, exit {d}\n",
+                .{ artifacts, findings.source_count, findings.poetry_count, findings.exceptions, @backingInt(exit_code) },
+            );
+        } else |_| {
+            // The report has already been published successfully. A summary
+            // allocation failure must not rewrite that fact into an I/O
+            // failure after the output contract was satisfied.
+            diag(
+                "boris-content-audit: wrote {s} · {d} source records, {d} poetry records, {d} exceptions, exit {d}\n",
+                .{ final_path, findings.source_count, findings.poetry_count, findings.exceptions, @backingInt(exit_code) },
+            );
+        }
     }
     return @backingInt(exit_code);
 }
@@ -477,6 +500,7 @@ fn buildRepro(gpa: std.mem.Allocator, options: *const cli.Options) ![]u8 {
     try repro.appendSlice(gpa, " --content-root=");
     try appendShellQuotedDisplayValue(&repro, gpa, options.content_root);
     if (options.policy_path != null) try repro.appendSlice(gpa, " --policy=<policy-file>");
+    if (options.previous_report_path != null) try repro.appendSlice(gpa, " --previous-report=<previous-report>");
     try repro.appendSlice(gpa, " --out=<output-dir>");
     if (options.source_revision) |r| {
         try repro.appendSlice(gpa, " --revision=");
@@ -522,6 +546,7 @@ fn countFindings(audit: *const audit_mod.Audit, collections: []const []const u8)
         f.structural += 1;
     }
     var missing_pairs: usize = 0;
+    var empty_records: usize = 0;
     var placeholder_records: usize = 0;
     var orphan_records: usize = 0;
     for (audit.records) |*rec| {
@@ -538,13 +563,17 @@ fn countFindings(audit: *const audit_mod.Audit, collections: []const []const u8)
                 if (rec.alignment == .orphan) orphan_records += 1;
                 if (rec.excluded) continue; // excluded records are not policy findings
                 if (rec.verse) |v| {
-                    if (v.complete_count > 0 and v.substantive_count == 0) placeholder_records += 1;
+                    if (v.complete_count == 0 and v.malformed_count == 0) {
+                        empty_records += 1;
+                    } else if (v.complete_count > 0 and v.substantive_count == 0) {
+                        placeholder_records += 1;
+                    }
                 }
             },
             .other => {},
         }
     }
-    f.policy = missing_pairs + placeholder_records + orphan_records;
+    f.policy = missing_pairs + empty_records + placeholder_records + orphan_records;
     return f;
 }
 
@@ -1524,8 +1553,8 @@ test "schema v2 detects structured coverage change hidden by legacy encoding" {
     try std.testing.expectEqualStrings("missing", to_rows[0].object.get("state").?.string);
 
     const md_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out2}), a);
-    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "\\[{\"type\"\\:\"haiku\",\"state\"\\:\"missing\"},{\"type\"\\:\"limerick\",\"state\"\\:\"missing\"}\\]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "\\[{\"type\"\\:\"haiku\\:missing,limerick\",\"state\"\\:\"missing\"}\\]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "`[{\"type\":\"haiku\",\"state\":\"missing\"},{\"type\":\"limerick\",\"state\":\"missing\"}]`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "`[{\"type\":\"haiku:missing,limerick\",\"state\":\"missing\"}]`") != null);
 
     const html_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/changes.html", .{out2}), a);
     try std.testing.expect(std.mem.indexOf(u8, html_bytes, "[{&quot;type&quot;:&quot;haiku&quot;,&quot;state&quot;:&quot;missing&quot;},{&quot;type&quot;:&quot;limerick&quot;,&quot;state&quot;:&quot;missing&quot;}]") != null);
@@ -1687,8 +1716,8 @@ test "schema v2 duplicate delta rows carry source paths and directions" {
     try std.testing.expectEqualStrings("1", changes[1].object.get("to").?.string);
 
     const md_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out2}), a);
-    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "| verse_changed | haikus/H | haikus/a.md | 1 | 2 |") != null);
-    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "| verse_changed | haikus/H | haikus/b.md | 2 | 1 |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "| `verse_changed` | `haikus/H` | `haikus/a.md` | `1` | `2` |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_bytes, "| `verse_changed` | `haikus/H` | `haikus/b.md` | `2` | `1` |") != null);
 
     const html_bytes = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/site/changes.html", .{out2}), a);
     try std.testing.expect(std.mem.indexOf(u8, html_bytes, "<code>haikus/H</code></td><td><code>haikus/a.md</code></td><td>1</td><td>2</td>") != null);
@@ -4314,6 +4343,7 @@ test "reproduction command values survive as exactly one shell argument" {
     options.format = .json;
     options.fail_on = .policy;
     options.policy_path = "policy.json";
+    options.previous_report_path = "previous.json";
 
     const cmd = try buildRepro(a, &options);
     defer a.free(cmd);
@@ -4362,11 +4392,13 @@ test "reproduction command values survive as exactly one shell argument" {
     const args = try splitNulArgs(a, result.stdout);
     defer a.free(args);
 
-    // Exactly 13 arguments: program, --mode, --root, --content-root,
-    // --policy, --out, --revision, 4x --collection, --format, --fail-on.
+    // Exactly 14 arguments: program, --mode, --root, --content-root,
+    // --policy, --previous-report, --out, --revision, 4x --collection,
+    // --format, --fail-on.
     // A count check proves no word — placeholder or value — ever split into
     // two arguments.
-    try std.testing.expectEqual(@as(usize, 13), args.len);
+    try std.testing.expectEqual(@as(usize, 14), args.len);
+    try std.testing.expect(hasArg(args, "--previous-report=PREVIOUS_REPORT"));
 
     // Every caller-controlled option value must survive as exactly one shell
     // argument with its exact bytes.
@@ -4406,7 +4438,9 @@ fn shellSubPlaceholders(a: std.mem.Allocator, cmd: []const u8) ![]u8 {
     defer a.free(project_root_replaced);
     const policy_file_replaced = try replaceAll(a, project_root_replaced, "<policy-file>", "POLICY_FILE");
     defer a.free(policy_file_replaced);
-    return replaceAll(a, policy_file_replaced, "<output-dir>", "OUTPUT_DIR");
+    const previous_report_replaced = try replaceAll(a, policy_file_replaced, "<previous-report>", "PREVIOUS_REPORT");
+    defer a.free(previous_report_replaced);
+    return replaceAll(a, previous_report_replaced, "<output-dir>", "OUTPUT_DIR");
 }
 
 /// Split NUL-separated bytes into a slice of arguments (used only by tests).
@@ -4642,7 +4676,7 @@ test "unsupported-shape accounting is consistent across every report surface" {
     // Markdown report: type totals row shows one record, zero verse, one
     // malformed unit; exec summary agrees with report.json totals.
     const md = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/REPORT.md", .{out_dir}), a);
-    try std.testing.expect(std.mem.indexOf(u8, md, "| sonnet | 1 | 0 | 0 | 0 | 1 |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "| `sonnet` | 1 | 0 | 0 | 0 | 1 |") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "| Malformed records | 1 |") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "| Records discovered | 2 |") != null);
 

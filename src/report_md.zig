@@ -53,7 +53,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         try b.appendSlice(gpa, "- Collection filter (scoped): ");
         for (opts.collections, 0..) |c, i| {
             if (i > 0) try b.appendSlice(gpa, ", ");
-            try util.appendMarkdownIdentityEscaped(&b, gpa, c);
+            try util.appendMarkdownIdentityInlineCode(&b, gpa, c);
         }
         try b.appendSlice(gpa, "\n- **Scope:** every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections. Policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope. No global figure appears beside filtered rows.\n");
     } else {
@@ -103,9 +103,9 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
         if (!isSelected(opts, row.collection)) continue;
         const pct: f64 = if (row.expected > 0) @as(f64, @floatFromInt(row.substantive())) / @as(f64, @floatFromInt(row.expected)) * 100.0 else 0.0;
         try b.appendSlice(gpa, "| ");
-        try util.appendMarkdownIdentityEscaped(&b, gpa, row.collection);
+        try util.appendMarkdownIdentityInlineCode(&b, gpa, row.collection);
         try b.appendSlice(gpa, " | ");
-        try util.appendMarkdownIdentityEscaped(&b, gpa, row.type_name);
+        try util.appendMarkdownIdentityInlineCode(&b, gpa, row.type_name);
         try b.print(gpa, " | {d} | {d} | {d} | {d} | {d} | {d} | {d} | {d} | {d:.1}% |\n", .{
             row.expected,            row.missing,             row.present_empty,
             row.present_placeholder, row.present_substantive, row.ambiguous_mapping,
@@ -148,7 +148,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try b.appendSlice(gpa, "| Type | Records | Verse units | Placeholder units | Substantive units | Malformed units |\n|---|---:|---:|---:|---:|---:|\n");
     for (scoped_stats) |st| {
         try b.appendSlice(gpa, "| ");
-        try util.appendMarkdownIdentityEscaped(&b, gpa, st.type_name);
+        try util.appendMarkdownIdentityInlineCode(&b, gpa, st.type_name);
         try b.print(gpa, " | {d} | {d} | {d} | {d} | {d} |\n", .{ st.records, st.verse_units, st.placeholder_units, st.substantive_units, st.malformed_units });
     }
     try b.appendSlice(gpa, "\n");
@@ -159,7 +159,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     try b.appendSlice(gpa, "## 5. Density distribution\n\n");
     for (scoped_density) |td| {
         try b.appendSlice(gpa, "### ");
-        try util.appendMarkdownIdentityEscaped(&b, gpa, td.type_name);
+        try util.appendMarkdownIdentityInlineCode(&b, gpa, td.type_name);
         try b.appendSlice(gpa, "\n\n");
         if (audit.policy.density_bands.get(td.type_name)) |bands| {
             try b.appendSlice(gpa, "Policy exact-count bands: `");
@@ -183,7 +183,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
     for (scoped_density) |td| {
         if (td.lowest.len == 0) continue;
         try b.appendSlice(gpa, "### ");
-        try util.appendMarkdownIdentityEscaped(&b, gpa, td.type_name);
+        try util.appendMarkdownIdentityInlineCode(&b, gpa, td.type_name);
         try b.appendSlice(gpa, "\n\n");
         try b.print(gpa, "Lowest ({d} units): ", .{td.lowest_count});
         try appendIdList(&b, gpa, td.lowest);
@@ -205,7 +205,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             try b.appendSlice(gpa, "- ");
             try util.appendMarkdownIdentityInlineCode(&b, gpa, rec.id orelse rec.source_path);
             try b.appendSlice(gpa, " (");
-            try util.appendMarkdownIdentityEscaped(&b, gpa, rec.poetry_type.?);
+            try util.appendMarkdownIdentityInlineCode(&b, gpa, rec.poetry_type.?);
             try b.print(gpa, "): {d} placeholder unit(s)\n", .{v.complete_count});
         }
     }
@@ -223,7 +223,7 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
             try b.appendSlice(gpa, "- ");
             try util.appendMarkdownIdentityInlineCode(&b, gpa, rec.id orelse rec.source_path);
             try b.appendSlice(gpa, " (");
-            try util.appendMarkdownIdentityEscaped(&b, gpa, rec.poetry_type.?);
+            try util.appendMarkdownIdentityInlineCode(&b, gpa, rec.poetry_type.?);
             try b.appendSlice(gpa, ")\n");
         }
     }
@@ -321,15 +321,15 @@ pub fn emit(gpa: std.mem.Allocator, audit: *const audit_mod.Audit, opts: *const 
                 const from_text = if (c.coverage_from) |states| try audit_mod.coverageStatesJson(gpa, states) else c.from;
                 const to_text = if (c.coverage_to) |states| try audit_mod.coverageStatesJson(gpa, states) else c.to;
                 try b.appendSlice(gpa, "| ");
-                try util.appendMarkdownIdentityEscaped(&b, gpa, c.kind);
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, c.kind);
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownIdentityEscaped(&b, gpa, c.record_id orelse "(no canonical id)");
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, c.record_id orelse "(no canonical id)");
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownIdentityEscaped(&b, gpa, c.source_path orelse "");
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, c.source_path orelse "");
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownIdentityEscaped(&b, gpa, from_text);
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, from_text);
                 try b.appendSlice(gpa, " | ");
-                try util.appendMarkdownIdentityEscaped(&b, gpa, to_text);
+                try util.appendMarkdownIdentityInlineCode(&b, gpa, to_text);
                 try b.appendSlice(gpa, " |\n");
             }
             try b.appendSlice(gpa, "\n");

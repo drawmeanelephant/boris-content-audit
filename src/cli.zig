@@ -249,6 +249,7 @@ pub const help_text =
     \\  --content-root=RELATIVE_DIR   Content root relative to --root (default "content").
     \\  --textile                     Audit lowercase .textile pages instead of .md/.mdx.
     \\  --cooklang                    Audit lowercase .cook pages instead of .md/.mdx.
+    \\                                Mutually exclusive with --textile.
     \\  --out=DIR                     Output directory (required). Tool-owned, atomic,
     \\                                never inside the content root.
     \\  --policy=FILE                 Optional versioned JSON policy defining editorial
@@ -256,13 +257,13 @@ pub const help_text =
     \\                                signatures, density bands, exact mappings).
     \\  --previous-report=FILE        Optional earlier schema-v1 report.json for delta comparison.
     \\  --collection=NAME             Repeatable filter restricting coverage/records.
-    \\  --format=json|markdown|html|all  Report formats to emit (default all).
-    \\  --quiet                       Suppress the summary line.
+    \\  --format=json|markdown|md|html|all  Report formats to emit (default all).
+    \\  -q, --quiet                   Suppress the summary line.
     \\  --fail-on=none|structural|policy  Failure class that makes exit code 1
     \\                                (default structural).
     \\  --revision=STRING             Optional explicit source revision (never host-derived).
-    \\  --help                        Show this help.
-    \\  --version                     Print the audit-tool id and exit.
+    \\  -h, --help                    Show this help.
+    \\  -V, --version                 Print the audit-tool id and exit.
     \\  --build-info                  Print one JSON provenance line and exit.
     \\
     \\Exit codes:
