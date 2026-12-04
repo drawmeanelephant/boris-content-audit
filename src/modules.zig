@@ -396,9 +396,9 @@ const CharacterMatcher = struct {
     }
 };
 
-/// Per-10,000-byte rate, floored, so measurements stay integers.
-fn per10k(count: u64, bytes: u64) u64 {
-    return if (bytes == 0) 0 else count * 10_000 / bytes;
+/// Per-million-byte rate, floored, so measurements stay integers.
+fn perMillion(count: u64, bytes: u64) u64 {
+    return if (bytes == 0) 0 else count * 1_000_000 / bytes;
 }
 
 fn inventoryFinding(ctx: *const Context, kind: SubjectKind, subject: []const u8, t: *const Tally, scanned: []const CollectionStats) !Finding {
@@ -420,7 +420,7 @@ fn inventoryFinding(ctx: *const Context, kind: SubjectKind, subject: []const u8,
             .{ .name = "occurrences", .value = t.count },
             .{ .name = "records", .value = t.records },
             .{ .name = "inspected_bytes", .value = total_bytes },
-            .{ .name = "per_10k_bytes", .value = per10k(t.count, total_bytes) },
+            .{ .name = "per_million_bytes", .value = perMillion(t.count, total_bytes) },
         }),
         .by_collection = rows,
         .occurrences = t.occurrences.items,
@@ -611,7 +611,7 @@ test "punctuation inventory reports em dash distribution per collection" {
     try std.testing.expectEqual(@as(u64, 0), f[1].by_collection[1].occurrences);
     try std.testing.expectEqual(@as(u64, 19), f[1].by_collection[0].inspected_bytes);
     try std.testing.expectEqual(@as(u64, 21), f[1].by_collection[1].inspected_bytes);
-    try std.testing.expectEqual(@as(u64, 2 * 10_000 / (19 + 21)), f[1].measurements[3].value);
+    try std.testing.expectEqual(@as(u64, 2 * 1_000_000 / (19 + 21)), f[1].measurements[3].value);
 }
 
 test "occurrence lists are capped while counts stay exact" {

@@ -102,7 +102,8 @@ Only body blocks are inspected. Frontmatter is never an audit target in v1.
 | --- | --- | --- |
 | `characters` | required | 1–64 unique strings, each exactly one Unicode scalar value that is not an ASCII letter, digit, space, or control character. |
 
-Module semantics are documented with the findings contract.
+Module semantics and the findings contract are in
+[generic-audit.md](generic-audit.md).
 
 ## Errors
 

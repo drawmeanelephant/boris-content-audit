@@ -13,16 +13,17 @@ pub const tool_id = util.release_id;
 
 pub const Mode = enum {
     poetry,
+    /// Rule-pack driven generic source audit (`--rules`, findings.v1).
+    generic,
 
     pub fn parse(s: []const u8) ?Mode {
         if (util.eql(s, "poetry")) return .poetry;
+        if (util.eql(s, "generic")) return .generic;
         return null;
     }
 
     pub fn jsonName(self: Mode) []const u8 {
-        return switch (self) {
-            .poetry => "poetry",
-        };
+        return @tagName(self);
     }
 };
 
@@ -97,6 +98,12 @@ pub const Options = struct {
     fail_on: FailOn = .structural,
     source_revision: ?[]const u8 = null,
     page_family: identity.PageFamily = .markdown,
+    /// Generic mode only: the JSON rule pack.
+    rules_path: ?[]const u8 = null,
+    /// Whether --format / --fail-on were given explicitly (poetry-only
+    /// flags are refused in generic mode even when they name a default).
+    format_explicit: bool = false,
+    fail_on_explicit: bool = false,
 };
 
 pub const ParseError = error{
@@ -104,6 +111,10 @@ pub const ParseError = error{
     MissingValue,
     InvalidValue,
     UnknownMode,
+    /// A flag that the selected mode does not support.
+    FlagNotInMode,
+    /// --mode=generic without --rules.
+    MissingRules,
     OutOfMemory,
 };
 
@@ -195,17 +206,29 @@ pub fn parseOptions(gpa: std.mem.Allocator, args: []const []const u8) ParseError
         } else if (std.mem.startsWith(u8, arg, "--format=")) {
             const value = arg["--format=".len..];
             options.format = Format.parse(value) orelse return error.InvalidValue;
+            options.format_explicit = true;
         } else if (util.eql(arg, "--format")) {
             index += 1;
             if (index >= args.len or args[index].len == 0) return error.MissingValue;
             options.format = Format.parse(args[index]) orelse return error.InvalidValue;
+            options.format_explicit = true;
         } else if (std.mem.startsWith(u8, arg, "--fail-on=")) {
             const value = arg["--fail-on=".len..];
             options.fail_on = FailOn.parse(value) orelse return error.InvalidValue;
+            options.fail_on_explicit = true;
         } else if (util.eql(arg, "--fail-on")) {
             index += 1;
             if (index >= args.len or args[index].len == 0) return error.MissingValue;
             options.fail_on = FailOn.parse(args[index]) orelse return error.InvalidValue;
+            options.fail_on_explicit = true;
+        } else if (std.mem.startsWith(u8, arg, "--rules=")) {
+            const value = arg["--rules=".len..];
+            if (value.len == 0) return error.MissingValue;
+            options.rules_path = value;
+        } else if (util.eql(arg, "--rules")) {
+            index += 1;
+            if (index >= args.len or args[index].len == 0) return error.MissingValue;
+            options.rules_path = args[index];
         } else if (std.mem.startsWith(u8, arg, "--revision=")) {
             const value = arg["--revision=".len..];
             if (value.len == 0) return error.MissingValue;
@@ -218,6 +241,7 @@ pub fn parseOptions(gpa: std.mem.Allocator, args: []const []const u8) ParseError
             return error.UnknownFlag;
         }
     }
+    if (!options.help and !options.version and !options.build_info) try checkModeFlags(&options);
     // Canonicalize the collection filter: deduplicate and sort by unsigned
     // byte order so reversed argument order produces byte-identical reports
     // and filter identity is independent of argument order everywhere the
@@ -237,14 +261,32 @@ pub fn parseOptions(gpa: std.mem.Allocator, args: []const []const u8) ParseError
     return options;
 }
 
+/// Each mode accepts only its own flags, so a generic run can never be
+/// mistaken for a poetry run with ignored arguments (or the reverse).
+fn checkModeFlags(options: *const Options) ParseError!void {
+    switch (options.mode) {
+        .poetry => if (options.rules_path != null) return error.FlagNotInMode,
+        .generic => {
+            if (options.policy_path != null or options.previous_report_path != null or options.collections.len > 0 or
+                options.format_explicit or options.fail_on_explicit or options.page_family != .markdown) return error.FlagNotInMode;
+            if (options.rules_path == null) return error.MissingRules;
+        },
+    }
+}
+
 pub const help_text =
     \\boris-content-audit — standalone deterministic source-content audit tool.
     \\
     \\Usage:
     \\  boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [options]
+    \\  boris-content-audit --mode=generic --rules=FILE --root=DIR --content-root=content --out=DIR
     \\
     \\Flags:
-    \\  --mode=poetry                 Audit mode (registry; poetry is the initial mode).
+    \\  --mode=poetry|generic         Audit mode (default poetry). generic runs a JSON rule
+    \\                                pack and writes findings.v1.json; it accepts only
+    \\                                --rules, --root, --content-root, --out, --revision,
+    \\                                and --quiet.
+    \\  --rules=FILE                  Rule pack (generic mode only, required there).
     \\  --root=DIR                    Project root (default "."). Never mutated.
     \\  --content-root=RELATIVE_DIR   Content root relative to --root (default "content").
     \\  --textile                     Audit lowercase .textile pages instead of .md/.mdx.
@@ -277,7 +319,7 @@ pub const help_text =
     \\  1  findings selected by --fail-on were present
     \\  2  usage error
     \\  3  I/O or output-ownership error
-    \\  4  missing/unreadable or malformed policy/previous-report input
+    \\  4  missing/unreadable or malformed policy/previous-report/rule-pack input
     \\     (malformed source files are findings and can trigger exit 1)
     \\
     \\Examples:

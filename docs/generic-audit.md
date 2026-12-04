@@ -1,7 +1,7 @@
 # Generic source audit
 
-The generic audit runs the native modules that a
-[rule pack](rule-pack-v1.md) selects over every inspectable source. Sources
+The generic audit (`--mode=generic --rules=FILE`) runs the native modules
+that a [rule pack](rule-pack-v1.md) selects over every inspectable source. Sources
 are read through the [source catalog and Markdown inspection](source-inspection.md).
 The audit is deterministic, read-only, offline, and bounded.
 
@@ -87,11 +87,83 @@ blocks. It emits one finding for every configured character, including
 characters with zero occurrences, in code-point order.
 
 Both inventories report the measurements `occurrences`, `records`,
-`inspected_bytes` (the total length of in-scope blocks), and `per_10k_bytes`
-(`occurrences × 10000 / inspected_bytes`, floored). They also report a
+`inspected_bytes` (the total length of in-scope blocks), and `per_million_bytes`
+(`occurrences × 1000000 / inspected_bytes`, floored). They also report a
 per-collection distribution with one row for every in-scope collection, even
 a collection with no occurrences. Each row has `occurrences`, `records`,
-`inspected_bytes`, and `per_10k_bytes`.
+`inspected_bytes`, and `per_million_bytes`.
+
+## `findings.v1.json`
+
+The output directory holds exactly the ownership marker and
+`findings.v1.json`. The document depends only on the rule pack, the audited
+paths and bytes, the explicit `--content-root` and `--revision` values, and
+the tool release. It contains no timestamps, host paths, or environment
+values, so repeat runs over unchanged input are byte-identical. Keys appear in
+the order shown below. Every number is an integer.
+
+```json
+{
+  "format": "boris-content-audit-findings",
+  "schema_version": 1,
+  "tool": {"release_id": "boris-content-audit/0.2.0", "version": "0.2.0"},
+  "invocation": "boris-content-audit --mode=generic --root=<project-root> --content-root=content --rules=<rule-pack> --out=<output-dir>",
+  "source": { "content_root": "content", "page_family": "markdown", "revision": null },
+  "rule_pack": { "pack_id": "…", "pack_version": "…", "schema_version": 1, "digest": "sha256:…" },
+  "inputs": {
+    "discovered": 11, "audited": 11, "inspected": 10,
+    "discovery_truncated": false, "corpus_truncated": false,
+    "corpus_digest": "sha256:…",
+    "not_inspected_count": 1,
+    "not_inspected": [{"path": "lorelog/bad-utf8.md", "status": "malformed", "reason": "invalid_utf8"}],
+    "skipped_entry_count": 0, "skipped_entries": [],
+    "inspection_issue_count": 1,
+    "inspection_issues": [{"path": "lorelog/llg-0002.md", "issues": ["unclosed_fence"]}]
+  },
+  "indexes": ["blocks", "content_mask", "passages", "sentences"],
+  "bounds": { "max_occurrences_per_finding": 500, "…": "…" },
+  "rules": [ { "id": "…", "module": "…", "module_version": 1, "instance_digest": "sha256:…",
+               "severity": "warning", "blocking_intent": true,
+               "finding_count": 2, "candidate_count": 2, "findings_truncated": false } ],
+  "summary": { "findings": 11, "blocking_intent_findings": 2, "truncated_rules": 0 },
+  "findings": [ {
+    "finding_id": "sha256:…",
+    "rule_id": "aphorism-generic-endings",
+    "module": "text.repeated-sentences", "module_version": 1,
+    "rule_instance_digest": "sha256:…",
+    "severity": "warning", "blocking_intent": true,
+    "subject": {"kind": "sentence", "text": "The system kept the ritual and misplaced the function."},
+    "measurements": {"occurrences": 3, "records": 3, "collections": 1, "words": 9, "bytes": 54},
+    "occurrence_count": 3, "occurrences_listed": 3,
+    "occurrences": [
+      {"path": "aphorisms/aph-001.md", "record_id": "aphorisms/APH-0001", "collection": "aphorisms",
+       "block": "paragraph", "section": ["Blamey McTypoface Aphorisms"],
+       "byte_start": 212, "byte_end": 270, "line_start": 10, "line_end": 10, "column": 87}
+    ]
+  } ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `invocation` | A reproduction command with placeholders for host paths, quoted the same way as the poetry `REPORT.md` command. |
+| `inputs.audited` | Catalog entries: the discovered pages up to the 50,000-file prefix. |
+| `inputs.corpus_digest` | SHA-256 over each audited entry's path, status, and content SHA-256, in path order. It identifies the inputs that produced the findings. |
+| `inputs.not_inspected` | Entries that are not `inspectable`, with their status and poetry malformed reason. At most 1,000 are listed; the count is exact. |
+| `inputs.skipped_entries` | Symlinks and non-regular files that discovery refused. |
+| `inputs.inspection_issues` | Inspected sources with an inspection issue (`unclosed_fence`, `unclosed_comment`, `block_limit`, `section_limit`). |
+| `indexes` | The indexes the planner built, in build order. |
+| `rules[].candidate_count` | Findings that met the rule's thresholds before the per-rule cap. `findings_truncated` is true when the cap removed some. |
+| `finding_id` | SHA-256 over `rule_instance_digest`, the subject kind, and the subject text. It is stable when the rule is renamed or its severity or blocking intent changes, and when unrelated sources change. |
+| `blocking_intent` | The rule's `blocking` flag. It is data for consumers. The engine exit status ignores it. |
+| `subject` | `passage`, `sentence`, `literal`, or `character`, with the normalized text that the finding groups or counts. |
+| `measurements` | Module-specific integers in a fixed order (see [Modules](#modules)). |
+| `distribution` | Inventory modules only: one row per in-scope collection, sorted by name. Each row has `collection`, `occurrences`, `records`, `inspected_bytes`, and `per_million_bytes`. |
+| `occurrences[]` | Exact locations in the original file: content-root-relative `path`, `record_id` (explicit or path-derived id, or `null`), `collection`, the block kind, the heading `section` path, the byte span `[byte_start, byte_end)`, the 1-based inclusive line range, and the 1-based byte `column` of `byte_start`. |
+| `occurrences_listed` | The number of listed occurrences. It is less than `occurrence_count` only when the 500-location cap applies. |
+
+Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
+control bytes are escaped, and invalid bytes in paths use surrogate escapes.
 
 ## Bounds
 
