@@ -480,7 +480,7 @@ pub const RunOptions = struct {
     quiet: bool = false,
 };
 
-const PageBytes = struct { bytes: []u8, oversized: bool };
+pub const PageBytes = struct { bytes: []u8, oversized: bool };
 
 /// Read a source file with a bounded `max_source_bytes + 1` allocation: an
 /// arbitrarily large file is never loaded into memory before it is classified
@@ -510,13 +510,13 @@ fn readFileBounded(
 /// opened component by component without following symlinks, so a directory
 /// swapped for a symlink after discovery cannot redirect a read; the sorted
 /// page order lets one directory descriptor serve all of its pages.
-const PageReader = struct {
+pub const PageReader = struct {
     root: std.Io.Dir,
     content_root: []const u8,
     parent: ?std.Io.Dir = null,
     parent_rel: []const u8 = "",
 
-    fn read(self: *PageReader, io: std.Io, gpa: std.mem.Allocator, rel: []const u8) !PageBytes {
+    pub fn read(self: *PageReader, io: std.Io, gpa: std.mem.Allocator, rel: []const u8) !PageBytes {
         const dir_rel = std.fs.path.dirname(rel) orelse "";
         if (self.parent == null or !util.eql(self.parent_rel, dir_rel)) {
             self.close(io);
@@ -527,13 +527,13 @@ const PageReader = struct {
         return readFileBounded(io, self.parent.?, std.fs.path.basename(rel), gpa);
     }
 
-    fn close(self: *PageReader, io: std.Io) void {
+    pub fn close(self: *PageReader, io: std.Io) void {
         if (self.parent) |dir| dir.close(io);
         self.parent = null;
     }
 };
 
-fn collectionOfPath(rel: []const u8) []const u8 {
+pub fn collectionOfPath(rel: []const u8) []const u8 {
     if (std.mem.indexOfScalar(u8, rel, '/')) |slash| return rel[0..slash];
     return "";
 }
@@ -730,23 +730,27 @@ fn appendRecord(
             }
         },
         .err => |issue| {
-            if (rec.malformed_reason == null) {
-                rec.malformed_reason = switch (issue) {
-                    .invalid_utf8 => .invalid_utf8,
-                    .bom_rejected => .bom_rejected,
-                    .oversized => .oversized,
-                    .frontmatter_too_large => .oversized,
-                    .unclosed_frontmatter => .unclosed_frontmatter,
-                    .malformed_field => .malformed_field,
-                    .duplicate_key => .duplicate_key,
-                    .invalid_status => .invalid_status,
-                    .too_many_fields, .too_many_tags, .tag_too_long, .summary_too_long, .invalid_entity_id, .unsupported_form => .malformed_field,
-                };
-            }
+            if (rec.malformed_reason == null) rec.malformed_reason = malformedReasonOf(issue);
         },
     }
 
     try records.append(gpa, rec);
+}
+
+/// The record-level classification of a frontmatter rejection. Shared with
+/// the generic source catalog so both audits classify sources identically.
+pub fn malformedReasonOf(issue: frontmatter.ParseIssue) MalformedReason {
+    return switch (issue) {
+        .invalid_utf8 => .invalid_utf8,
+        .bom_rejected => .bom_rejected,
+        .oversized => .oversized,
+        .frontmatter_too_large => .oversized,
+        .unclosed_frontmatter => .unclosed_frontmatter,
+        .malformed_field => .malformed_field,
+        .duplicate_key => .duplicate_key,
+        .invalid_status => .invalid_status,
+        .too_many_fields, .too_many_tags, .tag_too_long, .summary_too_long, .invalid_entity_id, .unsupported_form => .malformed_field,
+    };
 }
 
 fn dupeParticipants(gpa: std.mem.Allocator, entries: []const ExceptionParticipant) ![]const ExceptionParticipant {

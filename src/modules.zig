@@ -1,0 +1,648 @@
+//! Native generic audit modules and the in-memory finding model.
+//!
+//! Every module reads only shared indexes (see `indexes.zig`) and its rule's
+//! closed parameters, and produces findings in a deterministic order:
+//! grouping uses hash maps, but nothing is ever emitted in map order.
+//! Occurrences are always in (source path, byte offset) order, because
+//! catalog entries are path-sorted and each source is scanned front to back.
+
+const std = @import("std");
+const util = @import("util.zig");
+const catalog = @import("catalog.zig");
+const inspect = @import("inspect.zig");
+const indexes = @import("indexes.zig");
+const rulepack = @import("rulepack.zig");
+
+/// Occurrence locations kept per finding. Counts stay exact; the kept list
+/// is the first `max_occurrences_per_finding` in path/offset order.
+pub const max_occurrences_per_finding: usize = 500;
+/// Findings kept per rule, after the module's deterministic ordering.
+pub const max_findings_per_rule: usize = 5_000;
+
+pub const Occurrence = struct {
+    /// Index into `catalog.entries`.
+    source: u32,
+    /// Index into that source's inspection blocks.
+    block: u32,
+    /// Absolute byte span `[start, end)` in the original file.
+    start: u32,
+    end: u32,
+    line_start: u32,
+    line_end: u32,
+    /// 1-based byte column of `start` within its line.
+    column: u32,
+};
+
+pub const SubjectKind = enum { passage, sentence, literal, character };
+
+pub const Measurement = struct { name: []const u8, value: u64 };
+
+pub const CollectionStats = struct {
+    collection: []const u8,
+    occurrences: u64 = 0,
+    records: u64 = 0,
+    /// Bytes of in-scope blocks in this collection: the rate denominator.
+    inspected_bytes: u64 = 0,
+};
+
+/// Per-collection aggregation. Top-level pages (collection "") interleave
+/// with other collections in path order, so rows are keyed, not contiguous.
+const CollectionTable = struct {
+    index: std.StringHashMapUnmanaged(usize) = .empty,
+    rows: std.ArrayList(CollectionStats) = .empty,
+
+    fn get(self: *CollectionTable, gpa: std.mem.Allocator, name: []const u8) !*CollectionStats {
+        const gop = try self.index.getOrPut(gpa, name);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = self.rows.items.len;
+            try self.rows.append(gpa, .{ .collection = name });
+        }
+        return &self.rows.items[gop.value_ptr.*];
+    }
+
+    fn find(self: *const CollectionTable, name: []const u8) ?CollectionStats {
+        return if (self.index.get(name)) |i| self.rows.items[i] else null;
+    }
+
+    /// Rows sorted by collection name (bytes).
+    fn sorted(self: *const CollectionTable, gpa: std.mem.Allocator) ![]CollectionStats {
+        const out = try gpa.dupe(CollectionStats, self.rows.items);
+        std.mem.sort(CollectionStats, out, {}, struct {
+            fn less(_: void, a: CollectionStats, b: CollectionStats) bool {
+                return std.mem.order(u8, a.collection, b.collection) == .lt;
+            }
+        }.less);
+        return out;
+    }
+};
+
+pub const Finding = struct {
+    subject_kind: SubjectKind,
+    /// The repeated text (normalized key), literal, or character.
+    subject: []const u8,
+    occurrence_count: u64,
+    record_count: u64,
+    measurements: []const Measurement,
+    by_collection: []const CollectionStats = &.{},
+    occurrences: []const Occurrence,
+};
+
+pub const RuleResult = struct {
+    findings: []const Finding,
+    /// Findings that met the thresholds before `max_findings_per_rule`.
+    candidates: u64,
+};
+
+/// Read-only inputs every module receives.
+pub const Context = struct {
+    gpa: std.mem.Allocator,
+    cat: *const catalog.Catalog,
+    idx: *const indexes.Indexes,
+
+    fn inScope(self: *const Context, scope: *const rulepack.Scope, source: usize, block: u32) bool {
+        const insp = self.idx.sources[source].inspection orelse return false;
+        return scope.blocks.contains(insp.blocks[block].kind) and scope.includesCollection(self.cat.entries[source].collection);
+    }
+};
+
+pub fn runRule(ctx: *const Context, rule: *const rulepack.Rule) !RuleResult {
+    return switch (rule.params) {
+        .exact_duplicate_passages => |p| exactDuplicatePassages(ctx, &rule.scope, p),
+        .repeated_sentences => |p| repeatedSentences(ctx, &rule.scope, p),
+        .literal_inventory => |p| literalInventory(ctx, &rule.scope, p),
+        .punctuation_inventory => |p| punctuationInventory(ctx, &rule.scope, p),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Repetition groups (passages and sentences)
+// ---------------------------------------------------------------------------
+
+const Group = struct {
+    key: []const u8,
+    occurrences: std.ArrayList(Occurrence) = .empty,
+    records: u64 = 0,
+    collections: u64 = 0,
+    last_source: u32 = std.math.maxInt(u32),
+    /// Words (sentences) or lines (passages) of the first occurrence.
+    size: u32 = 0,
+};
+
+const Groups = struct {
+    map: std.StringHashMapUnmanaged(usize) = .empty,
+    list: std.ArrayList(Group) = .empty,
+
+    fn add(self: *Groups, ctx: *const Context, key: []const u8, size: u32, occ: Occurrence) !void {
+        const gpa = ctx.gpa;
+        const gop = try self.map.getOrPut(gpa, key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = self.list.items.len;
+            try self.list.append(gpa, .{ .key = key, .size = size });
+        }
+        const g = &self.list.items[gop.value_ptr.*];
+        if (g.last_source != occ.source) {
+            g.records += 1;
+            g.last_source = occ.source;
+        }
+        try g.occurrences.append(gpa, occ);
+    }
+
+    fn distinctCollections(ctx: *const Context, occs: []const Occurrence) !u64 {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(ctx.gpa);
+        for (occs) |o| try seen.put(ctx.gpa, ctx.cat.entries[o.source].collection, {});
+        return seen.count();
+    }
+
+    /// Keep groups meeting the thresholds, ordered by records desc,
+    /// occurrences desc, then key bytes asc.
+    fn finish(self: *Groups, ctx: *const Context, kind: SubjectKind, size_name: []const u8, min_occurrences: u64, min_records: u64) !RuleResult {
+        var kept: std.ArrayList(*Group) = .empty;
+        for (self.list.items) |*g| {
+            if (g.occurrences.items.len >= min_occurrences and g.records >= min_records) try kept.append(ctx.gpa, g);
+        }
+        std.mem.sort(*Group, kept.items, {}, struct {
+            fn less(_: void, a: *Group, b: *Group) bool {
+                if (a.records != b.records) return a.records > b.records;
+                if (a.occurrences.items.len != b.occurrences.items.len) return a.occurrences.items.len > b.occurrences.items.len;
+                return std.mem.order(u8, a.key, b.key) == .lt;
+            }
+        }.less);
+        const n = @min(kept.items.len, max_findings_per_rule);
+        const findings = try ctx.gpa.alloc(Finding, n);
+        for (kept.items[0..n], findings) |g, *f| {
+            const occs = g.occurrences.items;
+            const measurements = try ctx.gpa.dupe(Measurement, &.{
+                .{ .name = "occurrences", .value = occs.len },
+                .{ .name = "records", .value = g.records },
+                .{ .name = "collections", .value = try distinctCollections(ctx, occs) },
+                .{ .name = size_name, .value = g.size },
+                .{ .name = "bytes", .value = g.key.len },
+            });
+            f.* = .{
+                .subject_kind = kind,
+                .subject = g.key,
+                .occurrence_count = occs.len,
+                .record_count = g.records,
+                .measurements = measurements,
+                .occurrences = occs[0..@min(occs.len, max_occurrences_per_finding)],
+            };
+        }
+        return .{ .findings = findings, .candidates = kept.items.len };
+    }
+};
+
+fn exactDuplicatePassages(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.ExactDuplicatePassages) !RuleResult {
+    var groups: Groups = .{};
+    for (ctx.idx.sources, 0..) |src, si| {
+        const insp = src.inspection orelse continue;
+        for (src.passages) |passage| {
+            if (passage.line_count < p.min_lines or !ctx.inScope(scope, si, passage.block)) continue;
+            const span = insp.blocks[passage.block].span;
+            try groups.add(ctx, passage.key, passage.line_count, .{
+                .source = @intCast(si),
+                .block = passage.block,
+                .start = span.start,
+                .end = span.end,
+                .line_start = span.line_start,
+                .line_end = span.line_end,
+                .column = columnOf(ctx.cat.entries[si].bytes, span.start),
+            });
+        }
+    }
+    return groups.finish(ctx, .passage, "lines", 2, p.min_records);
+}
+
+fn columnOf(bytes: []const u8, offset: u32) u32 {
+    const line_start = if (std.mem.lastIndexOfScalar(u8, bytes[0..offset], '\n')) |nl| nl + 1 else 0;
+    return @intCast(offset - line_start + 1);
+}
+
+/// Apply a rule's normalization to an indexed sentence key: drop emphasis
+/// markers (`*`, `_`) and re-collapse spaces, and/or fold ASCII case.
+fn normalizeSentence(gpa: std.mem.Allocator, key: []const u8, p: rulepack.RepeatedSentences) ![]const u8 {
+    const strip = p.ignore_emphasis and (std.mem.indexOfAny(u8, key, "*_") != null);
+    if (!strip and p.case_sensitive) return key;
+    var out: std.ArrayList(u8) = try .initCapacity(gpa, key.len);
+    for (key) |c| {
+        if (strip and (c == '*' or c == '_')) continue;
+        if (c == ' ' and (out.items.len == 0 or out.items[out.items.len - 1] == ' ')) continue;
+        out.appendAssumeCapacity(if (p.case_sensitive) c else std.ascii.toLower(c));
+    }
+    if (out.items.len > 0 and out.items[out.items.len - 1] == ' ') out.items.len -= 1;
+    return out.toOwnedSlice(gpa);
+}
+
+fn repeatedSentences(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.RepeatedSentences) !RuleResult {
+    var groups: Groups = .{};
+    for (ctx.idx.sources, 0..) |src, si| {
+        for (src.sentences) |s| {
+            if (s.words < p.min_words or (p.position == .block_final and !s.block_final) or !ctx.inScope(scope, si, s.block)) continue;
+            const key = try normalizeSentence(ctx.gpa, s.key, p);
+            if (key.len == 0) continue;
+            try groups.add(ctx, key, s.words, .{
+                .source = @intCast(si),
+                .block = s.block,
+                .start = s.start,
+                .end = s.end,
+                .line_start = s.line_start,
+                .line_end = s.line_end,
+                .column = s.column,
+            });
+        }
+    }
+    return groups.finish(ctx, .sentence, "words", p.min_occurrences, p.min_records);
+}
+
+// ---------------------------------------------------------------------------
+// Inventories (literals and punctuation)
+// ---------------------------------------------------------------------------
+
+/// Word characters for whole-word matching: ASCII letters, digits, `_`, and
+/// non-ASCII scalars outside the Latin-1 punctuation, general punctuation
+/// through miscellaneous symbols, CJK punctuation, and fullwidth ASCII
+/// punctuation ranges. So `contained—nothing` has a word boundary at the
+/// em dash.
+fn isWordScalar(cp: u21) bool {
+    if (cp < 0x80) return std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_';
+    return !((cp >= 0x80 and cp <= 0xBF) or (cp >= 0x2000 and cp <= 0x2BFF) or (cp >= 0x3000 and cp <= 0x303F) or (cp >= 0xFE30 and cp <= 0xFE4F) or (cp >= 0xFF00 and cp <= 0xFF0F));
+}
+
+fn scalarAt(s: []const u8, i: usize) u21 {
+    const len = std.unicode.utf8ByteSequenceLength(s[i]) catch return s[i];
+    if (i + len > s.len) return s[i];
+    return std.unicode.utf8Decode(s[i .. i + len]) catch s[i];
+}
+
+fn wordBefore(s: []const u8, lo: usize, i: usize) bool {
+    if (i <= lo) return false;
+    var j = i - 1;
+    while (j > lo and (s[j] & 0xC0) == 0x80 and i - j < 4) j -= 1;
+    return isWordScalar(scalarAt(s, j));
+}
+
+fn wordAt(s: []const u8, i: usize, hi: usize) bool {
+    return i < hi and isWordScalar(scalarAt(s, i));
+}
+
+const Tally = struct {
+    occurrences: std.ArrayList(Occurrence) = .empty,
+    count: u64 = 0,
+    records: u64 = 0,
+    last_source: u32 = std.math.maxInt(u32),
+    by_collection: CollectionTable = .{},
+
+    fn record(self: *Tally, gpa: std.mem.Allocator, collection: []const u8, occ: Occurrence) !void {
+        self.count += 1;
+        if (self.occurrences.items.len < max_occurrences_per_finding) try self.occurrences.append(gpa, occ);
+        const new_source = self.last_source != occ.source;
+        if (new_source) {
+            self.records += 1;
+            self.last_source = occ.source;
+        }
+        const c = try self.by_collection.get(gpa, collection);
+        c.occurrences += 1;
+        if (new_source) c.records += 1;
+    }
+};
+
+/// Scan every in-scope block of the content mask. At each byte, only the
+/// needles the matcher dispatches on that byte are tried. Lines and columns
+/// are tracked incrementally, and in-scope bytes are summed per collection.
+fn scanMask(ctx: *const Context, scope: *const rulepack.Scope, matcher: anytype, tallies: []Tally, scanned: *CollectionTable) !void {
+    for (ctx.idx.sources, 0..) |src, si| {
+        const insp = src.inspection orelse continue;
+        const collection = ctx.cat.entries[si].collection;
+        for (insp.blocks, 0..) |blk, bi| {
+            if (!ctx.inScope(scope, si, @intCast(bi))) continue;
+            (try scanned.get(ctx.gpa, collection)).inspected_bytes += blk.span.end - blk.span.start;
+            var line = blk.span.line_start;
+            var line_start: usize = blk.span.start;
+            var i: usize = blk.span.start;
+            while (i < blk.span.end) : (i += 1) {
+                const c = src.mask[i];
+                if (c == '\n') {
+                    line += 1;
+                    line_start = i + 1;
+                    continue;
+                }
+                for (matcher.candidates(c)) |ni| {
+                    const len = matcher.matchLen(src.mask, ni, i, blk.span.start, blk.span.end) orelse continue;
+                    try tallies[ni].record(ctx.gpa, collection, .{
+                        .source = @intCast(si),
+                        .block = @intCast(bi),
+                        .start = @intCast(i),
+                        .end = @intCast(i + len),
+                        .line_start = line,
+                        .line_end = line,
+                        .column = @intCast(i - line_start + 1),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// First-byte dispatch table: needle indexes whose first (case-folded) byte
+/// is the key, so each mask byte is compared only with plausible needles.
+const Dispatch = struct {
+    table: [256][]const u16,
+
+    fn init(gpa: std.mem.Allocator, needles: []const []const u8, fold: bool) !Dispatch {
+        var lists: [256]std.ArrayList(u16) = @splat(.empty);
+        for (needles, 0..) |n, i| {
+            const b = if (fold) std.ascii.toLower(n[0]) else n[0];
+            try lists[b].append(gpa, @intCast(i));
+            if (fold and std.ascii.toUpper(n[0]) != b) try lists[std.ascii.toUpper(n[0])].append(gpa, @intCast(i));
+        }
+        var d: Dispatch = undefined;
+        for (&d.table, &lists) |*t, *l| t.* = try l.toOwnedSlice(gpa);
+        return d;
+    }
+};
+
+const LiteralMatcher = struct {
+    dispatch: Dispatch,
+    literals: []const []const u8,
+    p: rulepack.LiteralInventory,
+
+    fn candidates(self: *const LiteralMatcher, c: u8) []const u16 {
+        return self.dispatch.table[c];
+    }
+
+    fn matchLen(self: *const LiteralMatcher, mask: []const u8, ni: u16, i: usize, lo: usize, hi: usize) ?usize {
+        const lit = self.literals[ni];
+        if (i + lit.len > hi) return null;
+        const window = mask[i .. i + lit.len];
+        if (!(if (self.p.case_sensitive) util.eql(window, lit) else std.ascii.eqlIgnoreCase(window, lit))) return null;
+        if (self.p.whole_word and (wordBefore(mask, lo, i) or wordAt(mask, i + lit.len, hi))) return null;
+        return lit.len;
+    }
+};
+
+const CharacterMatcher = struct {
+    dispatch: Dispatch,
+    characters: []const []const u8,
+
+    fn candidates(self: *const CharacterMatcher, c: u8) []const u16 {
+        return self.dispatch.table[c];
+    }
+
+    fn matchLen(self: *const CharacterMatcher, mask: []const u8, ni: u16, i: usize, lo: usize, hi: usize) ?usize {
+        _ = lo;
+        const ch = self.characters[ni];
+        if (i + ch.len > hi or !util.eql(mask[i .. i + ch.len], ch)) return null;
+        return ch.len;
+    }
+};
+
+/// Per-million-byte rate, floored, so measurements stay integers.
+fn perMillion(count: u64, bytes: u64) u64 {
+    return if (bytes == 0) 0 else count * 1_000_000 / bytes;
+}
+
+fn inventoryFinding(ctx: *const Context, kind: SubjectKind, subject: []const u8, t: *const Tally, scanned: []const CollectionStats) !Finding {
+    var total_bytes: u64 = 0;
+    for (scanned) |b| total_bytes += b.inspected_bytes;
+    // One row per in-scope collection, including collections with zero
+    // occurrences, so distributions compare like with like.
+    const rows = try ctx.gpa.alloc(CollectionStats, scanned.len);
+    for (scanned, rows) |b, *row| {
+        const hit = t.by_collection.find(b.collection) orelse CollectionStats{ .collection = b.collection };
+        row.* = .{ .collection = b.collection, .inspected_bytes = b.inspected_bytes, .occurrences = hit.occurrences, .records = hit.records };
+    }
+    return .{
+        .subject_kind = kind,
+        .subject = subject,
+        .occurrence_count = t.count,
+        .record_count = t.records,
+        .measurements = try ctx.gpa.dupe(Measurement, &.{
+            .{ .name = "occurrences", .value = t.count },
+            .{ .name = "records", .value = t.records },
+            .{ .name = "inspected_bytes", .value = total_bytes },
+            .{ .name = "per_million_bytes", .value = perMillion(t.count, total_bytes) },
+        }),
+        .by_collection = rows,
+        .occurrences = t.occurrences.items,
+    };
+}
+
+fn literalInventory(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.LiteralInventory) !RuleResult {
+    const matcher: LiteralMatcher = .{ .dispatch = try .init(ctx.gpa, p.literals, !p.case_sensitive), .literals = p.literals, .p = p };
+    const tallies = try ctx.gpa.alloc(Tally, p.literals.len);
+    @memset(tallies, .{});
+    var scanned: CollectionTable = .{};
+    try scanMask(ctx, scope, &matcher, tallies, &scanned);
+    const rows = try scanned.sorted(ctx.gpa);
+    var findings: std.ArrayList(Finding) = .empty;
+    for (p.literals, tallies) |lit, *t| {
+        if (t.count >= p.min_occurrences) try findings.append(ctx.gpa, try inventoryFinding(ctx, .literal, lit, t, rows));
+    }
+    return .{ .findings = findings.items, .candidates = findings.items.len };
+}
+
+fn punctuationInventory(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.PunctuationInventory) !RuleResult {
+    const matcher: CharacterMatcher = .{ .dispatch = try .init(ctx.gpa, p.characters, false), .characters = p.characters };
+    const tallies = try ctx.gpa.alloc(Tally, p.characters.len);
+    @memset(tallies, .{});
+    var scanned: CollectionTable = .{};
+    try scanMask(ctx, scope, &matcher, tallies, &scanned);
+    const rows = try scanned.sorted(ctx.gpa);
+    const findings = try ctx.gpa.alloc(Finding, p.characters.len);
+    for (p.characters, tallies, findings) |ch, *t, *f| f.* = try inventoryFinding(ctx, .character, ch, t, rows);
+    return .{ .findings = findings, .candidates = findings.len };
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+pub const Result = struct {
+    indexes: indexes.Indexes,
+    /// Parallel to `pack.rules`.
+    rules: []const RuleResult,
+};
+
+/// Plan and build the shared indexes once, then run every rule over them.
+pub fn run(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack) !Result {
+    const idx = try indexes.build(gpa, cat, indexes.plan(pack.rules));
+    const ctx: Context = .{ .gpa = gpa, .cat = cat, .idx = &idx };
+    const results = try gpa.alloc(RuleResult, pack.rules.len);
+    for (pack.rules, results) |*rule, *r| r.* = try runRule(&ctx, rule);
+    return .{ .indexes = idx, .rules = results };
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const TestSource = struct { path: []const u8, data: []const u8 };
+
+fn testCatalog(a: std.mem.Allocator, sources: []const TestSource) !catalog.Catalog {
+    const entries = try a.alloc(catalog.Entry, sources.len);
+    for (sources, entries) |s, *e| {
+        const slash = std.mem.indexOfScalar(u8, s.path, '/');
+        e.* = .{ .path = s.path, .collection = if (slash) |i| s.path[0..i] else "", .status = .inspectable, .bytes = s.data };
+    }
+    return .{ .entries = entries, .skipped = &.{}, .discovered = sources.len, .discovery_truncated = false, .corpus_truncated = false };
+}
+
+fn testPack(a: std.mem.Allocator, rules_json: []const u8) !rulepack.Pack {
+    var diag: rulepack.Diagnostic = .{};
+    const json = try std.fmt.allocPrint(a, "{{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1,\"pack_id\":\"t\",\"pack_version\":\"1\",\"rules\":[{s}]}}", .{rules_json});
+    return rulepack.parse(a, json, &diag) catch |err| {
+        std.debug.print("{s}\n", .{try diag.render(a)});
+        return err;
+    };
+}
+
+fn occText(cat: *const catalog.Catalog, o: Occurrence) []const u8 {
+    return cat.entries[o.source].bytes[o.start..o.end];
+}
+
+const aphorisms = [_]TestSource{
+    .{ .path = "aphorisms/a.md", .data = "# A\n\nRoot cause reassigned. **The system kept the ritual and misplaced the function.**\n\nEvidence reviewed. The record now *looks* official.\n" },
+    .{ .path = "aphorisms/b.md", .data = "# B\n\nAll causes excluded. **The system kept the ritual and misplaced the function.**\n\nNothing was resolved. The record now looks official.\n" },
+    .{ .path = "aphorisms/c.md", .data = "# C\n\nThe system kept the ritual and misplaced the function. Then it rained.\n\n```\nThe system kept the ritual and misplaced the function.\n```\n" },
+};
+
+test "repeated sentences find generic aphorism endings with exact locations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &aphorisms);
+    const pack = try testPack(a,
+        \\{"id":"endings","module":"text.repeated-sentences","module_version":1,"params":{"position":"block_final"}},
+        \\{"id":"anywhere","module":"text.repeated-sentences","module_version":1,"params":{"min_records":3}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(u32, 1), result.indexes.builds.get(.sentences));
+    try std.testing.expectEqual(@as(u32, 0), result.indexes.builds.get(.passages));
+
+    const endings = result.rules[0].findings;
+    try std.testing.expectEqual(@as(usize, 2), endings.len);
+    // Equal record and occurrence counts order by subject bytes.
+    try std.testing.expectEqualStrings("The record now looks official.", endings[0].subject);
+    try std.testing.expectEqualStrings("The record now *looks* official.", occText(&cat, endings[0].occurrences[0]));
+    try std.testing.expectEqualStrings("The system kept the ritual and misplaced the function.", endings[1].subject);
+    try std.testing.expectEqual(@as(u64, 2), endings[1].record_count);
+    try std.testing.expectEqualStrings("**The system kept the ritual and misplaced the function.**", occText(&cat, endings[1].occurrences[0]));
+    try std.testing.expectEqual(@as(u32, 3), endings[1].occurrences[0].line_start);
+    try std.testing.expectEqual(@as(u32, 24), endings[1].occurrences[0].column);
+
+    // Any position: the third record's non-final copy counts; the copy in a
+    // code fence never does.
+    const anywhere = result.rules[1].findings;
+    try std.testing.expectEqual(@as(usize, 1), anywhere.len);
+    try std.testing.expectEqual(@as(u64, 3), anywhere[0].occurrence_count);
+    try std.testing.expectEqualStrings("aphorisms/c.md", cat.entries[anywhere[0].occurrences[2].source].path);
+}
+
+test "exact duplicate passages find cross-record verse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const verse = "The desk lamp was moved to the right,  \nWhich triggered an audit by night.  \nThe shadows were mapped.";
+    const cat = try testCatalog(a, &.{
+        .{ .path = "haikus/one.md", .data = "Intro.\n\n" ++ verse ++ "\n" },
+        .{ .path = "lorelog/two.md", .data = "# Log\n\n> quoted, not exact\n\n" ++ verse ++ "\r\n\nTail.\n" },
+        .{ .path = "lorelog/three.md", .data = verse ++ "\nextra line\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"verse","module":"text.exact-duplicate-passages","module_version":1,"params":{"min_lines":3}}
+    );
+    const result = try run(a, &cat, &pack);
+    const f = result.rules[0].findings;
+    try std.testing.expectEqual(@as(usize, 1), f.len);
+    try std.testing.expectEqual(@as(u64, 2), f[0].record_count);
+    try std.testing.expectEqualStrings("haikus/one.md", cat.entries[f[0].occurrences[0].source].path);
+    try std.testing.expectEqual(@as(u32, 3), f[0].occurrences[0].line_start);
+    try std.testing.expectEqual(@as(u32, 5), f[0].occurrences[0].line_end);
+    try std.testing.expectEqual(@as(u32, 5), f[0].occurrences[1].line_start);
+    try std.testing.expectEqual(@as(u64, 2), f[0].measurements[2].value); // collections
+}
+
+test "literal inventory maps containment vocabulary with word boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &.{
+        .{ .path = "lorelog/a.md", .data = "Containment held. It was contained\u{2014}barely. Uncontained `containment` noise.\n" },
+        .{ .path = "mascots/b.md", .data = "The containment protocol.\n\n    containment in code\n" },
+        .{ .path = "posts/c.md", .data = "Nothing here.\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"vocab","module":"text.literal-inventory","module_version":1,"params":{"literals":["containment","contained","quarantine"]}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(u32, 0), result.indexes.builds.get(.sentences));
+    const f = result.rules[0].findings;
+    try std.testing.expectEqual(@as(usize, 2), f.len);
+    try std.testing.expectEqualStrings("contained", f[0].subject);
+    try std.testing.expectEqual(@as(u64, 1), f[0].occurrence_count);
+    try std.testing.expectEqualStrings("containment", f[1].subject);
+    try std.testing.expectEqual(@as(u64, 2), f[1].occurrence_count);
+    try std.testing.expectEqualStrings("Containment", occText(&cat, f[1].occurrences[0]));
+    try std.testing.expectEqual(@as(usize, 3), f[1].by_collection.len);
+    try std.testing.expectEqualStrings("posts", f[1].by_collection[2].collection);
+    try std.testing.expectEqual(@as(u64, 0), f[1].by_collection[2].occurrences);
+}
+
+test "punctuation inventory reports em dash distribution per collection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &.{
+        .{ .path = "haikus/a.md", .data = "Wind\u{2014}rain\u{2014}dusk.\n" },
+        .{ .path = "lorelog/b.md", .data = "Plain prose; no dash.\n\n<!-- \u{2014} hidden -->\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"dash","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["\u2014",";"]}}
+    );
+    const result = try run(a, &cat, &pack);
+    const f = result.rules[0].findings;
+    try std.testing.expectEqual(@as(usize, 2), f.len);
+    try std.testing.expectEqualStrings(";", f[0].subject);
+    try std.testing.expectEqualStrings("\u{2014}", f[1].subject);
+    try std.testing.expectEqual(@as(u64, 2), f[1].occurrence_count);
+    try std.testing.expectEqual(@as(u32, 5), f[1].occurrences[0].column);
+    try std.testing.expectEqualStrings("haikus", f[1].by_collection[0].collection);
+    try std.testing.expectEqual(@as(u64, 2), f[1].by_collection[0].occurrences);
+    try std.testing.expectEqual(@as(u64, 0), f[1].by_collection[1].occurrences);
+    try std.testing.expectEqual(@as(u64, 19), f[1].by_collection[0].inspected_bytes);
+    try std.testing.expectEqual(@as(u64, 21), f[1].by_collection[1].inspected_bytes);
+    try std.testing.expectEqual(@as(u64, 2 * 1_000_000 / (19 + 21)), f[1].measurements[3].value);
+}
+
+test "occurrence lists are capped while counts stay exact" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const many = try a.alloc(u8, (max_occurrences_per_finding + 50) * 2);
+    for (0..max_occurrences_per_finding + 50) |i| @memcpy(many[i * 2 ..][0..2], "; ");
+    const cat = try testCatalog(a, &.{.{ .path = "x/a.md", .data = many }});
+    const pack = try testPack(a,
+        \\{"id":"semi","module":"text.punctuation-inventory","module_version":1,"params":{"characters":[";"]}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(u64, max_occurrences_per_finding + 50), result.rules[0].findings[0].occurrence_count);
+    try std.testing.expectEqual(max_occurrences_per_finding, result.rules[0].findings[0].occurrences.len);
+}
+
+test "scope filters collections and block kinds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &aphorisms);
+    const pack = try testPack(a,
+        \\{"id":"code-only","module":"text.repeated-sentences","module_version":1,"scope":{"blocks":["code","paragraph"],"collections":["aphorisms"]},"params":{"min_records":1,"min_occurrences":2,"position":"block_final"}},
+        \\{"id":"elsewhere","module":"text.repeated-sentences","module_version":1,"scope":{"collections":["mascots"]}}
+    );
+    const result = try run(a, &cat, &pack);
+    var saw_code = false;
+    for (result.rules[0].findings[0].occurrences) |o| {
+        if (result.indexes.sources[o.source].inspection.?.blocks[o.block].kind == .code) saw_code = true;
+    }
+    try std.testing.expect(saw_code);
+    try std.testing.expectEqual(@as(usize, 0), result.rules[1].findings.len);
+}
