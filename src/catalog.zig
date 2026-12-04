@@ -44,6 +44,10 @@ pub const Entry = struct {
     malformed: ?audit.MalformedReason = null,
     bytes: []const u8 = "",
     body_offset: usize = 0,
+    /// Declared frontmatter evidence of an inspectable source (views into
+    /// `bytes`): the explicit `parent` and the `relations` list.
+    parent: ?[]const u8 = null,
+    relations: []const frontmatter.Relation = &.{},
 };
 
 pub const Catalog = struct {
@@ -113,6 +117,8 @@ fn classify(gpa: std.mem.Allocator, entry: *Entry, read: audit.PageBytes, family
         .ok => |p| {
             entry.id = p.id orelse derived;
             entry.body_offset = p.body_offset;
+            entry.parent = p.parent;
+            entry.relations = p.relations;
         },
         .err => |issue| {
             if (entry.malformed == null) entry.malformed = audit.malformedReasonOf(issue);

@@ -727,6 +727,7 @@ test {
     _ = @import("indexes.zig");
     _ = @import("modules.zig");
     _ = @import("findings.zig");
+    _ = @import("populations.zig");
 }
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]u8 {

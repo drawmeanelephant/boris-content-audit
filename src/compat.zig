@@ -402,6 +402,131 @@ test "compat: schema 2 exclusions and reviewed exceptions annotate without suppr
     }
 }
 
+const populations_root = "fixtures/populations";
+const populations_pack = populations_root ++ "/filed-populations.rules.json";
+
+fn objectWhere(items: []const std.json.Value, key: []const u8, value: []const u8) ?std.json.ObjectMap {
+    for (items) |v| {
+        if (util.eql(v.object.get(key).?.string, value)) return v.object;
+    }
+    return null;
+}
+
+fn spanText(io: std.Io, a: std.mem.Allocator, loc: std.json.ObjectMap) ![]const u8 {
+    const src = try readAt(io, a, populations_root ++ "/content", loc.get("path").?.string);
+    return src[@intCast(loc.get("byte_start").?.integer)..@intCast(loc.get("byte_end").?.integer)];
+}
+
+fn membershipIds(a: std.mem.Allocator, occ: std.json.ObjectMap) ![]const u8 {
+    var ids: std.ArrayList(u8) = .empty;
+    for (occ.get("memberships").?.array.items) |m| {
+        try ids.print(a, "{s}/{s};", .{ m.object.get("population_id").?.string, m.object.get("role").?.string });
+    }
+    return ids.items;
+}
+
+test "compat: populations golden, explicit grouping, divergences, and ambiguity" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const before = try hashContentTree(io, a, populations_root);
+    const out1 = try scratch.path(a, "populations-1");
+    const out2 = try scratch.path(a, "populations-2");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, populations_root, populations_pack, out1, &.{}));
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, populations_root, populations_pack, out2, &.{}));
+    try expectGoldenArtifacts(io, a, "populations", out1, &.{"findings.v1.json"});
+    const bytes = try readAt(io, a, out1, "findings.v1.json");
+    try std.testing.expectEqualStrings(bytes, try readAt(io, a, out2, "findings.v1.json"));
+    try std.testing.expectEqualStrings(before, try hashContentTree(io, a, populations_root));
+
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    const pops = doc.object.get("populations").?.object;
+    const list = pops.get("list").?.array.items;
+
+    // Exact copy: the haiku record and the copy nested under the mascot's
+    // `## Haiku Log` > `### Boily` > `## Haikus` headings.
+    const haiku = objectWhere(list, "population_id", "haiku-companions:haikus/HAI-0004").?;
+    try std.testing.expectEqualStrings("exact", haiku.get("copy").?.string);
+    const embedded = haiku.get("members").?.array.items[1].object;
+    try std.testing.expectEqualStrings("embedded", embedded.get("role").?.string);
+    try std.testing.expectEqualStrings("mascots/004.boily-mcplaterton.md", embedded.get("path").?.string);
+    try std.testing.expectEqual(@as(i64, 10), embedded.get("blocks").?.integer);
+
+    // A permitted wrong-looking association (APH-0013 belongs to M-0403)
+    // resolves from the declared mapping alone and reports formatting only.
+    const doorman = objectWhere(list, "population_id", "mascot-aphorisms:aphorisms/APH-0013").?;
+    try std.testing.expectEqualStrings("resolved", doorman.get("status").?.string);
+    try std.testing.expectEqualStrings("formatting_differs", doorman.get("copy").?.string);
+
+    // Ambiguity stays ambiguous: no host member, no comparison.
+    const conflict = objectWhere(list, "population_id", "haiku-companions:haikus/HAI-0900").?;
+    try std.testing.expectEqualStrings("ambiguous", conflict.get("status").?.string);
+    try std.testing.expectEqualStrings("conflicting_hosts", conflict.get("reason").?.string);
+    try std.testing.expectEqual(@as(usize, 1), conflict.get("members").?.array.items.len);
+    try std.testing.expect(conflict.get("measurements").? == .null);
+    try std.testing.expectEqualStrings("duplicate_host_id", objectWhere(list, "population_id", "limerick-companions:limericks/LIM-0903").?.get("reason").?.string);
+    try std.testing.expectEqualStrings("missing_host", objectWhere(list, "population_id", "haiku-companions:haikus/HAI-0901").?.get("reason").?.string);
+    // A record with no evidence is not a population, whatever it repeats.
+    try std.testing.expect(objectWhere(list, "population_id", "haiku-companions:haikus/HAI-0902") == null);
+    const haiku_decl = objectWhere(pops.get("declarations").?.array.items, "id", "haiku-companions").?;
+    try std.testing.expectEqualStrings("haikus/HAI-0999", haiku_decl.get("stale_mappings").?.array.items[0].string);
+
+    // Precise divergence: one stanza differs by an apostrophe only.
+    const findings = doc.object.get("findings").?.array.items;
+    var seal: ?std.json.ObjectMap = null;
+    for (findings) |f| {
+        if (util.eql(f.object.get("rule_id").?.string, "divergent-companions") and
+            util.eql(f.object.get("subject").?.object.get("text").?.string, "limerick-companions:limericks/LIM-LC-0004-SOFT-GREEN-SEAL")) seal = f.object;
+    }
+    const div = seal.?.get("divergences").?.array.items[0].object;
+    try std.testing.expectEqualStrings("text_differs", div.get("kind").?.string);
+    const standalone_text = try spanText(io, a, div.get("standalone").?.object);
+    const embedded_text = try spanText(io, a, div.get("embedded").?.object);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_text, "what's next") != null);
+    try std.testing.expect(std.mem.indexOf(u8, embedded_text, "what\u{2019}s next") != null);
+
+    // Physical occurrences carry the explicit grouping when one exists: the
+    // LC-04 stanza copied into M-0004 has no evidence, so it has none.
+    var checked_grouping = false;
+    for (findings) |f| {
+        const fo = f.object;
+        if (!util.eql(fo.get("rule_id").?.string, "cross-record-verse")) continue;
+        if (!std.mem.startsWith(u8, fo.get("subject").?.object.get("text").?.string, "A seal with a soft shade of green")) continue;
+        const occs = fo.get("occurrences").?.array.items;
+        try std.testing.expectEqualStrings("limerick-companions:limericks/LIM-LC-0004-SOFT-GREEN-SEAL/standalone;", try membershipIds(a, occs[0].object));
+        try std.testing.expectEqualStrings("mascots/004.boily-mcplaterton.md", occs[1].object.get("path").?.string);
+        try std.testing.expectEqualStrings("", try membershipIds(a, occs[1].object));
+        try std.testing.expectEqualStrings("limerick-companions:limericks/LIM-LC-0004-SOFT-GREEN-SEAL/embedded;", try membershipIds(a, occs[2].object));
+        checked_grouping = true;
+    }
+    try std.testing.expect(checked_grouping);
+
+    // The intentional refrain stays a finding, annotated by its review.
+    var refrain_reviewed = false;
+    for (findings) |f| {
+        if (util.eql(f.object.get("subject").?.object.get("text").?.string, "The record now looks official.")) {
+            refrain_reviewed = f.object.get("exception").?.object.get("id").? == .string;
+            try std.testing.expectEqual(@as(i64, 3), f.object.get("occurrence_count").?.integer);
+        }
+    }
+    try std.testing.expect(refrain_reviewed);
+
+    // Repeated section organization is evidence, keyed by the outline.
+    var outlines: usize = 0;
+    for (findings) |f| {
+        if (!util.eql(f.object.get("rule_id").?.string, "host-outlines")) continue;
+        outlines += 1;
+        try std.testing.expectEqualStrings("## Related Limericks", f.object.get("subject").?.object.get("text").?.string);
+        try std.testing.expectEqualStrings("outline", f.object.get("subject").?.object.get("kind").?.string);
+        try std.testing.expectEqual(@as(i64, 2), f.object.get("measurements").?.object.get("records").?.integer);
+    }
+    try std.testing.expectEqual(@as(usize, 1), outlines);
+}
+
 test "compat: generic mode exit classes and flag isolation" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

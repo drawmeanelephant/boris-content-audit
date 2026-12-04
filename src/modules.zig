@@ -12,10 +12,14 @@ const catalog = @import("catalog.zig");
 const inspect = @import("inspect.zig");
 const indexes = @import("indexes.zig");
 const rulepack = @import("rulepack.zig");
+const populations = @import("populations.zig");
 
 /// Occurrence locations kept per finding. Counts stay exact; the kept list
 /// is the first `max_occurrences_per_finding` in path/offset order.
 pub const max_occurrences_per_finding: usize = 500;
+/// Outline headings fingerprinted per record. A record with more headings
+/// in the selected levels is not fingerprinted.
+pub const max_outline_headings: usize = 256;
 /// Findings kept per rule, after the module's deterministic ordering.
 pub const max_findings_per_rule: usize = 5_000;
 
@@ -33,7 +37,7 @@ pub const Occurrence = struct {
     column: u32,
 };
 
-pub const SubjectKind = enum { passage, sentence, literal, character };
+pub const SubjectKind = enum { passage, sentence, literal, character, population, outline };
 
 pub const Measurement = struct { name: []const u8, value: u64 };
 
@@ -85,6 +89,8 @@ pub const Finding = struct {
     measurements: []const Measurement,
     by_collection: []const CollectionStats = &.{},
     occurrences: []const Occurrence,
+    /// Population findings: index into `indexes.populations.list`.
+    population: ?u32 = null,
 };
 
 pub const RuleResult = struct {
@@ -118,6 +124,8 @@ pub fn runRule(ctx: *const Context, rule: *const rulepack.Rule) !RuleResult {
         .repeated_sentences => |p| repeatedSentences(ctx, &rule.scope, p),
         .literal_inventory => |p| literalInventory(ctx, &rule.scope, p),
         .punctuation_inventory => |p| punctuationInventory(ctx, &rule.scope, p),
+        .companion_copies => |p| companionCopies(ctx, &rule.scope, p),
+        .section_fingerprints => |p| sectionFingerprints(ctx, &rule.scope, p),
     };
 }
 
@@ -461,6 +469,117 @@ fn punctuationInventory(ctx: *const Context, scope: *const rulepack.Scope, p: ru
 }
 
 // ---------------------------------------------------------------------------
+// Document structure
+// ---------------------------------------------------------------------------
+
+/// Group records by their outline: the headings at the selected levels, in
+/// order, one line each (`## Title`, or `##` without titles). Titles drop a
+/// trailing `{#anchor}`. A record's occurrence spans its first to its last
+/// outline heading.
+fn sectionFingerprints(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.SectionFingerprints) !RuleResult {
+    var groups: Groups = .{};
+    var outline: std.ArrayList(u8) = .empty;
+    var headings: std.ArrayList(u32) = .empty;
+    for (ctx.idx.sources, 0..) |src, si| {
+        const insp = src.inspection orelse continue;
+        if (ctx.excluded.len > 0 and ctx.excluded[si]) continue;
+        if (!scope.includesCollection(ctx.cat.entries[si].collection)) continue;
+        outline.clearRetainingCapacity();
+        headings.clearRetainingCapacity();
+        for (insp.blocks, 0..) |blk, bi| {
+            if (blk.kind != .heading or blk.section == inspect.no_section) continue;
+            const sec = insp.sections[blk.section];
+            if (sec.level < p.min_level or sec.level > p.max_level) continue;
+            if (headings.items.len > 0) try outline.append(ctx.gpa, '\n');
+            try outline.appendNTimes(ctx.gpa, '#', sec.level);
+            if (p.titles) {
+                try outline.append(ctx.gpa, ' ');
+                try outline.appendSlice(ctx.gpa, populations.normalizeTitle(sec.title));
+            }
+            try headings.append(ctx.gpa, @intCast(bi));
+        }
+        if (headings.items.len == 0 or headings.items.len > max_outline_headings) continue;
+        const first = insp.blocks[headings.items[0]].span;
+        const last = insp.blocks[headings.items[headings.items.len - 1]].span;
+        try groups.add(ctx, try ctx.gpa.dupe(u8, outline.items), @intCast(headings.items.len), .{
+            .source = @intCast(si),
+            .block = headings.items[0],
+            .start = first.start,
+            .end = last.end,
+            .line_start = first.line_start,
+            .line_end = last.line_end,
+            .column = columnOf(ctx.cat.entries[si].bytes, first.start),
+        });
+    }
+    return groups.finish(ctx, .outline, "headings", 2, p.min_records);
+}
+
+// ---------------------------------------------------------------------------
+// Populations
+// ---------------------------------------------------------------------------
+
+/// One occurrence per member: the span from its first to its last member
+/// block. The physical occurrence map of the population.
+fn memberOccurrence(ctx: *const Context, m: populations.Member) Occurrence {
+    const insp = &ctx.idx.sources[m.source].inspection.?;
+    const first = insp.blocks[m.blocks[0]].span;
+    const last = insp.blocks[m.blocks[m.blocks.len - 1]].span;
+    return .{
+        .source = m.source,
+        .block = m.blocks[0],
+        .start = first.start,
+        .end = last.end,
+        .line_start = first.line_start,
+        .line_end = last.line_end,
+        .column = columnOf(ctx.cat.entries[m.source].bytes, first.start),
+    };
+}
+
+/// Report populations of the selected declarations, in population id
+/// order. A population is in scope when its standalone record's collection
+/// is, and no member record is excluded.
+fn companionCopies(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.CompanionCopies) !RuleResult {
+    var findings: std.ArrayList(Finding) = .empty;
+    var candidates: u64 = 0;
+    for (ctx.idx.populations.list, 0..) |pop, pi| {
+        if (std.mem.indexOfScalar(usize, p.populations, pop.declaration) == null) continue;
+        if (!scope.includesCollection(ctx.cat.entries[pop.members[0].source].collection)) continue;
+        const excluded = for (pop.members) |m| {
+            if (ctx.excluded.len > 0 and ctx.excluded[m.source]) break true;
+        } else false;
+        if (excluded) continue;
+        const c = pop.comparison orelse populations.Comparison{ .copy = .not_located };
+        if (p.report == .divergent and pop.status == .resolved and c.copy == .exact) continue;
+        candidates += 1;
+        if (findings.items.len == max_findings_per_rule) continue;
+        var occs: std.ArrayList(Occurrence) = .empty;
+        var records: u64 = 0;
+        for (pop.members) |m| {
+            records += 1;
+            if (m.blocks.len > 0) try occs.append(ctx.gpa, memberOccurrence(ctx, m));
+        }
+        try findings.append(ctx.gpa, .{
+            .subject_kind = .population,
+            .subject = pop.id,
+            .occurrence_count = occs.items.len,
+            .record_count = records,
+            .measurements = try ctx.gpa.dupe(Measurement, &.{
+                .{ .name = "members", .value = pop.members.len },
+                .{ .name = "standalone_blocks", .value = c.standalone_blocks },
+                .{ .name = "exact", .value = c.exact },
+                .{ .name = "formatting_differs", .value = c.formatting_differs },
+                .{ .name = "text_differs", .value = c.text_differs },
+                .{ .name = "missing_from_embedded", .value = c.missing_from_embedded },
+                .{ .name = "extra_in_embedded", .value = c.extra_in_embedded },
+            }),
+            .occurrences = occs.items,
+            .population = @intCast(pi),
+        });
+    }
+    return .{ .findings = findings.items, .candidates = candidates };
+}
+
+// ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 
@@ -472,7 +591,7 @@ pub const Result = struct {
 
 /// Plan and build the shared indexes once, then run every rule over them.
 pub fn run(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack) !Result {
-    const idx = try indexes.build(gpa, cat, indexes.plan(pack.rules));
+    const idx = try indexes.build(gpa, cat, indexes.plan(pack.rules, pack.populations.len > 0), pack.populations);
     const ctx: Context = .{ .gpa = gpa, .cat = cat, .idx = &idx };
     const results = try gpa.alloc(RuleResult, pack.rules.len);
     for (pack.rules, results) |*rule, *r| {
@@ -697,4 +816,32 @@ test "scope filters collections and block kinds" {
     }
     try std.testing.expect(saw_code);
     try std.testing.expectEqual(@as(usize, 0), result.rules[1].findings.len);
+}
+
+test "section fingerprints group records by heading outline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &.{
+        .{ .path = "mascots/a.md", .data = "# A\n\n## Image\n\nx\n\n## Aphorisms {#aph-2}\n\ny\n\n### A\n\n## Haiku Log\n" },
+        .{ .path = "mascots/b.md", .data = "# B\n\n## Image\n\n## Aphorisms\n\n## Haiku Log\n" },
+        .{ .path = "mascots/c.md", .data = "# C\n\n## Image\n\n## Biography\n\n## Haiku Log\n" },
+        .{ .path = "posts/d.md", .data = "No headings.\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"titled","module":"structure.section-fingerprints","module_version":1},
+        \\{"id":"shape","module":"structure.section-fingerprints","module_version":1,"params":{"titles":false,"min_records":3}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(u32, 0), result.indexes.builds.get(.content_mask));
+    const titled = result.rules[0].findings;
+    try std.testing.expectEqual(@as(usize, 1), titled.len);
+    try std.testing.expectEqualStrings("## Image\n## Aphorisms\n## Haiku Log", titled[0].subject);
+    try std.testing.expectEqual(@as(u64, 2), titled[0].record_count);
+    try std.testing.expectEqual(@as(u32, 3), titled[0].occurrences[0].line_start);
+    try std.testing.expectEqual(@as(u32, 13), titled[0].occurrences[0].line_end);
+    const shape = result.rules[1].findings;
+    try std.testing.expectEqual(@as(usize, 1), shape.len);
+    try std.testing.expectEqualStrings("##\n##\n##", shape[0].subject);
+    try std.testing.expectEqual(@as(u64, 3), shape[0].record_count);
 }

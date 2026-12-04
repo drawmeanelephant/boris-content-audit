@@ -19,6 +19,7 @@ when they read an index.
 | `content_mask` | `blocks` | The offset-preserving prose mask per source. |
 | `passages` | `blocks` | Every block of two or more lines, with normalized exact text. |
 | `sentences` | `content_mask` | Sentences segmented from the mask. |
+| `populations` | `blocks` | Declared [populations](populations.md), resolved and aligned. Built when the pack declares populations. |
 
 | Module | Reads |
 | --- | --- |
@@ -26,6 +27,8 @@ when they read an index.
 | `text.repeated-sentences` | `sentences` |
 | `text.literal-inventory` | `content_mask` |
 | `text.punctuation-inventory` | `content_mask` |
+| `population.companion-copies` | `populations` |
+| `structure.section-fingerprints` | `blocks` |
 
 For example, a pack that has only inventory rules never segments sentences.
 
@@ -93,6 +96,45 @@ per-collection distribution with one row for every in-scope collection, even
 a collection with no occurrences. Each row has `occurrences`, `records`,
 `inspected_bytes`, and `per_million_bytes`.
 
+### `population.companion-copies` v1
+
+The module reports one finding per [population](populations.md) of its
+declarations, in population id order. The subject is the population id. The
+occurrences are the members: for each member, the span from its first to its
+last member block. A finding also has a `population` object (`population_id`,
+`status`, `reason`, `copy`) and a `divergences` list. Each divergence has a
+`kind` and the exact location of the block on the `standalone` side and on
+the `embedded` side (`null` for a side that has no block).
+
+Measurements: `members`, `standalone_blocks`, `exact`, `formatting_differs`,
+`text_differs`, `missing_from_embedded`, `extra_in_embedded`.
+
+### `structure.section-fingerprints` v1
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `min_level` | `2` | 1–6 |
+| `max_level` | `2` | `min_level`–6 |
+| `min_records` | `2` | 2–100000 |
+| `titles` | `true` | boolean |
+
+A record's outline is its headings with a level from `min_level` to
+`max_level`, in document order, one line each: the level's `#` markers, then
+a space and the title when `titles` is true. A trailing `{#anchor}` is
+removed from the title. A finding is a group of in-scope records with equal
+outlines, in at least `min_records` records. Each record has one occurrence,
+from its first outline heading to its last. Records without outline headings,
+or with more than 256, are not fingerprinted. `scope.blocks` is rejected for
+this module, because it reads headings only.
+
+The default (level 2, with titles) reports repeated section organization,
+for example mascots that share `## Image`, `## Biography`, `## Aphorisms`,
+`## Haiku Log`, and `## Limerick Log`. With `titles: false`, the subject is a
+structure shape such as `#\n##\n##`.
+
+Measurements: `occurrences`, `records`, `collections`, `headings`, `bytes`.
+Findings are ordered like repetition findings.
+
 ## `findings.v1.json`
 
 The output directory holds exactly the ownership marker and
@@ -146,8 +188,35 @@ the order shown below. Every number is an integer.
   } ],
   "exceptions": [
     {"id": "ritual-ending-reviewed", "rule_id": "aphorism-generic-endings", "finding_id": "sha256:…", "matched": true}
-  ]
+  ],
+  "populations": {
+    "declarations": [ { "id": "mascot-aphorisms", "standalone_records": 2, "populations": 2,
+                        "resolved": 2, "ambiguous": 0, "unresolved": 0,
+                        "copies": {"exact": 0, "formatting_differs": 2, "diverged": 0, "not_located": 0, "comparison_limit": 0},
+                        "stale_mapping_count": 0, "stale_mappings": [] } ],
+    "population_count": 2, "populations_listed": 2,
+    "list": [ {
+      "population_id": "mascot-aphorisms:aphorisms/APH-0004", "status": "resolved", "reason": null,
+      "copy": "formatting_differs", "declaration": "mascot-aphorisms", "standalone_id": "aphorisms/APH-0004",
+      "measurements": {"standalone_blocks": 11, "exact": 6, "formatting_differs": 5, "text_differs": 0,
+                       "missing_from_embedded": 0, "extra_in_embedded": 0},
+      "evidence": [ {"kind": "mapping", "host_id": "mascots/M-0004", "declared_by": null, "relation": null} ],
+      "members": [
+        {"role": "standalone", "path": "aphorisms/APH-004.boily-mcplaterton.md", "record_id": "aphorisms/APH-0004",
+         "collection": "aphorisms", "blocks": 11, "section": ["Boily McPlaterton Aphorisms"],
+         "byte_start": 216, "byte_end": 1523, "line_start": 12, "line_end": 52},
+        {"role": "embedded", "path": "mascots/004.boily-mcplaterton.md", "…": "…"}
+      ]
+    } ]
+  }
 }
+```
+
+Every occurrence ends with its memberships:
+
+```json
+{"path": "mascots/004.boily-mcplaterton.md", "…": "…", "column": 1,
+ "memberships": [{"population_id": "haiku-companions:haikus/HAI-0004", "role": "embedded"}]}
 ```
 
 | Field | Meaning |
@@ -162,7 +231,7 @@ the order shown below. Every number is an integer.
 | `rules[].candidate_count` | Findings that met the rule's thresholds before the per-rule cap. `findings_truncated` is true when the cap removed some. |
 | `finding_id` | SHA-256 over `rule_instance_digest`, the subject kind, and the subject text. It is stable when the rule is renamed or its severity or blocking intent changes, and when unrelated sources change. |
 | `blocking_intent` | The rule's `blocking` flag. It is data for consumers. The engine exit status ignores it. |
-| `subject` | `passage`, `sentence`, `literal`, or `character`, with the normalized text that the finding groups or counts. |
+| `subject` | `passage`, `sentence`, `literal`, `character`, `population`, or `outline`, with the normalized text that the finding groups or counts. |
 | `measurements` | Module-specific integers in a fixed order (see [Modules](#modules)). |
 | `distribution` | Inventory modules only: one row per in-scope collection, sorted by name. Each row has `collection`, `occurrences`, `records`, `inspected_bytes`, and `per_million_bytes`. |
 | `occurrences[]` | Exact locations in the original file: content-root-relative `path`, `record_id` (explicit or path-derived id, or `null`), `collection`, the block kind, the heading `section` path, the byte span `[byte_start, byte_end)`, the 1-based inclusive line range, and the 1-based byte `column` of `byte_start`. |
@@ -172,6 +241,9 @@ the order shown below. Every number is an integer.
 | `exception` | The [reviewed exception](rule-pack-v2.md#reviewed-exceptions) for this finding, or `null`. The finding and its measurements are unchanged. |
 | `summary.excepted_findings` | Findings that have an exception. They are still counted in `findings` and `blocking_intent_findings`. |
 | `exceptions` | Every exception in the pack, sorted by id, with `matched` false when no emitted finding has that rule and finding id. |
+| `occurrences[].memberships` | The populations whose member covers the occurrence's block, in population id order, with the member `role` (`standalone` or `embedded`). Empty when no evidence groups the record. |
+| `populations.declarations` | Per declaration: candidate standalone records, populations by status, resolved populations by copy, and mapping keys that name no standalone record. |
+| `populations.list` | Every population, sorted by id, with its evidence (`declared_by` is the declaring record's path, or `null` for a pack mapping) and its members. A member's span runs from its first to its last member block. `measurements` is `null` when the population is not resolved. |
 
 ### Contract evolution
 
@@ -185,6 +257,8 @@ requires a new file name and schema version (`findings.v2.json`).
 | --- | --- |
 | 1 | The initial document. |
 | 2 | `rules[].excluded_sources`, `rules[].stale_exclusions`, `summary.excepted_findings`, `summary.unmatched_exceptions`, `findings[].exception`, top-level `exceptions`. |
+| 3 | `occurrences[].memberships`, top-level `populations`, the `bounds` keys `max_listed_populations`, `max_listed_divergences`, and `max_alignment_cells`, and the `population.companion-copies` finding keys `population`, `divergence_count`, `divergences_listed`, and `divergences` (after `measurements`, where inventory findings have `distribution`). |
+| 4 | The `structure.section-fingerprints` module and the `outline` subject kind. No existing key changed. |
 
 Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
 control bytes are escaped, and invalid bytes in paths use surrogate escapes.
@@ -196,6 +270,9 @@ control bytes are escaped, and invalid bytes in paths use surrogate escapes.
 | Occurrence locations per finding | 500 | The first 500 in path/offset order are listed. Counts stay exact. |
 | Findings per rule | 5,000 | The first 5,000 in module order are kept. The rule reports its candidate count. |
 | Sentence length | 1,024 bytes | Longer sentences are not indexed. |
+| Populations listed | 50,000 | The first 50,000 in id order are listed. `population_count` stays exact. |
+| Divergences per population finding | 500 | The first 500 in alignment order are listed. `divergence_count` stays exact. |
+| Alignment table | 4,000,000 cells | The population's copy is `comparison_limit`. |
 
 Source, block, and section bounds are in
 [source-inspection.md](source-inspection.md).
