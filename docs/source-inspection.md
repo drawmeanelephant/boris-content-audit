@@ -58,7 +58,8 @@ innermost heading. A heading belongs to its own section.
 
 Modules measure prose through a content mask. The mask is a copy of the file
 in which every byte that is not visible prose is replaced by a space, so a
-mask offset is a source offset. Code, comment, and HTML blocks stay verbatim.
+mask offset is a source offset. Comment and HTML blocks stay verbatim. Code
+blocks stay verbatim except their fence lines, which are markup.
 In the other blocks, the mask hides block markers (heading `#`, setext
 underlines, quote `>`, list markers, table pipes and delimiter rows), inline
 code spans, inline HTML and comments, autolinks, link destinations, the

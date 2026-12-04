@@ -595,6 +595,8 @@ test {
     _ = @import("rulepack.zig");
     _ = @import("inspect.zig");
     _ = @import("catalog.zig");
+    _ = @import("indexes.zig");
+    _ = @import("modules.zig");
 }
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]u8 {

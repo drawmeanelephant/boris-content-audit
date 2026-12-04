@@ -446,8 +446,8 @@ pub fn inspect(gpa: std.mem.Allocator, bytes: []const u8, body_offset: usize) In
 
 /// A copy of `bytes` in which every byte that is not visible prose content
 /// is replaced by a space, so offsets in the mask are offsets in the source.
-/// Outside blocks everything except `\n` is masked. Code, comment, and HTML
-/// blocks are kept verbatim. In other blocks, block markers (heading `#`,
+/// Outside blocks everything except `\n` is masked. Code (except fence lines),
+/// comment, and HTML blocks are kept verbatim. In other blocks, block markers (heading `#`,
 /// setext underlines, quote `>`, list markers, table pipes and delimiter
 /// rows), inline code spans, inline HTML and comments, autolinks, link
 /// destinations, wiki-link targets, and backslashes of escapes are masked.
@@ -460,7 +460,11 @@ pub fn contentMask(gpa: std.mem.Allocator, bytes: []const u8, insp: *const Inspe
         const e = blk.span.end;
         @memcpy(mask[s..e], bytes[s..e]);
         switch (blk.kind) {
-            .code, .comment, .html => continue,
+            .code => {
+                maskFenceLines(bytes, mask, s, e);
+                continue;
+            },
+            .comment, .html => continue,
             .heading => maskHeading(bytes, mask, s, e),
             .blockquote => maskEachLine(bytes, mask, s, e, maskQuotePrefix),
             .list_item => maskListMarker(bytes, mask, s),
@@ -489,6 +493,18 @@ fn maskEachLine(bytes: []const u8, mask: []u8, s: usize, e: usize, comptime f: f
         f(bytes, mask, pos, le);
         pos = le + 1;
     }
+}
+
+/// Fence lines are markup; the code between them stays verbatim.
+fn maskFenceLines(bytes: []const u8, mask: []u8, s: usize, e: usize) void {
+    const first_end = lineEnd(bytes, s, e);
+    const first = bytes[s..first_end];
+    const f = fenceOpen(first[indentOf(first).bytes..]) orelse return;
+    blank(mask, s, first_end);
+    if (first_end >= e) return;
+    const last_start = (std.mem.lastIndexOfScalar(u8, bytes[s..e], '\n') orelse return) + s + 1;
+    const last = bytes[last_start..e];
+    if (fenceCloses(last[indentOf(last).bytes..], f.char, f.len)) blank(mask, last_start, e);
 }
 
 fn maskQuotePrefix(bytes: []const u8, mask: []u8, s: usize, e: usize) void {
@@ -830,7 +846,8 @@ test "content mask keeps offsets and hides markup" {
     try expectMask("> quoted `code` text\n", "  quoted        text\n");
     try expectMask("- item [link](http://x) and [[a/b|label]] or [[c]]\n", "  item  link            and       label   or   c  \n");
     try expectMask("Text <!-- hidden --> and <br> \\* end\n", "Text                 and       * end\n");
-    try expectMask("```\n`kept`\n```\n", "```\n`kept`\n```\n");
+    try expectMask("```zig\n`kept`\n```\n", "      \n`kept`\n   \n");
+    try expectMask("    indented `kept`\n", "    indented `kept`\n");
     try expectMask("| a | b |\n|---|---|\n", "  a   b  \n         \n");
     try expectMask("Title\n=====\n", "Title\n     \n");
     try expectMask("unclosed `tick and [bracket\n", "unclosed `tick and [bracket\n");

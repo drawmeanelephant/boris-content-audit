@@ -23,8 +23,9 @@ records, and never injects instructions into archive pages.
   here.
 - **Generic audit (in progress, issue #20).** A generic source audit driven by
   closed JSON rule packs is being added. The rule-pack contract is
-  [docs/rule-pack-v1.md](docs/rule-pack-v1.md) and source reading is
-  [docs/source-inspection.md](docs/source-inspection.md); neither is
+  [docs/rule-pack-v1.md](docs/rule-pack-v1.md), source reading is
+  [docs/source-inspection.md](docs/source-inspection.md), and indexes and
+  modules are [docs/generic-audit.md](docs/generic-audit.md). None of it is
   reachable from the CLI yet.
 
 ## Boris pins

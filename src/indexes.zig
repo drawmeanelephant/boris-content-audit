@@ -1,0 +1,352 @@
+//! Demand-driven shared indexes for the generic audit.
+//!
+//! Each native module declares the indexes it reads. The planner takes the
+//! union over the selected rules, closes it under index dependencies, and
+//! the builder constructs every planned index exactly once for the whole
+//! corpus. Rules then share those indexes; nothing a pack does not need is
+//! built. Indexes are scope-independent: rules filter by collection and
+//! block kind when they read them.
+
+const std = @import("std");
+const catalog = @import("catalog.zig");
+const inspect = @import("inspect.zig");
+const rulepack = @import("rulepack.zig");
+
+pub const IndexKind = enum {
+    /// Inspection blocks and sections per source.
+    blocks,
+    /// Offset-preserving prose mask per source.
+    content_mask,
+    /// Multi-line blocks with exact normalized text.
+    passages,
+    /// Sentences segmented from the content mask.
+    sentences,
+
+    fn dependencies(self: IndexKind) []const IndexKind {
+        return switch (self) {
+            .blocks => &.{},
+            .content_mask, .passages => &.{.blocks},
+            .sentences => &.{.content_mask},
+        };
+    }
+};
+
+pub const Plan = std.EnumSet(IndexKind);
+
+pub fn moduleRequires(module: rulepack.ModuleId) []const IndexKind {
+    return switch (module) {
+        .exact_duplicate_passages => &.{.passages},
+        .repeated_sentences => &.{.sentences},
+        .literal_inventory, .punctuation_inventory => &.{.content_mask},
+    };
+}
+
+/// Union of the indexes the pack's rules need, closed under dependencies.
+pub fn plan(rules: []const rulepack.Rule) Plan {
+    var p: Plan = .empty;
+    for (rules) |*rule| {
+        for (moduleRequires(rule.module())) |kind| addWithDependencies(&p, kind);
+    }
+    return p;
+}
+
+fn addWithDependencies(p: *Plan, kind: IndexKind) void {
+    if (p.contains(kind)) return;
+    p.insert(kind);
+    for (kind.dependencies()) |dep| addWithDependencies(p, dep);
+}
+
+/// Build order: every index after its dependencies.
+pub const build_order = [_]IndexKind{ .blocks, .content_mask, .passages, .sentences };
+
+comptime {
+    for (build_order, 0..) |kind, i| {
+        for (kind.dependencies()) |dep| {
+            if (std.mem.indexOfScalar(IndexKind, build_order[0..i], dep) == null) @compileError("index build order violates a dependency");
+        }
+    }
+}
+
+/// Sentences longer than this are not indexed (they are not meaningful
+/// repetition candidates, and the bound keeps keys small).
+pub const max_sentence_bytes: usize = 1024;
+
+pub const Passage = struct {
+    block: u32,
+    line_count: u32,
+    /// Original block bytes with `\r` removed and trailing spaces/tabs
+    /// trimmed from every line. Leading indentation is kept.
+    key: []const u8,
+};
+
+pub const Sentence = struct {
+    block: u32,
+    start: u32,
+    end: u32,
+    line_start: u32,
+    line_end: u32,
+    column: u32,
+    words: u32,
+    block_final: bool,
+    /// Masked sentence text with whitespace runs collapsed to one space.
+    key: []const u8,
+};
+
+pub const SourceIndex = struct {
+    inspection: ?inspect.Inspection = null,
+    mask: []const u8 = "",
+    passages: []const Passage = &.{},
+    sentences: []const Sentence = &.{},
+};
+
+pub const Indexes = struct {
+    plan: Plan,
+    /// Parallel to `catalog.entries`; only inspectable entries carry data.
+    sources: []const SourceIndex,
+    /// How many corpus-wide builds each index had: 1 if planned, else 0.
+    builds: std.EnumArray(IndexKind, u32),
+};
+
+pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan) !Indexes {
+    const sources = try gpa.alloc(SourceIndex, cat.entries.len);
+    @memset(sources, .{});
+    var builds: std.EnumArray(IndexKind, u32) = .initFill(0);
+    for (build_order) |kind| {
+        if (!p.contains(kind)) continue;
+        builds.getPtr(kind).* += 1;
+        for (cat.entries, sources) |*entry, *src| {
+            if (entry.status != .inspectable) continue;
+            switch (kind) {
+                .blocks => src.inspection = inspect.inspect(gpa, entry.bytes, entry.body_offset) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Unreachable for catalog entries (bounded at 1 MiB).
+                    error.SourceTooLarge => null,
+                },
+                .content_mask => if (src.inspection) |*insp| {
+                    src.mask = try inspect.contentMask(gpa, entry.bytes, insp);
+                },
+                .passages => if (src.inspection) |*insp| {
+                    src.passages = try buildPassages(gpa, entry.bytes, insp);
+                },
+                .sentences => if (src.inspection) |*insp| {
+                    src.sentences = try buildSentences(gpa, src.mask, insp);
+                },
+            }
+        }
+    }
+    return .{ .plan = p, .sources = sources, .builds = builds };
+}
+
+fn buildPassages(gpa: std.mem.Allocator, bytes: []const u8, insp: *const inspect.Inspection) ![]const Passage {
+    var out: std.ArrayList(Passage) = .empty;
+    for (insp.blocks, 0..) |blk, i| {
+        const lines = blk.span.line_end - blk.span.line_start + 1;
+        if (lines < 2) continue;
+        var key: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, bytes[blk.span.start..blk.span.end], '\n');
+        var first = true;
+        while (it.next()) |line| {
+            if (!first) try key.append(gpa, '\n');
+            first = false;
+            try key.appendSlice(gpa, std.mem.trimEnd(u8, line, " \t\r"));
+        }
+        try out.append(gpa, .{ .block = @intCast(i), .line_count = lines, .key = try key.toOwnedSlice(gpa) });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn isWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+/// Length of a sentence terminator at `i` (`.`, `!`, `?`, or U+2026), else 0.
+fn terminatorLen(s: []const u8, i: usize) usize {
+    return switch (s[i]) {
+        '.', '!', '?' => 1,
+        0xE2 => if (std.mem.startsWith(u8, s[i..], "\u{2026}")) 3 else 0,
+        else => 0,
+    };
+}
+
+/// Length of a closing mark that may follow a terminator: emphasis markers,
+/// quotes, and brackets (ASCII and U+2019/U+201D).
+fn closerLen(s: []const u8, i: usize) usize {
+    return switch (s[i]) {
+        '*', '_', '"', '\'', ')', ']' => 1,
+        0xE2 => if (std.mem.startsWith(u8, s[i..], "\u{2019}") or std.mem.startsWith(u8, s[i..], "\u{201D}")) 3 else 0,
+        else => 0,
+    };
+}
+
+fn countWords(s: []const u8) u32 {
+    var words: u32 = 0;
+    var in_word = false;
+    var has_alnum = false;
+    for (s) |c| {
+        if (c == ' ') {
+            if (in_word and has_alnum) words += 1;
+            in_word = false;
+            has_alnum = false;
+        } else {
+            in_word = true;
+            if (std.ascii.isAlphanumeric(c) or c >= 0x80) has_alnum = true;
+        }
+    }
+    if (in_word and has_alnum) words += 1;
+    return words;
+}
+
+/// Segment every block's masked text into sentences. A sentence ends at a
+/// run of terminators, plus any closers, that is followed by whitespace or
+/// the block end; trailing text without a terminator is a sentence too.
+/// There is no abbreviation list: segmentation is purely punctuation-based.
+fn buildSentences(gpa: std.mem.Allocator, mask: []const u8, insp: *const inspect.Inspection) ![]const Sentence {
+    var out: std.ArrayList(Sentence) = .empty;
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(gpa);
+    for (insp.blocks, 0..) |blk, bi| {
+        const e: usize = blk.span.end;
+        var i: usize = blk.span.start;
+        var line = blk.span.line_start;
+        var line_start_offset: usize = i;
+        const first_in_block = out.items.len;
+        while (i < e) {
+            while (i < e and isWs(mask[i])) : (i += 1) {
+                if (mask[i] == '\n') {
+                    line += 1;
+                    line_start_offset = i + 1;
+                }
+            }
+            if (i >= e) break;
+            const start = i;
+            const start_line = line;
+            const column: u32 = @intCast(start - line_start_offset + 1);
+            var end: usize = e;
+            while (i < e) {
+                if (mask[i] == '\n') {
+                    line += 1;
+                    line_start_offset = i + 1;
+                }
+                const t = terminatorLen(mask, i);
+                if (t == 0) {
+                    i += 1;
+                    continue;
+                }
+                var j = i + t;
+                while (j < e) {
+                    const more = terminatorLen(mask, j);
+                    if (more == 0) break;
+                    j += more;
+                }
+                while (j < e) {
+                    const c = closerLen(mask, j);
+                    if (c == 0) break;
+                    j += c;
+                }
+                i = j;
+                if (j >= e or isWs(mask[j])) {
+                    end = j;
+                    break;
+                }
+            }
+            if (i >= e) {
+                end = e;
+                while (end > start and isWs(mask[end - 1])) end -= 1;
+            }
+            if (end - start > max_sentence_bytes) continue;
+            key.clearRetainingCapacity();
+            var prev_space = false;
+            for (mask[start..end]) |c| {
+                if (isWs(c)) {
+                    if (!prev_space) try key.append(gpa, ' ');
+                    prev_space = true;
+                } else {
+                    try key.append(gpa, c);
+                    prev_space = false;
+                }
+            }
+            const owned = try gpa.dupe(u8, key.items);
+            try out.append(gpa, .{
+                .block = @intCast(bi),
+                .start = @intCast(start),
+                .end = @intCast(end),
+                .line_start = start_line,
+                .line_end = line,
+                .column = column,
+                .words = countWords(owned),
+                .block_final = false,
+                .key = owned,
+            });
+        }
+        if (out.items.len > first_in_block) out.items[out.items.len - 1].block_final = true;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn ruleFor(module: rulepack.ModuleId) rulepack.Rule {
+    return .{ .id = "r", .params = switch (module) {
+        .exact_duplicate_passages => .{ .exact_duplicate_passages = .{} },
+        .repeated_sentences => .{ .repeated_sentences = .{} },
+        .literal_inventory => .{ .literal_inventory = .{ .literals = &.{"x"} } },
+        .punctuation_inventory => .{ .punctuation_inventory = .{ .characters = &.{";"} } },
+    } };
+}
+
+test "planner builds only what selected modules need, closed under dependencies" {
+    try std.testing.expectEqual(Plan.empty, plan(&.{}));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .passages }), plan(&.{ruleFor(.exact_duplicate_passages)}));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask }), plan(&.{ ruleFor(.literal_inventory), ruleFor(.punctuation_inventory) }));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .sentences }), plan(&.{ ruleFor(.repeated_sentences), ruleFor(.repeated_sentences) }));
+}
+
+fn sentencesOf(a: std.mem.Allocator, src: []const u8) ![]const Sentence {
+    const insp = try inspect.inspect(a, src, 0);
+    return buildSentences(a, try inspect.contentMask(a, src, &insp), &insp);
+}
+
+test "sentences carry exact spans, lines, columns, words, and block-final flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "Root cause reassigned. Verification status: External. **The system kept the ritual.**\n\nNo terminator here\nacross lines\n";
+    const s = try sentencesOf(a, src);
+    try std.testing.expectEqual(@as(usize, 4), s.len);
+    try std.testing.expectEqualStrings("Root cause reassigned.", src[s[0].start..s[0].end]);
+    try std.testing.expectEqualStrings("**The system kept the ritual.**", src[s[2].start..s[2].end]);
+    try std.testing.expectEqual(@as(u32, 55), s[2].column);
+    try std.testing.expect(!s[1].block_final and s[2].block_final);
+    try std.testing.expectEqual(@as(u32, 5), s[2].words);
+    try std.testing.expectEqualStrings("No terminator here across lines", s[3].key);
+    try std.testing.expectEqual(@as(u32, 3), s[3].line_start);
+    try std.testing.expectEqual(@as(u32, 4), s[3].line_end);
+    try std.testing.expect(s[3].block_final);
+}
+
+test "sentence segmentation handles ellipses, closers, inner dots, and masked markup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "Version 3.14 shipped\u{2026} \u{201C}Was it?\u{201D} Yes `x. y` done. See [it](a.b).\n";
+    const s = try sentencesOf(a, src);
+    try std.testing.expectEqual(@as(usize, 4), s.len);
+    try std.testing.expectEqualStrings("Version 3.14 shipped\u{2026}", s[0].key);
+    try std.testing.expectEqualStrings("\u{201C}Was it?\u{201D}", s[1].key);
+    try std.testing.expectEqualStrings("Yes done.", s[2].key);
+    try std.testing.expectEqualStrings("See it .", s[3].key);
+}
+
+test "passages normalize line endings and trailing spaces only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "One line\n\nVerse one  \r\n  verse two\t\r\n\n- single item\n";
+    const insp = try inspect.inspect(a, src, 0);
+    const p = try buildPassages(a, src, &insp);
+    try std.testing.expectEqual(@as(usize, 1), p.len);
+    try std.testing.expectEqualStrings("Verse one\n  verse two", p[0].key);
+    try std.testing.expectEqual(@as(u32, 2), p[0].line_count);
+}
