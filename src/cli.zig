@@ -251,7 +251,9 @@ pub const help_text =
     \\  --cooklang                    Audit lowercase .cook pages instead of .md/.mdx.
     \\                                Mutually exclusive with --textile.
     \\  --out=DIR                     Output directory (required). Tool-owned, atomic,
-    \\                                never inside the content root.
+    \\                                never inside the content root. A symlink in any
+    \\                                existing --root/--out component is refused (exit 3);
+    \\                                on macOS use /private/tmp rather than /tmp.
     \\  --policy=FILE                 Optional versioned JSON policy defining editorial
     \\                                expectations (eligible/poetry collections, placeholder
     \\                                signatures, density bands, exact mappings).
@@ -266,6 +268,10 @@ pub const help_text =
     \\  -V, --version                 Print the audit-tool id and exit.
     \\  --build-info                  Print one JSON provenance line and exit.
     \\
+    \\Every --flag=value option also accepts --flag value. Arguments are parsed left
+    \\to right: the first usage error exits 2, and -h/--help, -V/--version, or
+    \\--build-info stops parsing and ignores later arguments.
+    \\
     \\Exit codes:
     \\  0  audit completed, no selected failure class triggered
     \\  1  findings selected by --fail-on were present
@@ -277,6 +283,6 @@ pub const help_text =
     \\Examples:
     \\  zig build run -- \
     \\    --mode=poetry --root=/path/to/project --content-root=content \
-    \\    --policy=/path/to/policy.json --out=/tmp/poetry-audit
+    \\    --policy=/path/to/policy.json --out=./poetry-audit
     \\
 ;
