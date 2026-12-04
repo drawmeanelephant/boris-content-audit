@@ -1,0 +1,99 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+# Publishes the Path B binary kit described in docs/github-actions.md: one
+# native binary per CI OS plus a SHA256SUMS file, attached to the GitHub
+# release for the pushed tag. The tag must match build.zig.zon's version.
+jobs:
+  build:
+    name: build (${{ matrix.asset }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-linux
+            asset: linux-x86_64
+          - os: macos-latest
+            target: aarch64-macos
+            asset: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: drawmeanelephant/zig-zouave@2d8510d62b517fa786279562cf8b1bdcf0c47b9f
+        with:
+          version: 0.17.1
+
+      - name: Unit + fixture tests
+        run: zig build test
+
+      - name: Build release binary
+        run: |
+          zig build \
+            -Doptimize=ReleaseSafe \
+            -Dtarget=${{ matrix.target }} \
+            -Dvcs-revision="${GITHUB_SHA::7}" \
+            --prefix release-out
+
+      - name: Check tag matches built version
+        run: |
+          expected="boris-content-audit/${GITHUB_REF_NAME#v}"
+          actual="$(./release-out/bin/boris-content-audit --version)"
+          if [ "$actual" != "$expected" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match built version ${actual}" >&2
+            exit 1
+          fi
+          ./release-out/bin/boris-content-audit --build-info
+
+      - name: Stage asset
+        run: |
+          mkdir dist
+          cp release-out/bin/boris-content-audit \
+            "dist/boris-content-audit-${GITHUB_REF_NAME}-${{ matrix.asset }}"
+
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum boris-content-audit-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Binary kit for boris-content-audit ${GITHUB_REF_NAME}. Verify downloads against SHA256SUMS." \
+            dist/*
