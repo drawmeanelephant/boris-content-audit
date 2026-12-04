@@ -1,0 +1,396 @@
+//! `findings.v1.json`: the deterministic evidence document of the generic
+//! audit. The contract is docs/generic-audit.md.
+//!
+//! The document depends only on the rule pack, the audited source bytes and
+//! paths, the explicit CLI inputs, and the tool release: no clock, host
+//! path, or environment value is written, so repeat runs are byte-identical.
+
+const std = @import("std");
+const util = @import("util.zig");
+const catalog = @import("catalog.zig");
+const inspect = @import("inspect.zig");
+const indexes = @import("indexes.zig");
+const modules = @import("modules.zig");
+const rulepack = @import("rulepack.zig");
+
+pub const format_id = "boris-content-audit-findings";
+pub const schema_version: u32 = 1;
+pub const file_name = "findings.v1.json";
+/// Per-list cap for the input diagnostics lists (counts stay exact).
+pub const max_listed_inputs: usize = 1000;
+
+pub const EmitOptions = struct {
+    content_root: []const u8,
+    source_revision: ?[]const u8 = null,
+    /// Host-independent reproduction command.
+    invocation: []const u8,
+};
+
+/// Minimal pretty JSON writer: two-space indentation, with an optional
+/// compact (single-line) mode for small leaf objects such as occurrences.
+const Json = struct {
+    gpa: std.mem.Allocator,
+    buf: std.ArrayList(u8) = .empty,
+    depth: usize = 0,
+    first: bool = true,
+    after_key: bool = false,
+    compact_from: usize = std.math.maxInt(usize),
+
+    fn pre(self: *Json) !void {
+        if (self.after_key) {
+            self.after_key = false;
+            return;
+        }
+        if (self.depth > 0) {
+            if (self.depth > self.compact_from) {
+                if (!self.first) try self.buf.appendSlice(self.gpa, ", ");
+            } else {
+                if (!self.first) try self.buf.append(self.gpa, ',');
+                try self.newline();
+            }
+        }
+        self.first = false;
+    }
+
+    fn newline(self: *Json) !void {
+        try self.buf.append(self.gpa, '\n');
+        try self.buf.appendNTimes(self.gpa, ' ', self.depth * 2);
+    }
+
+    fn open(self: *Json, c: u8) !void {
+        try self.pre();
+        try self.buf.append(self.gpa, c);
+        self.depth += 1;
+        self.first = true;
+    }
+
+    fn openCompact(self: *Json, c: u8) !void {
+        try self.open(c);
+        if (self.compact_from == std.math.maxInt(usize)) self.compact_from = self.depth - 1;
+    }
+
+    fn close(self: *Json, c: u8) !void {
+        self.depth -= 1;
+        if (self.depth == self.compact_from) {
+            self.compact_from = std.math.maxInt(usize);
+        } else if (!self.first and self.depth < self.compact_from) {
+            try self.newline();
+        }
+        try self.buf.append(self.gpa, c);
+        self.first = false;
+    }
+
+    fn key(self: *Json, k: []const u8) !void {
+        try self.pre();
+        try util.appendJsonString(&self.buf, self.gpa, k);
+        try self.buf.appendSlice(self.gpa, ": ");
+        self.after_key = true;
+    }
+
+    fn str(self: *Json, s: []const u8) !void {
+        try self.pre();
+        try util.appendJsonString(&self.buf, self.gpa, s);
+    }
+
+    fn optStr(self: *Json, s: ?[]const u8) !void {
+        if (s) |v| return self.str(v);
+        try self.pre();
+        try self.buf.appendSlice(self.gpa, "null");
+    }
+
+    fn num(self: *Json, n: u64) !void {
+        try self.pre();
+        try self.buf.print(self.gpa, "{d}", .{n});
+    }
+
+    fn boolean(self: *Json, b: bool) !void {
+        try self.pre();
+        try self.buf.appendSlice(self.gpa, if (b) "true" else "false");
+    }
+
+    fn field(self: *Json, k: []const u8, v: anytype) !void {
+        try self.key(k);
+        switch (@typeInfo(@TypeOf(v))) {
+            .bool => try self.boolean(v),
+            .int, .comptime_int => try self.num(v),
+            .optional => try self.optStr(v),
+            else => try self.str(v),
+        }
+    }
+};
+
+fn digest(gpa: std.mem.Allocator, data: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "sha256:{s}", .{try util.sha256Hex(gpa, data)});
+}
+
+/// Identity of the audited inputs: every catalog entry's path, status, and
+/// content hash, in path order.
+fn corpusDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (cat.entries) |e| {
+        var h: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(e.bytes, &h, .{});
+        hasher.update(e.path);
+        hasher.update("\x00");
+        hasher.update(@tagName(e.status));
+        hasher.update("\x00");
+        hasher.update(&h);
+        hasher.update("\n");
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return std.fmt.allocPrint(gpa, "sha256:{x}", .{&out});
+}
+
+pub fn findingId(gpa: std.mem.Allocator, rule: *const rulepack.Rule, f: *const modules.Finding) ![]const u8 {
+    return digest(gpa, try std.mem.concat(gpa, u8, &.{ rule.instance_digest, "\n", @tagName(f.subject_kind), "\n", f.subject }));
+}
+
+pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack, result: *const modules.Result, opts: EmitOptions) ![]u8 {
+    var j: Json = .{ .gpa = gpa };
+    try j.open('{');
+    try j.field("format", format_id);
+    try j.field("schema_version", schema_version);
+    try j.key("tool");
+    try j.openCompact('{');
+    try j.field("release_id", util.release_id);
+    try j.field("version", util.audit_tool_version);
+    try j.close('}');
+    try j.field("invocation", opts.invocation);
+    try j.key("source");
+    try j.open('{');
+    try j.field("content_root", opts.content_root);
+    try j.field("page_family", "markdown");
+    try j.field("revision", opts.source_revision);
+    try j.close('}');
+    try j.key("rule_pack");
+    try j.open('{');
+    try j.field("pack_id", pack.pack_id);
+    try j.field("pack_version", pack.pack_version);
+    try j.field("schema_version", rulepack.supported_schema_version);
+    try j.field("digest", pack.digest);
+    try j.close('}');
+
+    try emitInputs(&j, cat, &result.indexes);
+
+    try j.key("indexes");
+    try j.openCompact('[');
+    for (indexes.build_order) |kind| {
+        if (result.indexes.plan.contains(kind)) try j.str(@tagName(kind));
+    }
+    try j.close(']');
+
+    try j.key("bounds");
+    try j.open('{');
+    try j.field("max_discovered_files", @as(u64, @import("audit.zig").max_discovered_files));
+    try j.field("max_source_bytes", @as(u64, @import("frontmatter.zig").max_source_bytes));
+    try j.field("max_corpus_bytes", @as(u64, catalog.max_corpus_bytes));
+    try j.field("max_blocks_per_source", @as(u64, inspect.max_blocks_per_source));
+    try j.field("max_sections_per_source", @as(u64, inspect.max_sections_per_source));
+    try j.field("max_sentence_bytes", @as(u64, indexes.max_sentence_bytes));
+    try j.field("max_occurrences_per_finding", @as(u64, modules.max_occurrences_per_finding));
+    try j.field("max_findings_per_rule", @as(u64, modules.max_findings_per_rule));
+    try j.field("max_listed_inputs", @as(u64, max_listed_inputs));
+    try j.close('}');
+
+    var total: u64 = 0;
+    var blocking: u64 = 0;
+    var truncated_rules: u64 = 0;
+    try j.key("rules");
+    try j.open('[');
+    for (pack.rules, result.rules) |*rule, r| {
+        total += r.findings.len;
+        if (rule.blocking) blocking += r.findings.len;
+        if (r.candidates > r.findings.len) truncated_rules += 1;
+        try j.open('{');
+        try j.field("id", rule.id);
+        try j.field("module", rule.module().name());
+        try j.field("module_version", rule.module().version());
+        try j.field("instance_digest", rule.instance_digest);
+        try j.field("severity", @tagName(rule.severity));
+        try j.field("blocking_intent", rule.blocking);
+        try j.field("finding_count", @as(u64, r.findings.len));
+        try j.field("candidate_count", r.candidates);
+        try j.field("findings_truncated", r.candidates > r.findings.len);
+        try j.close('}');
+    }
+    try j.close(']');
+
+    try j.key("summary");
+    try j.open('{');
+    try j.field("findings", total);
+    try j.field("blocking_intent_findings", blocking);
+    try j.field("truncated_rules", truncated_rules);
+    try j.close('}');
+
+    try j.key("findings");
+    try j.open('[');
+    for (pack.rules, result.rules) |*rule, r| {
+        for (r.findings) |*f| try emitFinding(&j, cat, &result.indexes, rule, f);
+    }
+    try j.close(']');
+    try j.close('}');
+    try j.buf.append(gpa, '\n');
+    return j.buf.toOwnedSlice(gpa);
+}
+
+fn emitInputs(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes) !void {
+    var inspected: u64 = 0;
+    var not_inspected: u64 = 0;
+    var with_issues: u64 = 0;
+    for (cat.entries, idx.sources) |e, s| {
+        if (e.status == .inspectable) inspected += 1 else not_inspected += 1;
+        if (s.inspection) |insp| {
+            if (insp.issues.count() > 0) with_issues += 1;
+        }
+    }
+    try j.key("inputs");
+    try j.open('{');
+    try j.field("discovered", @as(u64, cat.discovered));
+    try j.field("audited", @as(u64, cat.entries.len));
+    try j.field("inspected", inspected);
+    try j.field("discovery_truncated", cat.discovery_truncated);
+    try j.field("corpus_truncated", cat.corpus_truncated);
+    try j.field("corpus_digest", try corpusDigest(j.gpa, cat));
+
+    try j.field("not_inspected_count", not_inspected);
+    try j.key("not_inspected");
+    try j.open('[');
+    var listed: usize = 0;
+    for (cat.entries) |e| {
+        if (e.status == .inspectable) continue;
+        if (listed == max_listed_inputs) break;
+        listed += 1;
+        try j.openCompact('{');
+        try j.field("path", e.path);
+        try j.field("status", @tagName(e.status));
+        try j.field("reason", if (e.malformed) |m| m.jsonName() else null);
+        try j.close('}');
+    }
+    try j.close(']');
+
+    try j.field("skipped_entry_count", @as(u64, cat.skipped.len));
+    try j.key("skipped_entries");
+    try j.open('[');
+    for (cat.skipped[0..@min(cat.skipped.len, max_listed_inputs)]) |s| {
+        try j.openCompact('{');
+        try j.field("path", s.path);
+        try j.field("kind", @tagName(s.kind));
+        try j.close('}');
+    }
+    try j.close(']');
+
+    try j.field("inspection_issue_count", with_issues);
+    try j.key("inspection_issues");
+    try j.open('[');
+    listed = 0;
+    for (cat.entries, idx.sources) |e, s| {
+        const insp = s.inspection orelse continue;
+        if (insp.issues.count() == 0) continue;
+        if (listed == max_listed_inputs) break;
+        listed += 1;
+        try j.openCompact('{');
+        try j.field("path", e.path);
+        try j.key("issues");
+        try j.open('[');
+        for (std.meta.tags(inspect.Issue)) |issue| {
+            if (insp.issues.contains(issue)) try j.str(@tagName(issue));
+        }
+        try j.close(']');
+        try j.close('}');
+    }
+    try j.close(']');
+    try j.close('}');
+}
+
+fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, rule: *const rulepack.Rule, f: *const modules.Finding) !void {
+    try j.open('{');
+    try j.field("finding_id", try findingId(j.gpa, rule, f));
+    try j.field("rule_id", rule.id);
+    try j.field("module", rule.module().name());
+    try j.field("module_version", rule.module().version());
+    try j.field("rule_instance_digest", rule.instance_digest);
+    try j.field("severity", @tagName(rule.severity));
+    try j.field("blocking_intent", rule.blocking);
+    try j.key("subject");
+    try j.openCompact('{');
+    try j.field("kind", @tagName(f.subject_kind));
+    try j.field("text", f.subject);
+    try j.close('}');
+    try j.key("measurements");
+    try j.openCompact('{');
+    for (f.measurements) |m| try j.field(m.name, m.value);
+    try j.close('}');
+    if (f.by_collection.len > 0) {
+        try j.key("distribution");
+        try j.open('[');
+        for (f.by_collection) |c| {
+            try j.openCompact('{');
+            try j.field("collection", c.collection);
+            try j.field("occurrences", c.occurrences);
+            try j.field("records", c.records);
+            try j.field("inspected_bytes", c.inspected_bytes);
+            try j.field("per_million_bytes", if (c.inspected_bytes == 0) 0 else c.occurrences * 1_000_000 / c.inspected_bytes);
+            try j.close('}');
+        }
+        try j.close(']');
+    }
+    try j.field("occurrence_count", f.occurrence_count);
+    try j.field("occurrences_listed", @as(u64, f.occurrences.len));
+    try j.key("occurrences");
+    try j.open('[');
+    for (f.occurrences) |o| {
+        const entry = &cat.entries[o.source];
+        const insp = &idx.sources[o.source].inspection.?;
+        const blk = insp.blocks[o.block];
+        try j.openCompact('{');
+        try j.field("path", entry.path);
+        try j.field("record_id", entry.id);
+        try j.field("collection", entry.collection);
+        try j.field("block", blk.kind.jsonName());
+        try j.key("section");
+        try j.open('[');
+        for (try insp.sectionPath(j.gpa, blk.section)) |title| try j.str(title);
+        try j.close(']');
+        try j.field("byte_start", o.start);
+        try j.field("byte_end", o.end);
+        try j.field("line_start", o.line_start);
+        try j.field("line_end", o.line_end);
+        try j.field("column", o.column);
+        try j.close('}');
+    }
+    try j.close(']');
+    try j.close('}');
+}
+
+test "json writer layout is stable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var j: Json = .{ .gpa = arena.allocator() };
+    try j.open('{');
+    try j.field("a", @as(u64, 1));
+    try j.key("b");
+    try j.open('[');
+    try j.openCompact('{');
+    try j.field("x", "y");
+    try j.key("z");
+    try j.open('[');
+    try j.close(']');
+    try j.close('}');
+    try j.close(']');
+    try j.key("e");
+    try j.open('[');
+    try j.close(']');
+    try j.field("n", @as(?[]const u8, null));
+    try j.close('}');
+    try std.testing.expectEqualStrings(
+        \\{
+        \\  "a": 1,
+        \\  "b": [
+        \\    {"x": "y", "z": []}
+        \\  ],
+        \\  "e": [],
+        \\  "n": null
+        \\}
+    , j.buf.items);
+}

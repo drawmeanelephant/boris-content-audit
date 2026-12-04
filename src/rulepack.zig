@@ -1,0 +1,880 @@
+//! Closed, versioned JSON rule packs for the generic source audit.
+//!
+//! A rule pack selects native modules and supplies their parameters. It is
+//! data only: no expressions, no scripting, no query language. Every object
+//! is closed (unknown keys are rejected), every value is range-checked, and a
+//! rejected pack carries one exact diagnostic naming the JSON path, a stable
+//! code, and a detail. The full contract is docs/rule-pack-v1.md.
+//!
+//! Canonicalization resolves every default and re-serializes the pack with
+//! sorted keys and no insignificant whitespace. The pack digest is the
+//! SHA-256 of those canonical bytes. Each rule also carries an instance
+//! digest over only its behavior (module, module version, scope, params), so
+//! renaming a rule or changing its severity/blocking metadata never changes
+//! the identity of what it measures.
+
+const std = @import("std");
+const util = @import("util.zig");
+const inspect = @import("inspect.zig");
+
+pub const format_id = "boris-content-audit-rule-pack";
+pub const supported_schema_version: u32 = 1;
+pub const max_pack_bytes: usize = util.max_policy_bytes;
+pub const max_rules: usize = 128;
+pub const max_id_bytes: usize = 64;
+pub const max_description_bytes: usize = 1024;
+pub const max_collections: usize = 256;
+pub const max_collection_bytes: usize = 255;
+pub const max_literals: usize = 256;
+pub const max_literal_bytes: usize = 128;
+pub const max_characters: usize = 64;
+
+/// Native module registry. A module's version changes whenever the findings
+/// it emits for unchanged input and parameters could change.
+pub const ModuleId = enum {
+    exact_duplicate_passages,
+    repeated_sentences,
+    literal_inventory,
+    punctuation_inventory,
+
+    pub fn name(self: ModuleId) []const u8 {
+        return switch (self) {
+            .exact_duplicate_passages => "text.exact-duplicate-passages",
+            .repeated_sentences => "text.repeated-sentences",
+            .literal_inventory => "text.literal-inventory",
+            .punctuation_inventory => "text.punctuation-inventory",
+        };
+    }
+
+    pub fn version(self: ModuleId) u32 {
+        return switch (self) {
+            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory => 1,
+        };
+    }
+
+    pub fn parse(s: []const u8) ?ModuleId {
+        for (std.meta.tags(ModuleId)) |id| {
+            if (util.eql(s, id.name())) return id;
+        }
+        return null;
+    }
+};
+
+pub const Severity = enum {
+    info,
+    warning,
+
+    pub fn parse(s: []const u8) ?Severity {
+        if (util.eql(s, "info")) return .info;
+        if (util.eql(s, "warning")) return .warning;
+        return null;
+    }
+};
+
+pub const Position = enum {
+    any,
+    block_final,
+
+    pub fn parse(s: []const u8) ?Position {
+        if (util.eql(s, "any")) return .any;
+        if (util.eql(s, "block_final")) return .block_final;
+        return null;
+    }
+};
+
+pub const Scope = struct {
+    /// Sorted, unique collection names. Empty selects every collection.
+    collections: []const []const u8 = &.{},
+    blocks: inspect.BlockSet = inspect.default_blocks,
+
+    pub fn includesCollection(self: *const Scope, collection: []const u8) bool {
+        if (self.collections.len == 0) return true;
+        for (self.collections) |c| {
+            if (util.eql(c, collection)) return true;
+        }
+        return false;
+    }
+};
+
+pub const ExactDuplicatePassages = struct {
+    min_lines: u32 = 2,
+    min_records: u32 = 2,
+};
+
+pub const RepeatedSentences = struct {
+    min_words: u32 = 4,
+    min_records: u32 = 2,
+    min_occurrences: u32 = 2,
+    position: Position = .any,
+    ignore_emphasis: bool = true,
+    case_sensitive: bool = true,
+};
+
+pub const LiteralInventory = struct {
+    /// Sorted by unsigned byte order, unique under the selected case rule.
+    literals: []const []const u8,
+    case_sensitive: bool = false,
+    whole_word: bool = true,
+    min_occurrences: u32 = 1,
+};
+
+pub const PunctuationInventory = struct {
+    /// Single Unicode scalar values, sorted by code point, unique.
+    characters: []const []const u8,
+};
+
+pub const Params = union(ModuleId) {
+    exact_duplicate_passages: ExactDuplicatePassages,
+    repeated_sentences: RepeatedSentences,
+    literal_inventory: LiteralInventory,
+    punctuation_inventory: PunctuationInventory,
+};
+
+pub const Rule = struct {
+    id: []const u8,
+    description: ?[]const u8 = null,
+    severity: Severity = .info,
+    /// Repository-declared blocking intent. Data for consumers; the engine
+    /// never changes its exit status because of it.
+    blocking: bool = false,
+    scope: Scope = .{},
+    params: Params,
+    /// `sha256:<hex>` over the canonical behavior object.
+    instance_digest: []const u8 = "",
+
+    pub fn module(self: *const Rule) ModuleId {
+        return std.meta.activeTag(self.params);
+    }
+};
+
+pub const Pack = struct {
+    pack_id: []const u8,
+    pack_version: []const u8,
+    description: ?[]const u8 = null,
+    rules: []const Rule,
+    /// Canonical serialization and its `sha256:<hex>` digest.
+    canonical: []const u8,
+    digest: []const u8,
+};
+
+pub const Code = enum {
+    invalid_json,
+    duplicate_key,
+    unknown_key,
+    missing_key,
+    wrong_type,
+    invalid_value,
+    out_of_range,
+    unsupported_format,
+    unsupported_schema_version,
+    unknown_module,
+    unsupported_module_version,
+    duplicate_entry,
+    duplicate_rule_id,
+    duplicate_rule_instance,
+    too_many,
+};
+
+/// One exact rejection: `$.rules[2].params.min_words: out_of_range: ...`.
+pub const Diagnostic = struct {
+    path: []const u8 = "$",
+    code: Code = .invalid_json,
+    detail: []const u8 = "",
+
+    pub fn render(self: *const Diagnostic, gpa: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(gpa, "{s}: {s}: {s}", .{ self.path, @tagName(self.code), self.detail });
+    }
+};
+
+pub const Error = error{ InvalidRulePack, OutOfMemory };
+
+const Ctx = struct {
+    gpa: std.mem.Allocator,
+    diag: *Diagnostic,
+
+    fn fail(self: *Ctx, path: []const u8, code: Code, comptime fmt: []const u8, args: anytype) Error {
+        self.diag.* = .{ .path = path, .code = code, .detail = try std.fmt.allocPrint(self.gpa, fmt, args) };
+        return error.InvalidRulePack;
+    }
+
+    fn child(self: *Ctx, path: []const u8, key: []const u8) Error![]const u8 {
+        return std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ path, key });
+    }
+
+    fn index(self: *Ctx, path: []const u8, i: usize) Error![]const u8 {
+        return std.fmt.allocPrint(self.gpa, "{s}[{d}]", .{ path, i });
+    }
+};
+
+fn typeName(v: std.json.Value) []const u8 {
+    return switch (v) {
+        .null => "null",
+        .bool => "boolean",
+        .integer, .float, .number_string => "number",
+        .string => "string",
+        .array => "array",
+        .object => "object",
+    };
+}
+
+const Obj = struct {
+    ctx: *Ctx,
+    map: std.json.ObjectMap,
+    path: []const u8,
+
+    fn of(ctx: *Ctx, v: std.json.Value, path: []const u8) Error!Obj {
+        if (v != .object) return ctx.fail(path, .wrong_type, "expected object, found {s}", .{typeName(v)});
+        return .{ .ctx = ctx, .map = v.object, .path = path };
+    }
+
+    /// Reject the first key (in document order) outside `allowed`.
+    fn closed(self: Obj, allowed: []const []const u8) Error!void {
+        for (self.map.keys()) |key| {
+            for (allowed) |name| {
+                if (util.eql(key, name)) break;
+            } else return self.ctx.fail(try self.ctx.child(self.path, key), .unknown_key, "key is not part of the closed schema", .{});
+        }
+    }
+
+    fn get(self: Obj, key: []const u8) ?std.json.Value {
+        return self.map.get(key);
+    }
+
+    fn require(self: Obj, key: []const u8) Error!std.json.Value {
+        return self.map.get(key) orelse self.ctx.fail(try self.ctx.child(self.path, key), .missing_key, "required key is absent", .{});
+    }
+
+    fn string(self: Obj, key: []const u8, v: std.json.Value) Error![]const u8 {
+        if (v != .string) return self.ctx.fail(try self.ctx.child(self.path, key), .wrong_type, "expected string, found {s}", .{typeName(v)});
+        return v.string;
+    }
+
+    fn optBool(self: Obj, key: []const u8, default: bool) Error!bool {
+        const v = self.get(key) orelse return default;
+        if (v != .bool) return self.ctx.fail(try self.ctx.child(self.path, key), .wrong_type, "expected boolean, found {s}", .{typeName(v)});
+        return v.bool;
+    }
+
+    fn intIn(self: Obj, key: []const u8, v: std.json.Value, min: u32, max: u32) Error!u32 {
+        const p = try self.ctx.child(self.path, key);
+        switch (v) {
+            .integer => |n| {
+                if (n < min or n > max) return self.ctx.fail(p, .out_of_range, "expected integer in {d}..{d}, found {d}", .{ min, max, n });
+                return @intCast(n);
+            },
+            .number_string => return self.ctx.fail(p, .out_of_range, "expected integer in {d}..{d}", .{ min, max }),
+            else => return self.ctx.fail(p, .wrong_type, "expected integer, found {s}", .{if (v == .float) "non-integer number" else typeName(v)}),
+        }
+    }
+
+    fn optIntIn(self: Obj, key: []const u8, default: u32, min: u32, max: u32) Error!u32 {
+        const v = self.get(key) orelse return default;
+        return self.intIn(key, v, min, max);
+    }
+
+    fn optEnum(self: Obj, comptime E: type, key: []const u8, default: E, comptime expected: []const u8) Error!E {
+        const v = self.get(key) orelse return default;
+        const s = try self.string(key, v);
+        return E.parse(s) orelse self.ctx.fail(try self.ctx.child(self.path, key), .invalid_value, "expected one of " ++ expected, .{});
+    }
+
+    fn array(self: Obj, key: []const u8, v: std.json.Value, min: usize, max: usize) Error![]const std.json.Value {
+        const p = try self.ctx.child(self.path, key);
+        if (v != .array) return self.ctx.fail(p, .wrong_type, "expected array, found {s}", .{typeName(v)});
+        const items = v.array.items;
+        if (items.len < min) return self.ctx.fail(p, .out_of_range, "expected at least {d} entries", .{min});
+        if (items.len > max) return self.ctx.fail(p, .too_many, "expected at most {d} entries, found {d}", .{ max, items.len });
+        return items;
+    }
+};
+
+fn isIdByte(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-';
+}
+
+fn validId(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_id_bytes) return false;
+    if (!((s[0] >= 'a' and s[0] <= 'z') or (s[0] >= '0' and s[0] <= '9'))) return false;
+    for (s) |c| if (!isIdByte(c)) return false;
+    return true;
+}
+
+fn validVersion(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_id_bytes) return false;
+    for (s) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-' or c == '+')) return false;
+    }
+    return true;
+}
+
+fn hasControl(s: []const u8) bool {
+    for (s) |c| if (c < 0x20 or c == 0x7f) return true;
+    return false;
+}
+
+fn idField(o: Obj, key: []const u8) Error![]const u8 {
+    const s = try o.string(key, try o.require(key));
+    if (!validId(s)) return o.ctx.fail(try o.ctx.child(o.path, key), .invalid_value, "expected 1..{d} bytes of [a-z0-9._-] starting with [a-z0-9]", .{max_id_bytes});
+    return s;
+}
+
+fn descriptionField(o: Obj) Error!?[]const u8 {
+    const v = o.get("description") orelse return null;
+    const s = try o.string("description", v);
+    if (s.len > max_description_bytes or hasControl(s)) return o.ctx.fail(try o.ctx.child(o.path, "description"), .invalid_value, "expected at most {d} bytes without control characters", .{max_description_bytes});
+    return s;
+}
+
+fn lessBytes(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Sort a string list and reject the first duplicate under `eq`.
+fn sortUnique(o: Obj, key: []const u8, list: [][]const u8, comptime eq: fn ([]const u8, []const u8) bool) Error!void {
+    std.mem.sort([]const u8, list, {}, lessBytes);
+    var i: usize = 1;
+    while (i < list.len) : (i += 1) {
+        if (eq(list[i - 1], list[i])) return o.ctx.fail(try o.ctx.child(o.path, key), .duplicate_entry, "entry \"{s}\" appears more than once", .{list[i]});
+    }
+}
+
+fn parseScope(ctx: *Ctx, v: ?std.json.Value, path: []const u8) Error!Scope {
+    var scope: Scope = .{};
+    const value = v orelse return scope;
+    const o = try Obj.of(ctx, value, path);
+    try o.closed(&.{ "collections", "blocks" });
+    if (o.get("collections")) |cv| {
+        const items = try o.array("collections", cv, 0, max_collections);
+        const list = try ctx.gpa.alloc([]const u8, items.len);
+        const cpath = try ctx.child(path, "collections");
+        for (items, 0..) |item, i| {
+            const ipath = try ctx.index(cpath, i);
+            if (item != .string) return ctx.fail(ipath, .wrong_type, "expected string, found {s}", .{typeName(item)});
+            const s = item.string;
+            if (s.len == 0 or s.len > max_collection_bytes or hasControl(s) or std.mem.indexOfScalar(u8, s, '/') != null)
+                return ctx.fail(ipath, .invalid_value, "expected a top-level collection name of 1..{d} bytes without '/' or control characters", .{max_collection_bytes});
+            list[i] = s;
+        }
+        try sortUnique(o, "collections", list, util.eql);
+        scope.collections = list;
+    }
+    if (o.get("blocks")) |bv| {
+        const items = try o.array("blocks", bv, 1, std.meta.tags(inspect.BlockKind).len);
+        const bpath = try ctx.child(path, "blocks");
+        scope.blocks = .empty;
+        for (items, 0..) |item, i| {
+            const ipath = try ctx.index(bpath, i);
+            if (item != .string) return ctx.fail(ipath, .wrong_type, "expected string, found {s}", .{typeName(item)});
+            const kind = inspect.BlockKind.parse(item.string) orelse
+                return ctx.fail(ipath, .invalid_value, "expected one of heading, paragraph, blockquote, list_item, table, html, code, comment", .{});
+            if (scope.blocks.contains(kind)) return ctx.fail(bpath, .duplicate_entry, "entry \"{s}\" appears more than once", .{item.string});
+            scope.blocks.insert(kind);
+        }
+    }
+    return scope;
+}
+
+fn asciiCaseEql(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn lessAsciiFolded(_: void, a: []const u8, b: []const u8) bool {
+    return switch (std.ascii.orderIgnoreCase(a, b)) {
+        .lt => true,
+        .gt => false,
+        .eq => std.mem.order(u8, a, b) == .lt,
+    };
+}
+
+fn isSingleNonWordScalar(s: []const u8) bool {
+    if (s.len == 0) return false;
+    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return false;
+    if (len != s.len) return false;
+    const cp = std.unicode.utf8Decode(s) catch return false;
+    if (cp < 0x80) return std.ascii.isPrint(@intCast(cp)) and !std.ascii.isAlphanumeric(@intCast(cp)) and cp != ' ';
+    return true;
+}
+
+fn stringList(o: Obj, key: []const u8, min: usize, max: usize) Error![][]const u8 {
+    const items = try o.array(key, try o.require(key), min, max);
+    const list = try o.ctx.gpa.alloc([]const u8, items.len);
+    const lpath = try o.ctx.child(o.path, key);
+    for (items, 0..) |item, i| {
+        if (item != .string) return o.ctx.fail(try o.ctx.index(lpath, i), .wrong_type, "expected string, found {s}", .{typeName(item)});
+        list[i] = item.string;
+    }
+    return list;
+}
+
+fn parseParams(ctx: *Ctx, module: ModuleId, v: ?std.json.Value, path: []const u8) Error!Params {
+    const empty: std.json.Value = .{ .object = .empty };
+    const o = try Obj.of(ctx, v orelse empty, path);
+    switch (module) {
+        .exact_duplicate_passages => {
+            try o.closed(&.{ "min_lines", "min_records" });
+            return .{ .exact_duplicate_passages = .{
+                .min_lines = try o.optIntIn("min_lines", 2, 2, 1000),
+                .min_records = try o.optIntIn("min_records", 2, 2, 100_000),
+            } };
+        },
+        .repeated_sentences => {
+            try o.closed(&.{ "min_words", "min_records", "min_occurrences", "position", "ignore_emphasis", "case_sensitive" });
+            return .{ .repeated_sentences = .{
+                .min_words = try o.optIntIn("min_words", 4, 1, 64),
+                .min_records = try o.optIntIn("min_records", 2, 1, 100_000),
+                .min_occurrences = try o.optIntIn("min_occurrences", 2, 2, 1_000_000),
+                .position = try o.optEnum(Position, "position", .any, "any, block_final"),
+                .ignore_emphasis = try o.optBool("ignore_emphasis", true),
+                .case_sensitive = try o.optBool("case_sensitive", true),
+            } };
+        },
+        .literal_inventory => {
+            try o.closed(&.{ "literals", "case_sensitive", "whole_word", "min_occurrences" });
+            const case_sensitive = try o.optBool("case_sensitive", false);
+            const list = try stringList(o, "literals", 1, max_literals);
+            const lpath = try ctx.child(path, "literals");
+            for (list, 0..) |s, i| {
+                if (s.len == 0 or s.len > max_literal_bytes or hasControl(s) or s[0] == ' ' or s[s.len - 1] == ' ')
+                    return ctx.fail(try ctx.index(lpath, i), .invalid_value, "expected 1..{d} bytes without control characters or edge spaces", .{max_literal_bytes});
+            }
+            if (case_sensitive) {
+                try sortUnique(o, "literals", list, util.eql);
+            } else {
+                std.mem.sort([]const u8, list, {}, lessAsciiFolded);
+                var i: usize = 1;
+                while (i < list.len) : (i += 1) {
+                    if (asciiCaseEql(list[i - 1], list[i])) return ctx.fail(lpath, .duplicate_entry, "entry \"{s}\" duplicates \"{s}\" under case-insensitive matching", .{ list[i], list[i - 1] });
+                }
+            }
+            return .{ .literal_inventory = .{
+                .literals = list,
+                .case_sensitive = case_sensitive,
+                .whole_word = try o.optBool("whole_word", true),
+                .min_occurrences = try o.optIntIn("min_occurrences", 1, 1, 1_000_000),
+            } };
+        },
+        .punctuation_inventory => {
+            try o.closed(&.{"characters"});
+            const list = try stringList(o, "characters", 1, max_characters);
+            const cpath = try ctx.child(path, "characters");
+            for (list, 0..) |s, i| {
+                if (!isSingleNonWordScalar(s))
+                    return ctx.fail(try ctx.index(cpath, i), .invalid_value, "expected exactly one Unicode scalar that is not an ASCII letter, digit, space, or control", .{});
+            }
+            // UTF-8 byte order equals code point order.
+            try sortUnique(o, "characters", list, util.eql);
+            return .{ .punctuation_inventory = .{ .characters = list } };
+        },
+    }
+}
+
+fn parseRule(ctx: *Ctx, v: std.json.Value, path: []const u8) Error!Rule {
+    const o = try Obj.of(ctx, v, path);
+    try o.closed(&.{ "id", "description", "module", "module_version", "severity", "blocking", "scope", "params" });
+    const id = try idField(o, "id");
+    const module_name = try o.string("module", try o.require("module"));
+    const module = ModuleId.parse(module_name) orelse
+        return ctx.fail(try ctx.child(path, "module"), .unknown_module, "no native module named \"{s}\"", .{module_name});
+    const mv = try o.intIn("module_version", try o.require("module_version"), 1, std.math.maxInt(u32));
+    if (mv != module.version())
+        return ctx.fail(try ctx.child(path, "module_version"), .unsupported_module_version, "{s} implements version {d}, pack requires {d}", .{ module.name(), module.version(), mv });
+    return .{
+        .id = id,
+        .description = try descriptionField(o),
+        .severity = try o.optEnum(Severity, "severity", .info, "info, warning"),
+        .blocking = try o.optBool("blocking", false),
+        .scope = try parseScope(ctx, o.get("scope"), try ctx.child(path, "scope")),
+        .params = try parseParams(ctx, module, o.get("params"), try ctx.child(path, "params")),
+    };
+}
+
+fn parseJson(ctx: *Ctx, bytes: []const u8) Error!std.json.Value {
+    var scanner = std.json.Scanner.initCompleteInput(ctx.gpa, bytes);
+    defer scanner.deinit();
+    var json_diag: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&json_diag);
+    return std.json.parseFromTokenSourceLeaky(std.json.Value, ctx.gpa, &scanner, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.DuplicateField => ctx.fail("$", .duplicate_key, "duplicate object key at line {d} column {d}", .{ json_diag.getLine(), json_diag.getColumn() }),
+        else => ctx.fail("$", .invalid_json, "{s} at line {d} column {d}", .{ @errorName(err), json_diag.getLine(), json_diag.getColumn() }),
+    };
+}
+
+/// Parse, validate, and canonicalize a rule pack. All returned memory is
+/// owned by `gpa` (the CLI passes its process arena). On
+/// `error.InvalidRulePack`, `diag` names the first violation.
+pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) Error!Pack {
+    var ctx: Ctx = .{ .gpa = gpa, .diag = diag };
+    if (bytes.len > max_pack_bytes) return ctx.fail("$", .too_many, "rule pack exceeds {d} bytes", .{max_pack_bytes});
+    const root = try Obj.of(&ctx, try parseJson(&ctx, bytes), "$");
+
+    // Identify the document before judging its keys: a future schema may
+    // legitimately carry keys this version does not know.
+    const fmt = try root.string("format", try root.require("format"));
+    if (!util.eql(fmt, format_id)) return ctx.fail("$.format", .unsupported_format, "expected \"{s}\"", .{format_id});
+    const sv = try root.require("schema_version");
+    if (sv != .integer or sv.integer != supported_schema_version)
+        return ctx.fail("$.schema_version", .unsupported_schema_version, "expected integer {d}", .{supported_schema_version});
+    try root.closed(&.{ "format", "schema_version", "pack_id", "pack_version", "description", "rules" });
+
+    const pack_id = try idField(root, "pack_id");
+    const pack_version = try root.string("pack_version", try root.require("pack_version"));
+    if (!validVersion(pack_version)) return ctx.fail("$.pack_version", .invalid_value, "expected 1..{d} bytes of [A-Za-z0-9._+-]", .{max_id_bytes});
+    const description = try descriptionField(root);
+
+    const items = try root.array("rules", try root.require("rules"), 1, max_rules);
+    const rules = try gpa.alloc(Rule, items.len);
+    for (items, 0..) |item, i| {
+        const path = try ctx.index("$.rules", i);
+        rules[i] = try parseRule(&ctx, item, path);
+        for (rules[0..i], 0..) |prior, j| {
+            if (util.eql(prior.id, rules[i].id))
+                return ctx.fail(try ctx.child(path, "id"), .duplicate_rule_id, "rule id \"{s}\" is already used by $.rules[{d}]", .{ rules[i].id, j });
+        }
+        rules[i].instance_digest = try digestOf(gpa, try canonicalInstance(gpa, &rules[i]));
+        for (rules[0..i], 0..) |prior, j| {
+            if (util.eql(prior.instance_digest, rules[i].instance_digest))
+                return ctx.fail(path, .duplicate_rule_instance, "same module, scope, and params as $.rules[{d}]", .{j});
+        }
+    }
+
+    var pack: Pack = .{
+        .pack_id = pack_id,
+        .pack_version = pack_version,
+        .description = description,
+        .rules = rules,
+        .canonical = "",
+        .digest = "",
+    };
+    pack.canonical = try canonicalPack(gpa, &pack);
+    pack.digest = try digestOf(gpa, pack.canonical);
+    return pack;
+}
+
+// ---------------------------------------------------------------------------
+// Canonical serialization (sorted keys, defaults resolved, no whitespace)
+// ---------------------------------------------------------------------------
+
+fn digestOf(gpa: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "sha256:{s}", .{try util.sha256Hex(gpa, bytes)});
+}
+
+fn appendStringArray(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, items: []const []const u8) !void {
+    try buf.append(gpa, '[');
+    for (items, 0..) |s, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try util.appendJsonString(buf, gpa, s);
+    }
+    try buf.append(gpa, ']');
+}
+
+fn appendScope(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, scope: Scope) !void {
+    // Block names in enum order, which is also their canonical order.
+    try buf.appendSlice(gpa, "{\"blocks\":[");
+    var first = true;
+    for (std.meta.tags(inspect.BlockKind)) |kind| {
+        if (scope.blocks.contains(kind)) {
+            if (!first) try buf.append(gpa, ',');
+            first = false;
+            try util.appendJsonString(buf, gpa, kind.jsonName());
+        }
+    }
+    try buf.appendSlice(gpa, "],\"collections\":");
+    try appendStringArray(buf, gpa, scope.collections);
+    try buf.append(gpa, '}');
+}
+
+fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params) !void {
+    switch (params) {
+        .exact_duplicate_passages => |p| try buf.print(gpa, "{{\"min_lines\":{d},\"min_records\":{d}}}", .{ p.min_lines, p.min_records }),
+        .repeated_sentences => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"ignore_emphasis\":{},\"min_occurrences\":{d},\"min_records\":{d},\"min_words\":{d},\"position\":\"{s}\"}}", .{ p.case_sensitive, p.ignore_emphasis, p.min_occurrences, p.min_records, p.min_words, @tagName(p.position) }),
+        .literal_inventory => |p| {
+            try buf.print(gpa, "{{\"case_sensitive\":{},\"literals\":", .{p.case_sensitive});
+            try appendStringArray(buf, gpa, p.literals);
+            try buf.print(gpa, ",\"min_occurrences\":{d},\"whole_word\":{}}}", .{ p.min_occurrences, p.whole_word });
+        },
+        .punctuation_inventory => |p| {
+            try buf.appendSlice(gpa, "{\"characters\":");
+            try appendStringArray(buf, gpa, p.characters);
+            try buf.append(gpa, '}');
+        },
+    }
+}
+
+fn appendInstanceFields(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, rule: *const Rule) !void {
+    try buf.appendSlice(gpa, "\"module\":");
+    try util.appendJsonString(buf, gpa, rule.module().name());
+    try buf.print(gpa, ",\"module_version\":{d},\"params\":", .{rule.module().version()});
+    try appendParams(buf, gpa, rule.params);
+    try buf.appendSlice(gpa, ",\"scope\":");
+    try appendScope(buf, gpa, rule.scope);
+}
+
+/// The behavior-only object hashed into `instance_digest`.
+pub fn canonicalInstance(gpa: std.mem.Allocator, rule: *const Rule) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.append(gpa, '{');
+    try appendInstanceFields(&buf, gpa, rule);
+    try buf.append(gpa, '}');
+    return buf.toOwnedSlice(gpa);
+}
+
+fn canonicalPack(gpa: std.mem.Allocator, pack: *const Pack) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    if (pack.description) |d| {
+        try buf.appendSlice(gpa, "{\"description\":");
+        try util.appendJsonString(&buf, gpa, d);
+        try buf.appendSlice(gpa, ",\"format\":");
+    } else try buf.appendSlice(gpa, "{\"format\":");
+    try util.appendJsonString(&buf, gpa, format_id);
+    try buf.appendSlice(gpa, ",\"pack_id\":");
+    try util.appendJsonString(&buf, gpa, pack.pack_id);
+    try buf.appendSlice(gpa, ",\"pack_version\":");
+    try util.appendJsonString(&buf, gpa, pack.pack_version);
+    try buf.appendSlice(gpa, ",\"rules\":[");
+    for (pack.rules, 0..) |*rule, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try buf.print(gpa, "{{\"blocking\":{}", .{rule.blocking});
+        if (rule.description) |d| {
+            try buf.appendSlice(gpa, ",\"description\":");
+            try util.appendJsonString(&buf, gpa, d);
+        }
+        try buf.appendSlice(gpa, ",\"id\":");
+        try util.appendJsonString(&buf, gpa, rule.id);
+        try buf.append(gpa, ',');
+        try appendInstanceFields(&buf, gpa, rule);
+        try buf.print(gpa, ",\"severity\":\"{s}\"}}", .{@tagName(rule.severity)});
+    }
+    try buf.print(gpa, "],\"schema_version\":{d}}}", .{supported_schema_version});
+    return buf.toOwnedSlice(gpa);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const minimal_rule =
+    \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]}}
+;
+
+fn packWith(a: std.mem.Allocator, rules_json: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1,\"pack_id\":\"p\",\"pack_version\":\"1\",\"rules\":[{s}]}}", .{rules_json});
+}
+
+fn expectRejected(json: []const u8, path: []const u8, code: Code) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidRulePack, parse(arena.allocator(), json, &diag));
+    std.testing.expectEqualStrings(path, diag.path) catch |e| {
+        std.debug.print("diagnostic: {s}\n", .{try diag.render(arena.allocator())});
+        return e;
+    };
+    try std.testing.expectEqual(code, diag.code);
+}
+
+test "minimal pack resolves defaults into canonical bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const pack = try parse(a, try packWith(a, minimal_rule), &diag);
+    try std.testing.expectEqualStrings(
+        \\{"format":"boris-content-audit-rule-pack","pack_id":"p","pack_version":"1","rules":[{"blocking":false,"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]},"scope":{"blocks":["paragraph","blockquote","list_item"],"collections":[]},"severity":"info"}],"schema_version":1}
+    , pack.canonical);
+    try std.testing.expect(std.mem.startsWith(u8, pack.digest, "sha256:"));
+    try std.testing.expectEqual(@as(usize, "sha256:".len + 64), pack.digest.len);
+}
+
+test "canonical form is independent of key order, whitespace, and list order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const one = try parse(a,
+        \\{"format":"boris-content-audit-rule-pack","schema_version":1,"pack_id":"p","pack_version":"1",
+        \\ "rules":[{"id":"lit","module":"text.literal-inventory","module_version":1,
+        \\   "scope":{"collections":["b","a"],"blocks":["list_item","paragraph"]},
+        \\   "params":{"literals":["zeta","Alpha"],"whole_word":true}}]}
+    , &diag);
+    const two = try parse(a,
+        \\{ "rules" : [ { "params" : { "literals" : [ "Alpha", "zeta" ] , "case_sensitive": false },
+        \\   "scope":{"blocks":["paragraph","list_item"],"collections":["a","b"]},
+        \\   "module_version":1,"module":"text.literal-inventory","id":"lit" } ],
+        \\  "pack_version":"1","pack_id":"p","schema_version":1,"format":"boris-content-audit-rule-pack" }
+    , &diag);
+    try std.testing.expectEqualStrings(one.canonical, two.canonical);
+    try std.testing.expectEqualStrings(one.digest, two.digest);
+    try std.testing.expectEqualStrings(one.rules[0].instance_digest, two.rules[0].instance_digest);
+}
+
+test "instance digest ignores rule metadata but pack digest does not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const base = try parse(a, try packWith(a, minimal_rule), &diag);
+    const renamed = try parse(a, try packWith(a,
+        \\{"id":"other","severity":"warning","blocking":true,"description":"d","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]}}
+    ), &diag);
+    try std.testing.expectEqualStrings(base.rules[0].instance_digest, renamed.rules[0].instance_digest);
+    try std.testing.expect(!util.eql(base.digest, renamed.digest));
+    const changed = try parse(a, try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["–"]}}
+    ), &diag);
+    try std.testing.expect(!util.eql(base.rules[0].instance_digest, changed.rules[0].instance_digest));
+}
+
+test "every module parses with explicit params" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const pack = try parse(a, try packWith(a,
+        \\{"id":"a","module":"text.exact-duplicate-passages","module_version":1,"params":{"min_lines":3,"min_records":4}},
+        \\{"id":"b","module":"text.repeated-sentences","module_version":1,"params":{"min_words":5,"min_records":3,"min_occurrences":3,"position":"block_final","ignore_emphasis":false,"case_sensitive":false}},
+        \\{"id":"c","module":"text.literal-inventory","module_version":1,"params":{"literals":["contain"],"case_sensitive":true,"whole_word":false,"min_occurrences":2}},
+        \\{"id":"d","module":"text.punctuation-inventory","module_version":1,"params":{"characters":[";","…","—"]}}
+    ), &diag);
+    try std.testing.expectEqual(@as(usize, 4), pack.rules.len);
+    try std.testing.expectEqual(@as(u32, 3), pack.rules[0].params.exact_duplicate_passages.min_lines);
+    try std.testing.expectEqual(Position.block_final, pack.rules[1].params.repeated_sentences.position);
+    try std.testing.expect(pack.rules[2].params.literal_inventory.case_sensitive);
+    try std.testing.expectEqualStrings(";", pack.rules[3].params.punctuation_inventory.characters[0]);
+    try std.testing.expectEqualStrings("—", pack.rules[3].params.punctuation_inventory.characters[1]);
+}
+
+test "document identity errors are exact" {
+    try expectRejected("not json", "$", .invalid_json);
+    try expectRejected("[]", "$", .wrong_type);
+    try expectRejected("{\"format\":\"x\",\"schema_version\":1}", "$.format", .unsupported_format);
+    try expectRejected("{\"schema_version\":1}", "$.format", .missing_key);
+    try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":2}", "$.schema_version", .unsupported_schema_version);
+    try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1.0}", "$.schema_version", .unsupported_schema_version);
+    try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1}", "$", .duplicate_key);
+}
+
+test "closed objects reject unknown keys at their exact path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1,\"extra\":1}", "$.extra", .unknown_key);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","when":"x","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]}}
+    ), "$.rules[0].when", .unknown_key);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"],"regex":"."}}
+    ), "$.rules[0].params.regex", .unknown_key);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{"paths":[]},"params":{"characters":["—"]}}
+    ), "$.rules[0].scope.paths", .unknown_key);
+}
+
+test "rule level errors are exact" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectRejected(try packWith(a, ""), "$.rules", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"Bad Id","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]}}
+    ), "$.rules[0].id", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.regex","module_version":1}
+    ), "$.rules[0].module", .unknown_module);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":2,"params":{"characters":["—"]}}
+    ), "$.rules[0].module_version", .unsupported_module_version);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","params":{"characters":["—"]}}
+    ), "$.rules[0].module_version", .missing_key);
+    try expectRejected(try packWith(a, minimal_rule ++ "," ++ minimal_rule), "$.rules[1].id", .duplicate_rule_id);
+    try expectRejected(try packWith(a, minimal_rule ++ "," ++
+        \\{"id":"r2","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]}}
+    ), "$.rules[1]", .duplicate_rule_instance);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","severity":"error","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]}}
+    ), "$.rules[0].severity", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","blocking":"yes","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—"]}}
+    ), "$.rules[0].blocking", .wrong_type);
+}
+
+test "param and scope values are range checked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.repeated-sentences","module_version":1,"params":{"min_words":0}}
+    ), "$.rules[0].params.min_words", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.repeated-sentences","module_version":1,"params":{"min_words":4.5}}
+    ), "$.rules[0].params.min_words", .wrong_type);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.repeated-sentences","module_version":1,"params":{"min_words":99999999999999999999999}}
+    ), "$.rules[0].params.min_words", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.repeated-sentences","module_version":1,"params":{"position":"last"}}
+    ), "$.rules[0].params.position", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.exact-duplicate-passages","module_version":1,"params":{"min_lines":1}}
+    ), "$.rules[0].params.min_lines", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.literal-inventory","module_version":1,"params":{"literals":[]}}
+    ), "$.rules[0].params.literals", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.literal-inventory","module_version":1,"params":{}}
+    ), "$.rules[0].params.literals", .missing_key);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.literal-inventory","module_version":1,"params":{"literals":["Contain","contain"]}}
+    ), "$.rules[0].params.literals", .duplicate_entry);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.literal-inventory","module_version":1,"params":{"literals":["ok"," edge"]}}
+    ), "$.rules[0].params.literals[1]", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["--"]}}
+    ), "$.rules[0].params.characters[0]", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["a"]}}
+    ), "$.rules[0].params.characters[0]", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["—","—"]}}
+    ), "$.rules[0].params.characters", .duplicate_entry);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{"collections":["a/b"]},"params":{"characters":["—"]}}
+    ), "$.rules[0].scope.collections[0]", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{"collections":["a","a"]},"params":{"characters":["—"]}}
+    ), "$.rules[0].scope.collections", .duplicate_entry);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{"blocks":["prose"]},"params":{"characters":["—"]}}
+    ), "$.rules[0].scope.blocks[0]", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"scope":{"blocks":[]},"params":{"characters":["—"]}}
+    ), "$.rules[0].scope.blocks", .out_of_range);
+}
+
+test "rule count and pack size are bounded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rules: std.ArrayList(u8) = .empty;
+    for (0..max_rules + 1) |i| {
+        if (i > 0) try rules.append(a, ',');
+        try rules.print(a, "{{\"id\":\"r{d}\",\"module\":\"text.exact-duplicate-passages\",\"module_version\":1,\"params\":{{\"min_lines\":{d}}}}}", .{ i, (i % 999) + 2 });
+    }
+    try expectRejected(try packWith(a, rules.items), "$.rules", .too_many);
+    const huge = try a.alloc(u8, max_pack_bytes + 1);
+    @memset(huge, ' ');
+    try expectRejected(huge, "$", .too_many);
+}
+
+test "diagnostic renders path, code, and detail" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidRulePack, parse(a, try packWith(a,
+        \\{"id":"r","module":"text.repeated-sentences","module_version":1,"params":{"min_words":65}}
+    ), &diag));
+    try std.testing.expectEqualStrings("$.rules[0].params.min_words: out_of_range: expected integer in 1..64, found 65", try diag.render(a));
+}
