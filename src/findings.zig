@@ -18,8 +18,9 @@ pub const format_id = "boris-content-audit-findings";
 pub const schema_version: u32 = 1;
 /// The additive revision of `findings.v1.json` this build writes (the table
 /// in docs/generic-audit.md). Revision 5 added `evidence_digest` and
-/// `provenance`, which a baseline comparison requires.
-pub const revision: u32 = 5;
+/// `provenance`, which a baseline comparison requires; revision 6 added
+/// `rules[].limits_reached` and the phrase and placeholder modules.
+pub const revision: u32 = 6;
 pub const file_name = "findings.v1.json";
 /// Per-list cap for the input diagnostics lists (counts stay exact).
 pub const max_listed_inputs: usize = 1000;
@@ -240,6 +241,10 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     try j.field("max_listed_populations", @as(u64, max_listed_populations));
     try j.field("max_listed_divergences", @as(u64, max_listed_divergences));
     try j.field("max_alignment_cells", populations.max_alignment_cells);
+    try j.field("max_words_per_source", @as(u64, indexes.max_words_per_source));
+    try j.field("max_distinct_phrases", @as(u64, modules.max_distinct_phrases));
+    try j.field("max_phrase_bytes", @as(u64, modules.max_phrase_bytes));
+    try j.field("max_placeholder_bytes", @as(u64, modules.max_placeholder_bytes));
     try j.close('}');
 
     // Reviewed exceptions, matched by (rule, finding id). The finding stays
@@ -282,6 +287,15 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
         try j.openCompact('[');
         for (r.stale_exclusions) |x| try j.str(x);
         try j.close(']');
+        try j.key("limits_reached");
+        try j.openCompact('[');
+        for (try limitsReached(gpa, r)) |l| {
+            try j.openCompact('{');
+            try j.field("bound", l.bound);
+            try j.field("count", l.count);
+            try j.close('}');
+        }
+        try j.close(']');
         try j.close('}');
     }
     try j.close(']');
@@ -321,6 +335,19 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     try j.close('}');
     try j.buf.append(gpa, '\n');
     return j.buf.toOwnedSlice(gpa);
+}
+
+/// Every bound that removed evidence from a rule's result: findings past
+/// the per-rule cap, findings whose occurrence list was cut, then the
+/// module's own bounds. Bounds that removed nothing are omitted.
+pub fn limitsReached(gpa: std.mem.Allocator, r: modules.RuleResult) ![]const modules.Limit {
+    var out: std.ArrayList(modules.Limit) = .empty;
+    if (r.candidates > r.findings.len) try out.append(gpa, .{ .bound = "max_findings_per_rule", .count = r.candidates - r.findings.len });
+    var cut: u64 = 0;
+    for (r.findings) |f| cut += @intFromBool(f.occurrence_count > f.occurrences.len);
+    if (cut > 0) try out.append(gpa, .{ .bound = "max_occurrences_per_finding", .count = cut });
+    try out.appendSlice(gpa, r.limits);
+    return out.items;
 }
 
 fn emitInputs(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes) !void {

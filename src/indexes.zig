@@ -25,12 +25,14 @@ pub const IndexKind = enum {
     sentences,
     /// Declared logical populations, resolved and aligned.
     populations,
+    /// Word tokens of the content mask, with a line-start table.
+    words,
 
     fn dependencies(self: IndexKind) []const IndexKind {
         return switch (self) {
             .blocks => &.{},
             .content_mask, .passages, .populations => &.{.blocks},
-            .sentences => &.{.content_mask},
+            .sentences, .words => &.{.content_mask},
         };
     }
 };
@@ -44,6 +46,8 @@ pub fn moduleRequires(module: rulepack.ModuleId) []const IndexKind {
         .literal_inventory, .punctuation_inventory => &.{.content_mask},
         .companion_copies => &.{.populations},
         .section_fingerprints => &.{.blocks},
+        .phrase_frequency => &.{.words},
+        .placeholder_literals => &.{.content_mask},
     };
 }
 
@@ -82,7 +86,7 @@ fn addWithDependencies(p: *Plan, kind: IndexKind) void {
 }
 
 /// Build order: every index after its dependencies.
-pub const build_order = [_]IndexKind{ .blocks, .content_mask, .passages, .sentences, .populations };
+pub const build_order = [_]IndexKind{ .blocks, .content_mask, .passages, .sentences, .populations, .words };
 
 comptime {
     for (build_order, 0..) |kind, i| {
@@ -117,11 +121,44 @@ pub const Sentence = struct {
     key: []const u8,
 };
 
+/// One word of the content mask: a maximal run of word scalars (see
+/// `isWordScalar`), where a single `'` or U+2019 between two word scalars
+/// stays inside the word.
+pub const Word = struct {
+    start: u32,
+    end: u32,
+    block: u32,
+    /// The word opens its block, or a sentence terminator (`.`, `!`, `?`,
+    /// U+2026) lies between it and the previous word. Phrases never span
+    /// such a break.
+    break_before: bool,
+};
+
+/// Words indexed per source. Later words are not indexed, and the source
+/// counts as truncated for every rule that reads words.
+pub const max_words_per_source: usize = 250_000;
+
 pub const SourceIndex = struct {
     inspection: ?inspect.Inspection = null,
     mask: []const u8 = "",
     passages: []const Passage = &.{},
     sentences: []const Sentence = &.{},
+    words: []const Word = &.{},
+    words_truncated: bool = false,
+    /// Byte offset of every line start, for O(log n) line and column
+    /// lookups that never rescan a long line. Built with `words`.
+    line_starts: []const u32 = &.{},
+
+    /// 1-based line and byte column of `offset`.
+    pub fn lineColumn(self: *const SourceIndex, offset: u32) struct { line: u32, column: u32 } {
+        var lo: usize = 0;
+        var hi: usize = self.line_starts.len;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) / 2;
+            if (self.line_starts[mid] <= offset) lo = mid else hi = mid;
+        }
+        return .{ .line = @intCast(lo + 1), .column = offset - self.line_starts[lo] + 1 };
+    }
 };
 
 pub const Indexes = struct {
@@ -164,6 +201,12 @@ pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan, decls
                 .sentences => if (src.inspection) |*insp| {
                     src.sentences = try buildSentences(gpa, src.mask, insp);
                 },
+                .words => if (src.inspection) |*insp| {
+                    src.line_starts = try buildLineStarts(gpa, entry.bytes);
+                    const w = try buildWords(gpa, src.mask, insp);
+                    src.words = w.words;
+                    src.words_truncated = w.truncated;
+                },
                 .populations => unreachable,
             }
         }
@@ -187,6 +230,76 @@ fn buildPassages(gpa: std.mem.Allocator, bytes: []const u8, insp: *const inspect
         try out.append(gpa, .{ .block = @intCast(i), .line_count = lines, .key = try key.toOwnedSlice(gpa) });
     }
     return out.toOwnedSlice(gpa);
+}
+
+fn buildLineStarts(gpa: std.mem.Allocator, bytes: []const u8) ![]const u32 {
+    var out: std.ArrayList(u32) = .empty;
+    try out.append(gpa, 0);
+    for (bytes, 0..) |c, i| {
+        if (c == '\n') try out.append(gpa, @intCast(i + 1));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Word characters: ASCII letters, digits, `_`, and non-ASCII scalars
+/// outside the Latin-1 punctuation, general punctuation through
+/// miscellaneous symbols, CJK punctuation, and fullwidth ASCII punctuation
+/// ranges. Shared with whole-word literal matching.
+pub fn isWordScalar(cp: u21) bool {
+    if (cp < 0x80) return std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_';
+    return !((cp >= 0x80 and cp <= 0xBF) or (cp >= 0x2000 and cp <= 0x2BFF) or (cp >= 0x3000 and cp <= 0x303F) or (cp >= 0xFE30 and cp <= 0xFE4F) or (cp >= 0xFF00 and cp <= 0xFF0F));
+}
+
+/// The scalar at `i` and its byte length; an invalid sequence reads as one
+/// byte (a non-word scalar).
+pub fn scalarAt(s: []const u8, i: usize) struct { cp: u21, len: usize } {
+    const len = std.unicode.utf8ByteSequenceLength(s[i]) catch return .{ .cp = 0x80, .len = 1 };
+    if (i + len > s.len) return .{ .cp = 0x80, .len = 1 };
+    const cp = std.unicode.utf8Decode(s[i .. i + len]) catch return .{ .cp = 0x80, .len = 1 };
+    return .{ .cp = cp, .len = len };
+}
+
+fn apostropheLen(s: []const u8, i: usize) usize {
+    if (s[i] == '\'') return 1;
+    return if (std.mem.startsWith(u8, s[i..], "\u{2019}")) 3 else 0;
+}
+
+const WordList = struct { words: []const Word, truncated: bool };
+
+fn buildWords(gpa: std.mem.Allocator, mask: []const u8, insp: *const inspect.Inspection) !WordList {
+    var out: std.ArrayList(Word) = .empty;
+    for (insp.blocks, 0..) |blk, bi| {
+        var i: usize = blk.span.start;
+        const e: usize = blk.span.end;
+        var pending_break = true;
+        while (i < e) {
+            const sc = scalarAt(mask[0..e], i);
+            if (!isWordScalar(sc.cp)) {
+                if (terminatorLen(mask[0..e], i) > 0) pending_break = true;
+                i += sc.len;
+                continue;
+            }
+            const start = i;
+            i += sc.len;
+            while (i < e) {
+                const next = scalarAt(mask[0..e], i);
+                if (isWordScalar(next.cp)) {
+                    i += next.len;
+                    continue;
+                }
+                const ap = apostropheLen(mask[0..e], i);
+                if (ap > 0 and i + ap < e and isWordScalar(scalarAt(mask[0..e], i + ap).cp)) {
+                    i += ap;
+                    continue;
+                }
+                break;
+            }
+            if (out.items.len == max_words_per_source) return .{ .words = try out.toOwnedSlice(gpa), .truncated = true };
+            try out.append(gpa, .{ .start = @intCast(start), .end = @intCast(i), .block = @intCast(bi), .break_before = pending_break });
+            pending_break = false;
+        }
+    }
+    return .{ .words = try out.toOwnedSlice(gpa), .truncated = false };
 }
 
 fn isWs(c: u8) bool {
@@ -329,6 +442,8 @@ fn ruleFor(module: rulepack.ModuleId) rulepack.Rule {
         .punctuation_inventory => .{ .punctuation_inventory = .{ .characters = &.{";"} } },
         .companion_copies => .{ .companion_copies = .{ .populations = &.{} } },
         .section_fingerprints => .{ .section_fingerprints = .{} },
+        .phrase_frequency => .{ .phrase_frequency = .{} },
+        .placeholder_literals => .{ .placeholder_literals = .{} },
     } };
 }
 
@@ -340,6 +455,25 @@ test "planner builds only what selected modules need, closed under dependencies"
     try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .populations }), plan(&.{ruleFor(.companion_copies)}, false));
     try std.testing.expectEqual(Plan.initMany(&.{.blocks}), plan(&.{ruleFor(.section_fingerprints)}, false));
     try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .populations }), plan(&.{ruleFor(.punctuation_inventory)}, true));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .words }), plan(&.{ruleFor(.phrase_frequency)}, false));
+    try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask }), plan(&.{ruleFor(.placeholder_literals)}, false));
+}
+
+test "words keep inner apostrophes, mark sentence breaks, and resolve lines without rescans" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "Don\u{2019}t stop. The caf\u{e9}\u{2014}open `code` now\n\nNext 'quoted' x\n";
+    const insp = try inspect.inspect(a, src, 0);
+    const w = try buildWords(a, try inspect.contentMask(a, src, &insp), &insp);
+    var texts: std.ArrayList(u8) = .empty;
+    for (w.words) |word| try texts.print(a, "{s}{s}|", .{ if (word.break_before) "^" else "", src[word.start..word.end] });
+    try std.testing.expectEqualStrings("^Don\u{2019}t|stop|^The|caf\u{e9}|open|now|^Next|quoted|x|", texts.items);
+    const si: SourceIndex = .{ .line_starts = try buildLineStarts(a, src) };
+    const lc = si.lineColumn(@intCast(std.mem.indexOf(u8, src, "Next").?));
+    try std.testing.expectEqual(@as(u32, 3), lc.line);
+    try std.testing.expectEqual(@as(u32, 1), lc.column);
+    try std.testing.expectEqual(@as(u32, 6), si.lineColumn(5).column);
 }
 
 test "a punctuation-only run builds no unrelated index, and sharing rules reuse one build" {

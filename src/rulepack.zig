@@ -43,6 +43,7 @@ pub const max_relation_kinds: usize = 32;
 pub const max_mappings: usize = 100_000;
 pub const max_record_id_bytes: usize = 255;
 pub const max_continuity: usize = max_rules;
+pub const max_phrase_words: u32 = 8;
 
 /// Native module registry. A module's version changes whenever the findings
 /// it emits for unchanged input and parameters could change.
@@ -53,6 +54,8 @@ pub const ModuleId = enum {
     punctuation_inventory,
     companion_copies,
     section_fingerprints,
+    phrase_frequency,
+    placeholder_literals,
 
     pub fn name(self: ModuleId) []const u8 {
         return switch (self) {
@@ -62,12 +65,14 @@ pub const ModuleId = enum {
             .punctuation_inventory => "text.punctuation-inventory",
             .companion_copies => "population.companion-copies",
             .section_fingerprints => "structure.section-fingerprints",
+            .phrase_frequency => "text.phrase-frequency",
+            .placeholder_literals => "text.placeholder-literals",
         };
     }
 
     pub fn version(self: ModuleId) u32 {
         return switch (self) {
-            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints => 1,
+            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints, .phrase_frequency, .placeholder_literals => 1,
         };
     }
 
@@ -173,6 +178,35 @@ pub const SectionFingerprints = struct {
     titles: bool = true,
 };
 
+pub const PhraseFrequency = struct {
+    /// Words per phrase.
+    n: u32 = 3,
+    min_occurrences: u32 = 3,
+    min_records: u32 = 2,
+    case_sensitive: bool = false,
+};
+
+/// Built-in placeholder shapes. See docs/generic-audit.md.
+pub const PlaceholderClass = enum {
+    todo_markers,
+    lorem_ipsum,
+    template_tokens,
+    bracket_placeholders,
+
+    pub fn parse(s: []const u8) ?PlaceholderClass {
+        return std.meta.stringToEnum(PlaceholderClass, s);
+    }
+};
+
+pub const PlaceholderClasses = std.EnumSet(PlaceholderClass);
+
+pub const PlaceholderLiterals = struct {
+    classes: PlaceholderClasses = .full,
+    /// Extra case-sensitive literals, sorted by byte order, unique.
+    literals: []const []const u8 = &.{},
+    min_records: u32 = 1,
+};
+
 pub const Params = union(ModuleId) {
     exact_duplicate_passages: ExactDuplicatePassages,
     repeated_sentences: RepeatedSentences,
@@ -180,6 +214,8 @@ pub const Params = union(ModuleId) {
     punctuation_inventory: PunctuationInventory,
     companion_copies: CompanionCopies,
     section_fingerprints: SectionFingerprints,
+    phrase_frequency: PhraseFrequency,
+    placeholder_literals: PlaceholderLiterals,
 };
 
 /// One configured standalone-to-host mapping: explicit companion evidence.
@@ -667,6 +703,47 @@ fn parseParams(ctx: *Ctx, module: ModuleId, v: ?std.json.Value, path: []const u8
                 .titles = try o.optBool("titles", true),
             } };
         },
+        .phrase_frequency => {
+            try o.closed(&.{ "n", "min_occurrences", "min_records", "case_sensitive" });
+            return .{ .phrase_frequency = .{
+                .n = try o.optIntIn("n", 3, 2, max_phrase_words),
+                .min_occurrences = try o.optIntIn("min_occurrences", 3, 2, 1_000_000),
+                .min_records = try o.optIntIn("min_records", 2, 1, 100_000),
+                .case_sensitive = try o.optBool("case_sensitive", false),
+            } };
+        },
+        .placeholder_literals => {
+            try o.closed(&.{ "classes", "literals", "min_records" });
+            var classes: PlaceholderClasses = .full;
+            if (o.get("classes")) |cv| {
+                classes = .empty;
+                const items = try o.array("classes", cv, 0, std.meta.tags(PlaceholderClass).len);
+                const cpath = try ctx.child(path, "classes");
+                for (items, 0..) |item, i| {
+                    const ipath = try ctx.index(cpath, i);
+                    if (item != .string) return ctx.fail(ipath, .wrong_type, "expected string, found {s}", .{typeName(item)});
+                    const c = PlaceholderClass.parse(item.string) orelse return ctx.fail(ipath, .invalid_value, "expected one of todo_markers, lorem_ipsum, template_tokens, bracket_placeholders", .{});
+                    if (classes.contains(c)) return ctx.fail(cpath, .duplicate_entry, "entry \"{s}\" appears more than once", .{item.string});
+                    classes.insert(c);
+                }
+            }
+            var literals: [][]const u8 = &.{};
+            if (o.get("literals") != null) {
+                literals = try stringList(o, "literals", 0, max_literals);
+                const lpath = try ctx.child(path, "literals");
+                for (literals, 0..) |lit, i| {
+                    if (lit.len == 0 or lit.len > max_literal_bytes or hasControl(lit) or lit[0] == ' ' or lit[lit.len - 1] == ' ')
+                        return ctx.fail(try ctx.index(lpath, i), .invalid_value, "expected 1..{d} bytes without control characters or edge spaces", .{max_literal_bytes});
+                }
+                try sortUnique(o, "literals", literals, util.eql);
+            }
+            if (classes.count() == 0 and literals.len == 0) return ctx.fail(try ctx.child(path, "classes"), .out_of_range, "expected at least one class or literal", .{});
+            return .{ .placeholder_literals = .{
+                .classes = classes,
+                .literals = literals,
+                .min_records = try o.optIntIn("min_records", 1, 1, 100_000),
+            } };
+        },
     }
 }
 
@@ -1050,6 +1127,20 @@ fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params,
             try buf.print(gpa, "],\"report\":\"{s}\"}}", .{@tagName(p.report)});
         },
         .section_fingerprints => |p| try buf.print(gpa, "{{\"max_level\":{d},\"min_level\":{d},\"min_records\":{d},\"titles\":{}}}", .{ p.max_level, p.min_level, p.min_records, p.titles }),
+        .phrase_frequency => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"min_occurrences\":{d},\"min_records\":{d},\"n\":{d}}}", .{ p.case_sensitive, p.min_occurrences, p.min_records, p.n }),
+        .placeholder_literals => |p| {
+            try buf.appendSlice(gpa, "{\"classes\":[");
+            var first = true;
+            for (std.meta.tags(PlaceholderClass)) |c| {
+                if (!p.classes.contains(c)) continue;
+                if (!first) try buf.append(gpa, ',');
+                first = false;
+                try util.appendJsonString(buf, gpa, @tagName(c));
+            }
+            try buf.appendSlice(gpa, "],\"literals\":");
+            try appendStringArray(buf, gpa, p.literals);
+            try buf.print(gpa, ",\"min_records\":{d}}}", .{p.min_records});
+        },
     }
 }
 
@@ -1588,6 +1679,39 @@ test "section fingerprints params are range checked" {
     try expectRejected(try packWith(a,
         \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"scope":{"blocks":["heading"]}}
     ), "$.rules[0].scope.blocks", .invalid_value);
+}
+
+test "phrase and placeholder params canonicalize and are range checked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const pack = try parse(a, try packWith(a,
+        \\{"id":"p","module":"text.phrase-frequency","module_version":1},
+        \\{"id":"q","module":"text.placeholder-literals","module_version":1},
+        \\{"id":"r","module":"text.placeholder-literals","module_version":1,"params":{"classes":["template_tokens","todo_markers"],"literals":["ZZ","AA"]}}
+    ), &diag);
+    try std.testing.expectEqualStrings(
+        \\{"module":"text.phrase-frequency","module_version":1,"params":{"case_sensitive":false,"min_occurrences":3,"min_records":2,"n":3},"scope":{"blocks":["paragraph","blockquote","list_item"],"collections":[]}}
+    , try canonicalInstanceIn(a, &pack.rules[0], &.{}));
+    try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
+        \\"params":{"classes":["todo_markers","lorem_ipsum","template_tokens","bracket_placeholders"],"literals":[],"min_records":1}
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
+        \\"params":{"classes":["todo_markers","template_tokens"],"literals":["AA","ZZ"],"min_records":1}
+    ) != null);
+    try expectRejected(try packWith(a,
+        \\{"id":"p","module":"text.phrase-frequency","module_version":1,"params":{"n":9}}
+    ), "$.rules[0].params.n", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"p","module":"text.placeholder-literals","module_version":1,"params":{"classes":[]}}
+    ), "$.rules[0].params.classes", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"p","module":"text.placeholder-literals","module_version":1,"params":{"classes":["todo_markers","todo_markers"]}}
+    ), "$.rules[0].params.classes", .duplicate_entry);
+    try expectRejected(try packWith(a,
+        \\{"id":"p","module":"text.placeholder-literals","module_version":1,"params":{"classes":["regex"]}}
+    ), "$.rules[0].params.classes[0]", .invalid_value);
 }
 
 fn packV3(a: std.mem.Allocator, continuity: []const u8) ![]const u8 {

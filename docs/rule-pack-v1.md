@@ -115,6 +115,25 @@ Only body blocks are inspected. Frontmatter is never an audit target in v1.
 | `titles` | `true` | boolean |
 
 This module reads headings only, so its `scope` must not set `blocks`.
+
+### `text.phrase-frequency` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `n` | `3` | 2–8 words per phrase |
+| `min_occurrences` | `3` | 2–1000000 |
+| `min_records` | `2` | 1–100000 |
+| `case_sensitive` | `false` | boolean (ASCII case folding only) |
+
+### `text.placeholder-literals` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `classes` | all four | 0–4 unique names from `todo_markers`, `lorem_ipsum`, `template_tokens`, `bracket_placeholders` |
+| `literals` | `[]` | 0–256 unique case-sensitive strings, with the same grammar as `text.literal-inventory` literals |
+| `min_records` | `1` | 1–100000 |
+
+At least one class or literal is required.
 `population.companion-copies` needs population declarations, so it is
 specified with [schema 2](rule-pack-v2.md#populationcompanion-copies-version-1).
 

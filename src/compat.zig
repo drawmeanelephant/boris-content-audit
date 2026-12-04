@@ -11,6 +11,7 @@ const compat_options = @import("compat_options");
 const main = @import("main.zig");
 const util = @import("util.zig");
 const output = @import("output.zig");
+const findings_v1 = @import("findings.zig");
 
 const cases_dir = "fixtures/compat/cases";
 const golden_dir = "fixtures/compat/golden";
@@ -434,7 +435,7 @@ test "compat: finding identity ignores line churn and moves; evidence digest tra
     try std.testing.expectEqualStrings(prov(base, "catalog_digest"), prov(resectioned, "catalog_digest"));
     try std.testing.expect(!util.eql(prov(base, "content_digest"), prov(resectioned, "content_digest")));
     try std.testing.expectEqualStrings(prov(base, "rule_pack_digest"), base.object.get("rule_pack").?.object.get("digest").?.string);
-    try std.testing.expectEqual(@as(i64, 5), base.object.get("provenance").?.object.get("engine").?.object.get("findings_revision").?.integer);
+    try std.testing.expectEqual(@as(i64, findings_v1.revision), base.object.get("provenance").?.object.get("engine").?.object.get("findings_revision").?.integer);
 }
 
 fn findingsByRule(a: std.mem.Allocator, doc: std.json.Value, rule_id: []const u8) ![]const std.json.Value {
@@ -518,6 +519,27 @@ fn membershipIds(a: std.mem.Allocator, occ: std.json.ObjectMap) ![]const u8 {
         try ids.print(a, "{s}/{s};", .{ m.object.get("population_id").?.string, m.object.get("role").?.string });
     }
     return ids.items;
+}
+
+const mechanisms_root = "fixtures/mechanisms";
+const mechanisms_pack = mechanisms_root ++ "/mechanisms.rules.json";
+
+test "compat: mechanisms golden, byte-identical repeats, read-only source" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const before = try hashContentTree(io, a, mechanisms_root);
+    const out1 = try scratch.path(a, "mechanisms-1");
+    const out2 = try scratch.path(a, "mechanisms-2");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, mechanisms_root, mechanisms_pack, out1, &.{}));
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, mechanisms_root, mechanisms_pack, out2, &.{}));
+    try expectGoldenArtifacts(io, a, "mechanisms", out1, &.{"findings.v1.json"});
+    try std.testing.expectEqualStrings(try readAt(io, a, out1, "findings.v1.json"), try readAt(io, a, out2, "findings.v1.json"));
+    try std.testing.expectEqualStrings(before, try hashContentTree(io, a, mechanisms_root));
 }
 
 test "compat: populations golden, explicit grouping, divergences, and ambiguity" {
@@ -800,7 +822,7 @@ test "compat: previous findings are bounded inputs with exact contract refusals"
     const findings_bytes = try readAt(io, a, golden_dir ++ "/generic", "findings.v1.json");
     try writeAt(io, a, dir, "other-root.json", try replaceOnce(a, findings_bytes, "\"content_root\": \"content\"", "\"content_root\": \"site\""));
     try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/other-root.json", .{dir})}));
-    try writeAt(io, a, dir, "rev4.json", try replaceOnce(a, findings_bytes, "\"findings_revision\": 5", "\"findings_revision\": 4"));
+    try writeAt(io, a, dir, "rev4.json", try replaceOnce(a, findings_bytes, "\"findings_revision\": 6", "\"findings_revision\": 4"));
     try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/rev4.json", .{dir})}));
 
     // The previous findings may be the ones this run replaces; an unchanged

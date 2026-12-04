@@ -38,7 +38,7 @@ pub const Occurrence = struct {
     column: u32,
 };
 
-pub const SubjectKind = enum { passage, sentence, literal, character, population, outline };
+pub const SubjectKind = enum { passage, sentence, literal, character, population, outline, phrase, placeholder };
 
 pub const Measurement = struct { name: []const u8, value: u64 };
 
@@ -94,8 +94,15 @@ pub const Finding = struct {
     population: ?u32 = null,
 };
 
+/// A module bound that removed evidence: which bound and how much it
+/// removed, in the bound's own unit. Emitted as `rules[].limits_reached`.
+pub const Limit = struct { bound: []const u8, count: u64 };
+
 pub const RuleResult = struct {
     findings: []const Finding,
+    /// Module-specific bounds reached, in a fixed order; zero counts are
+    /// omitted.
+    limits: []const Limit = &.{},
     /// Findings that met the thresholds before `max_findings_per_rule`.
     candidates: u64,
     /// Catalog entries the rule's scope exclusions removed.
@@ -127,6 +134,8 @@ pub fn runRule(ctx: *const Context, rule: *const rulepack.Rule) !RuleResult {
         .punctuation_inventory => |p| punctuationInventory(ctx, &rule.scope, p),
         .companion_copies => |p| companionCopies(ctx, &rule.scope, p),
         .section_fingerprints => |p| sectionFingerprints(ctx, &rule.scope, p),
+        .phrase_frequency => |p| phraseFrequency(ctx, &rule.scope, p),
+        .placeholder_literals => |p| placeholderLiterals(ctx, &rule.scope, p),
     };
 }
 
@@ -210,13 +219,18 @@ const Groups = struct {
         const n = @min(kept.items.len, max_findings_per_rule);
         const findings = try ctx.gpa.alloc(Finding, n);
         for (kept.items[0..n], findings) |g, *f| {
-            const measurements = try ctx.gpa.dupe(Measurement, &.{
+            const all = [_]Measurement{
                 .{ .name = "occurrences", .value = g.count },
                 .{ .name = "records", .value = g.records },
                 .{ .name = "collections", .value = g.collections.count() },
                 .{ .name = size_name, .value = g.size },
                 .{ .name = "bytes", .value = g.key.len },
-            });
+            };
+            // An empty size name leaves the size out.
+            const measurements = if (size_name.len == 0)
+                try std.mem.concat(ctx.gpa, Measurement, &.{ all[0..3], all[4..] })
+            else
+                try ctx.gpa.dupe(Measurement, &all);
             f.* = .{
                 .subject_kind = kind,
                 .subject = g.key,
@@ -301,10 +315,7 @@ fn repeatedSentences(ctx: *const Context, scope: *const rulepack.Scope, p: rulep
 /// through miscellaneous symbols, CJK punctuation, and fullwidth ASCII
 /// punctuation ranges. So `contained—nothing` has a word boundary at the
 /// em dash.
-fn isWordScalar(cp: u21) bool {
-    if (cp < 0x80) return std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_';
-    return !((cp >= 0x80 and cp <= 0xBF) or (cp >= 0x2000 and cp <= 0x2BFF) or (cp >= 0x3000 and cp <= 0x303F) or (cp >= 0xFE30 and cp <= 0xFE4F) or (cp >= 0xFF00 and cp <= 0xFF0F));
-}
+const isWordScalar = indexes.isWordScalar;
 
 fn scalarAt(s: []const u8, i: usize) u21 {
     const len = std.unicode.utf8ByteSequenceLength(s[i]) catch return s[i];
@@ -600,6 +611,262 @@ fn companionCopies(ctx: *const Context, scope: *const rulepack.Scope, p: rulepac
         });
     }
     return .{ .findings = findings.items, .candidates = candidates };
+}
+
+// ---------------------------------------------------------------------------
+// Phrases (word n-grams)
+// ---------------------------------------------------------------------------
+
+/// Distinct phrases a rule counts. Once reached, unseen phrases are not
+/// admitted; the rule reports `max_distinct_phrases` with the occurrences
+/// it could not count.
+pub const max_distinct_phrases: usize = 1_000_000;
+/// Phrases whose normalized text is longer are not counted.
+pub const max_phrase_bytes: usize = 256;
+
+/// An occurrence spanning words `first..=last` of one source.
+fn wordsOccurrence(src: *const indexes.SourceIndex, si: usize, first: indexes.Word, last: indexes.Word) Occurrence {
+    const a = src.lineColumn(first.start);
+    return .{
+        .source = @intCast(si),
+        .block = first.block,
+        .start = first.start,
+        .end = last.end,
+        .line_start = a.line,
+        .line_end = src.lineColumn(last.end - 1).line,
+        .column = a.column,
+    };
+}
+
+/// Calls `f.phrase(si, words[i - n + 1 ..][0..n])` for every in-scope window
+/// of `n` words that stays inside one block and crosses no sentence break.
+fn forEachPhrase(ctx: *const Context, scope: *const rulepack.Scope, n: usize, f: anytype) !void {
+    for (ctx.idx.sources, 0..) |*src, si| {
+        var run_len: usize = 0;
+        for (src.words, 0..) |w, i| {
+            run_len = if (w.break_before or (i > 0 and src.words[i - 1].block != w.block)) 1 else run_len + 1;
+            if (run_len < n or !ctx.inScope(scope, si, w.block)) continue;
+            try f.phrase(si, src.words[i + 1 - n .. i + 1]);
+        }
+    }
+}
+
+/// The phrase's words joined by one space, ASCII-folded unless case
+/// sensitive. Null when longer than `max_phrase_bytes`.
+fn phraseKey(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, mask: []const u8, words: []const indexes.Word, case_sensitive: bool) !?[]const u8 {
+    buf.clearRetainingCapacity();
+    for (words, 0..) |w, i| {
+        if (buf.items.len + (w.end - w.start) + 1 > max_phrase_bytes + 1) return null;
+        if (i > 0) try buf.append(gpa, ' ');
+        const start = buf.items.len;
+        try buf.appendSlice(gpa, mask[w.start..w.end]);
+        if (!case_sensitive) for (buf.items[start..]) |*c| {
+            c.* = std.ascii.toLower(c.*);
+        };
+    }
+    return buf.items;
+}
+
+const PhraseCount = struct { count: u64 = 0, records: u64 = 0, last_source: u32 = std.math.maxInt(u32) };
+
+/// Count every phrase, keep those meeting the thresholds, then rescan to
+/// collect the kept phrases' occurrences and per-collection distribution.
+/// Memory is bounded by `max_distinct_phrases`, never by occurrences.
+fn phraseFrequency(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.PhraseFrequency) !RuleResult {
+    const gpa = ctx.gpa;
+    const Count = struct {
+        ctx: *const Context,
+        p: rulepack.PhraseFrequency,
+        map: std.StringHashMapUnmanaged(PhraseCount) = .empty,
+        buf: std.ArrayList(u8) = .empty,
+        dropped: u64 = 0,
+
+        fn phrase(self: *@This(), si: usize, words: []const indexes.Word) !void {
+            const key = try phraseKey(&self.buf, self.ctx.gpa, self.ctx.idx.sources[si].mask, words, self.p.case_sensitive) orelse return;
+            const entry = self.map.getPtr(key) orelse blk: {
+                if (self.map.count() == max_distinct_phrases) {
+                    self.dropped += 1;
+                    return;
+                }
+                const owned = try self.ctx.gpa.dupe(u8, key);
+                try self.map.put(self.ctx.gpa, owned, .{});
+                break :blk self.map.getPtr(owned).?;
+            };
+            entry.count += 1;
+            if (entry.last_source != si) {
+                entry.records += 1;
+                entry.last_source = @intCast(si);
+            }
+        }
+    };
+    var counts: Count = .{ .ctx = ctx, .p = p };
+    try forEachPhrase(ctx, scope, p.n, &counts);
+
+    const Kept = struct { key: []const u8, c: PhraseCount };
+    var kept: std.ArrayList(Kept) = .empty;
+    var it = counts.map.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.count >= p.min_occurrences and e.value_ptr.records >= p.min_records) try kept.append(gpa, .{ .key = e.key_ptr.*, .c = e.value_ptr.* });
+    }
+    std.mem.sort(Kept, kept.items, {}, struct {
+        fn less(_: void, a: Kept, b: Kept) bool {
+            if (a.c.records != b.c.records) return a.c.records > b.c.records;
+            if (a.c.count != b.c.count) return a.c.count > b.c.count;
+            return std.mem.order(u8, a.key, b.key) == .lt;
+        }
+    }.less);
+    const n = @min(kept.items.len, max_findings_per_rule);
+
+    const Collect = struct {
+        ctx: *const Context,
+        p: rulepack.PhraseFrequency,
+        index: std.StringHashMapUnmanaged(usize) = .empty,
+        tallies: []Tally,
+        collections: []CollectionCounter,
+        buf: std.ArrayList(u8) = .empty,
+
+        fn phrase(self: *@This(), si: usize, words: []const indexes.Word) !void {
+            const src = &self.ctx.idx.sources[si];
+            const key = try phraseKey(&self.buf, self.ctx.gpa, src.mask, words, self.p.case_sensitive) orelse return;
+            const fi = self.index.get(key) orelse return;
+            const collection = self.ctx.cat.entries[si].collection;
+            if (self.tallies[fi].last_source != si) self.collections[fi].see(collection);
+            try self.tallies[fi].record(self.ctx.gpa, collection, wordsOccurrence(src, si, words[0], words[words.len - 1]));
+        }
+    };
+    var collect: Collect = .{ .ctx = ctx, .p = p, .tallies = try gpa.alloc(Tally, n), .collections = try gpa.alloc(CollectionCounter, n) };
+    @memset(collect.tallies, .{});
+    @memset(collect.collections, .{});
+    for (kept.items[0..n], 0..) |k, i| try collect.index.put(gpa, k.key, i);
+    if (n > 0) try forEachPhrase(ctx, scope, p.n, &collect);
+
+    var scanned: CollectionTable = .{};
+    var truncated_sources: u64 = 0;
+    for (ctx.idx.sources, 0..) |src, si| {
+        const insp = src.inspection orelse continue;
+        var counted = false;
+        for (insp.blocks, 0..) |blk, bi| {
+            if (!ctx.inScope(scope, si, @intCast(bi))) continue;
+            (try scanned.get(gpa, ctx.cat.entries[si].collection)).inspected_bytes += blk.span.end - blk.span.start;
+            counted = true;
+        }
+        if (counted and src.words_truncated) truncated_sources += 1;
+    }
+    const rows = try scanned.sorted(gpa);
+    const findings = try gpa.alloc(Finding, n);
+    for (kept.items[0..n], findings, collect.tallies, collect.collections) |k, *f, *t, cc| {
+        f.* = try inventoryFinding(ctx, .phrase, k.key, t, rows);
+        const base = f.measurements;
+        f.measurements = try gpa.dupe(Measurement, &.{
+            base[0],
+            base[1],
+            .{ .name = "collections", .value = cc.count() },
+            .{ .name = "words", .value = p.n },
+            .{ .name = "bytes", .value = k.key.len },
+            base[2],
+            base[3],
+        });
+    }
+    var limits: std.ArrayList(Limit) = .empty;
+    if (counts.dropped > 0) try limits.append(gpa, .{ .bound = "max_distinct_phrases", .count = counts.dropped });
+    if (truncated_sources > 0) try limits.append(gpa, .{ .bound = "max_words_per_source", .count = truncated_sources });
+    return .{ .findings = findings, .candidates = kept.items.len, .limits = limits.items };
+}
+
+// ---------------------------------------------------------------------------
+// Placeholders
+// ---------------------------------------------------------------------------
+
+const todo_markers = [_][]const u8{ "FIXME", "TBA", "TBD", "TK", "TODO", "XXX" };
+/// Longest template token (`{{ … }}` or `{% … %}`) or bracket placeholder.
+pub const max_placeholder_bytes: usize = 128;
+
+fn bracketPlaceholder(content: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, content, " "), "citation needed")) return true;
+    var upper: usize = 0;
+    for (content) |c| {
+        if (std.ascii.isLower(c)) return false;
+        if (std.ascii.isUpper(c)) upper += 1;
+    }
+    return upper >= 2;
+}
+
+/// Length of the placeholder at `i` in `mask[lo..hi]`, or null.
+fn placeholderAt(p: rulepack.PlaceholderLiterals, literals: *const Dispatch, mask: []const u8, i: usize, lo: usize, hi: usize) ?usize {
+    const c = mask[i];
+    const boundary = !wordBefore(mask, lo, i);
+    if (p.classes.contains(.todo_markers) and boundary and c >= 'F' and c <= 'X') {
+        for (todo_markers) |m| {
+            if (std.mem.startsWith(u8, mask[i..hi], m) and !wordAt(mask, i + m.len, hi)) return m.len;
+        }
+    }
+    if (p.classes.contains(.lorem_ipsum) and boundary and (c == 'l' or c == 'L')) {
+        const m = "lorem ipsum";
+        if (i + m.len <= hi and std.ascii.eqlIgnoreCase(mask[i .. i + m.len], m) and !wordAt(mask, i + m.len, hi)) return m.len;
+    }
+    if (p.classes.contains(.template_tokens) and c == '{' and i + 1 < hi and (mask[i + 1] == '{' or mask[i + 1] == '%')) {
+        const close: []const u8 = if (mask[i + 1] == '{') "}}" else "%}";
+        const limit = @min(hi, i + max_placeholder_bytes);
+        var j = i + 2;
+        while (j + 1 < limit and mask[j] != '\n') : (j += 1) {
+            if (mask[j] == close[0] and mask[j + 1] == close[1]) return j + 2 - i;
+        }
+    }
+    if (p.classes.contains(.bracket_placeholders) and c == '[') {
+        const limit = @min(hi, i + max_placeholder_bytes);
+        var j = i + 1;
+        while (j < limit and mask[j] != '\n' and mask[j] != '[') : (j += 1) {
+            if (mask[j] == ']') return if (j > i + 1 and bracketPlaceholder(mask[i + 1 .. j])) j + 1 - i else null;
+        }
+    }
+    // Literals match whole words: an edge that is a word character must
+    // not continue a word in the text.
+    for (literals.table[c]) |li| {
+        const lit = p.literals[li];
+        if (!std.mem.startsWith(u8, mask[i..hi], lit)) continue;
+        if (wordAt(lit, 0, lit.len) and !boundary) continue;
+        if (wordBefore(lit, 0, lit.len) and wordAt(mask, i + lit.len, hi)) continue;
+        return lit.len;
+    }
+    return null;
+}
+
+/// Group placeholder matches by their exact text.
+fn placeholderLiterals(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.PlaceholderLiterals) !RuleResult {
+    var groups: Groups = .{};
+    const literals: Dispatch = try .init(ctx.gpa, p.literals, false);
+    for (ctx.idx.sources, 0..) |src, si| {
+        const insp = src.inspection orelse continue;
+        for (insp.blocks, 0..) |blk, bi| {
+            if (!ctx.inScope(scope, si, @intCast(bi))) continue;
+            var line = blk.span.line_start;
+            var line_start: usize = blk.span.start;
+            var i: usize = blk.span.start;
+            while (i < blk.span.end) {
+                if (src.mask[i] == '\n') {
+                    line += 1;
+                    line_start = i + 1;
+                    i += 1;
+                    continue;
+                }
+                const len = placeholderAt(p, &literals, src.mask, i, blk.span.start, blk.span.end) orelse {
+                    i += 1;
+                    continue;
+                };
+                try groups.add(ctx, src.mask[i .. i + len], 0, .{
+                    .source = @intCast(si),
+                    .block = @intCast(bi),
+                    .start = @intCast(i),
+                    .end = @intCast(i + len),
+                    .line_start = line,
+                    .line_end = line,
+                    .column = @intCast(i - line_start + 1),
+                });
+                i += len;
+            }
+        }
+    }
+    return groups.finish(ctx, .placeholder, "", 1, p.min_records);
 }
 
 // ---------------------------------------------------------------------------
@@ -967,4 +1234,84 @@ test "no Unicode normalization: composed and decomposed text stay distinct" {
     try std.testing.expectEqual(@as(usize, 1), f.len);
     try std.testing.expectEqualStrings("the caf\u{e9} kept the ledger open.", f[0].subject);
     try std.testing.expectEqual(@as(u64, 2), f[0].occurrence_count);
+}
+
+test "phrase frequency counts word n-grams within sentences with a distribution" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &.{
+        .{ .path = "lorelog/a.md", .data = "The file was closed. The File Was closed again.\n\n`the file was` in code\n" },
+        .{ .path = "lorelog/b.md", .data = "Somehow the file was\nreopened. File was. Closed.\n" },
+        .{ .path = "posts/c.md", .data = "Nothing like that here at all.\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"tri","module":"text.phrase-frequency","module_version":1,"params":{"n":3,"min_occurrences":2}},
+        \\{"id":"cased","module":"text.phrase-frequency","module_version":1,"params":{"n":3,"min_occurrences":2,"min_records":1,"case_sensitive":true}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(u32, 1), result.indexes.builds.get(.words));
+    try std.testing.expectEqual(@as(u32, 0), result.indexes.builds.get(.sentences));
+    const f = result.rules[0].findings;
+    // "the file was" crosses a line break in b.md but never a sentence
+    // break; "file was closed" appears in one record only.
+    try std.testing.expectEqual(@as(usize, 1), f.len);
+    try std.testing.expectEqualStrings("the file was", f[0].subject);
+    try std.testing.expectEqual(@as(u64, 3), f[0].occurrence_count);
+    try std.testing.expectEqual(@as(u64, 2), f[0].record_count);
+    try std.testing.expectEqualStrings("The File Was", occText(&cat, f[0].occurrences[1]));
+    const o = f[0].occurrences[2];
+    try std.testing.expectEqualStrings("the file was", occText(&cat, o));
+    try std.testing.expectEqual(@as(u32, 1), o.line_start);
+    try std.testing.expectEqual(@as(u32, 9), o.column);
+    try std.testing.expectEqualStrings("collections", f[0].measurements[2].name);
+    try std.testing.expectEqual(@as(u64, 1), f[0].measurements[2].value);
+    try std.testing.expectEqual(@as(usize, 2), f[0].by_collection.len);
+    try std.testing.expectEqual(@as(u64, 0), f[0].by_collection[1].occurrences);
+    // Case-sensitive keys split all three copies apart.
+    try std.testing.expectEqual(@as(usize, 0), result.rules[1].findings.len);
+    try std.testing.expectEqual(@as(usize, 0), result.rules[0].limits.len);
+}
+
+test "phrase frequency admits a bounded number of distinct phrases and says so" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    for (0..2_000) |i| try text.print(a, "w{d} ", .{i});
+    const cat = try testCatalog(a, &.{ .{ .path = "x/a.md", .data = text.items }, .{ .path = "x/b.md", .data = "w1 w2 w3\n" } });
+    const pack = try testPack(a,
+        \\{"id":"bi","module":"text.phrase-frequency","module_version":1,"params":{"n":2,"min_occurrences":2}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(usize, 2), result.rules[0].findings.len);
+    try std.testing.expectEqualStrings("w1 w2", result.rules[0].findings[0].subject);
+}
+
+test "placeholder literals find markers, template tokens, and bracket placeholders" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &.{
+        .{ .path = "posts/a.md", .data = "TODO: finish. Todo is fine. TODOS too. Lorem ipsum dolor.\n\nHello {{ name }} and [INSERT NAME] and [TK]\n" },
+        .{ .path = "posts/b.md", .data = "A [link](x) and [x] box and [Citation needed]. FIXME\n\n```\nTODO in code\n```\n\nSee XREF-1.\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"ph","module":"text.placeholder-literals","module_version":1,"params":{"literals":["XREF-"]}},
+        \\{"id":"only-todo","module":"text.placeholder-literals","module_version":1,"params":{"classes":["todo_markers"],"min_records":2}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(u32, 0), result.indexes.builds.get(.words));
+    var subjects: std.ArrayList(u8) = .empty;
+    for (result.rules[0].findings) |f| try subjects.print(a, "{s}|", .{f.subject});
+    try std.testing.expectEqualStrings("FIXME|Lorem ipsum|TODO|XREF-|[Citation needed]|[INSERT NAME]|[TK]|{{ name }}|", subjects.items);
+    const todo = result.rules[0].findings[2];
+    try std.testing.expectEqual(@as(u64, 1), todo.occurrence_count);
+    try std.testing.expectEqual(@as(u32, 1), todo.occurrences[0].column);
+    try std.testing.expectEqualStrings("occurrences,records,collections,bytes", blk: {
+        var names: std.ArrayList(u8) = .empty;
+        for (todo.measurements, 0..) |m, i| try names.print(a, "{s}{s}", .{ if (i > 0) "," else "", m.name });
+        break :blk names.items;
+    });
+    try std.testing.expectEqual(@as(usize, 0), result.rules[1].findings.len);
 }

@@ -1,0 +1,22 @@
+{
+  "format": "boris-content-audit-rule-pack",
+  "schema_version": 1,
+  "pack_id": "mechanisms-sample",
+  "pack_version": "2026.12.0",
+  "description": "Exercises the slice 4 mechanisms over fixtures/mechanisms/content.",
+  "rules": [
+    {
+      "id": "repeated-phrases",
+      "description": "Four-word phrases used in at least two records.",
+      "module": "text.phrase-frequency",
+      "module_version": 1,
+      "params": { "n": 4, "min_occurrences": 2, "min_records": 2 }
+    },
+    {
+      "id": "placeholders",
+      "description": "Placeholder text left in prose.",
+      "module": "text.placeholder-literals",
+      "module_version": 1
+    }
+  ]
+}

@@ -20,6 +20,7 @@ when they read an index.
 | `passages` | `blocks` | Every block of two or more lines, with normalized exact text. |
 | `sentences` | `content_mask` | Sentences segmented from the mask. |
 | `populations` | `blocks` | Declared [populations](populations.md), resolved and aligned. Built when the pack declares populations. |
+| `words` | `content_mask` | Word tokens per source, with sentence breaks, and a line-start table. |
 
 | Module | Reads |
 | --- | --- |
@@ -29,6 +30,8 @@ when they read an index.
 | `text.punctuation-inventory` | `content_mask` |
 | `population.companion-copies` | `populations` |
 | `structure.section-fingerprints` | `blocks` |
+| `text.phrase-frequency` | `words` |
+| `text.placeholder-literals` | `content_mask` |
 
 For example, a pack that has only inventory rules never segments sentences.
 
@@ -135,6 +138,56 @@ structure shape such as `#\n##\n##`.
 Measurements: `occurrences`, `records`, `collections`, `headings`, `bytes`.
 Findings are ordered like repetition findings.
 
+### Words
+
+The `words` index splits the content mask of every block into words. A word
+is a maximal run of word characters (as defined for `text.literal-inventory`
+below), and a single `'` or U+2019 between two word characters stays inside
+the word, so `don’t` is one word and `well-known` is two. A word has a
+sentence break before it when it opens its block or when a `.`, `!`, `?`, or
+`…` lies between it and the previous word. The index stores at most 250,000
+words per source; a source over the bound is reported by every rule that
+reads it (see `limits_reached`).
+
+### `text.phrase-frequency` v1
+
+A phrase is `n` consecutive words of one in-scope block with no sentence
+break between them. Line breaks inside a block do not break a phrase. The
+key is the words joined by one space, ASCII case-folded unless
+`case_sensitive` is true. Phrases over 256 bytes are not counted. A finding
+is a key with at least `min_occurrences` occurrences in at least
+`min_records` records. Each occurrence spans the original bytes from the
+first word's start to the last word's end.
+
+Measurements: `occurrences`, `records`, `collections`, `words` (`n`),
+`bytes` (of the key), `inspected_bytes`, and `per_million_bytes`. The
+finding has the same per-collection `distribution` as the inventories.
+Findings are ordered like repetition findings.
+
+The module counts at most 1,000,000 distinct phrases per rule. After that,
+unseen phrases are not counted, and the rule reports the bound
+`max_distinct_phrases` with the number of occurrences it could not count.
+The occurrence lists come from a second scan for the kept phrases only, so
+memory grows with distinct phrases, never with occurrences.
+
+### `text.placeholder-literals` v1
+
+The module finds placeholder text in the content mask of in-scope blocks
+and groups the matches by their exact text. The classes are closed shapes,
+not patterns a pack can write:
+
+| Class | Matches |
+| --- | --- |
+| `todo_markers` | The whole words `TODO`, `TBD`, `TBA`, `FIXME`, `XXX`, and `TK`, case-sensitive. `Todo` and `TODOS` do not match. |
+| `lorem_ipsum` | `lorem ipsum`, ASCII case-insensitive, at word boundaries. |
+| `template_tokens` | `{{ … }}` or `{% … %}` on one line, at most 128 bytes. |
+| `bracket_placeholders` | `[ … ]` on one line, at most 128 bytes, with no nested `[`, whose content has at least two ASCII capitals and no ASCII lowercase letter (`[TK]`, `[INSERT NAME]`), or is `citation needed` in any ASCII case. Link text is masked, so links never match. |
+
+Each of `literals` matches exactly, and an edge that is a word character
+must not continue a word in the text. A finding is a matched text in at
+least `min_records` records. Measurements: `occurrences`, `records`,
+`collections`, `bytes`. Findings are ordered like repetition findings.
+
 ## `findings.v1.json`
 
 The output directory holds exactly the ownership marker and
@@ -171,7 +224,8 @@ the order shown below. Every number is an integer.
   "rules": [ { "id": "…", "module": "…", "module_version": 1, "instance_digest": "sha256:…",
                "severity": "warning", "blocking_intent": true,
                "finding_count": 2, "candidate_count": 2, "findings_truncated": false,
-               "excluded_sources": 0, "stale_exclusions": [] } ],
+               "excluded_sources": 0, "stale_exclusions": [],
+               "limits_reached": [{"bound": "max_occurrences_per_finding", "count": 1}] } ],
   "summary": { "findings": 11, "blocking_intent_findings": 2, "truncated_rules": 0,
                "excepted_findings": 1, "unmatched_exceptions": 0 },
   "findings": [ {
@@ -242,13 +296,14 @@ Every occurrence ends with its memberships:
 | `finding_id` | SHA-256 over `rule_instance_digest`, the subject kind, and the subject text. It is stable when the rule is renamed or its severity or blocking intent changes, and when unrelated sources change. Source locations are evidence, not identity: moving a passage, or adding lines above it, keeps its finding id. |
 | `evidence_digest` | SHA-256 over the finding's evidence without byte, line, and column positions: the measurements, the distribution, the population status and listed divergences, `occurrence_count`, and each listed occurrence's path, record id, collection, block kind, section path, and memberships. Two runs with equal finding ids and equal evidence digests observed the same thing in the same records and sections. Line churn does not change it. Moving an occurrence to another section or record does. The serialization is internal; compare digests for equality only. |
 | `blocking_intent` | The rule's `blocking` flag. It is data for consumers. The engine exit status ignores it. |
-| `subject` | `passage`, `sentence`, `literal`, `character`, `population`, or `outline`, with the normalized text that the finding groups or counts. |
+| `subject` | `passage`, `sentence`, `literal`, `character`, `population`, `outline`, `phrase`, or `placeholder`, with the normalized text that the finding groups or counts. |
 | `measurements` | Module-specific integers in a fixed order (see [Modules](#modules)). |
 | `distribution` | Inventory modules only: one row per in-scope collection, sorted by name. Each row has `collection`, `occurrences`, `records`, `inspected_bytes`, and `per_million_bytes`. |
 | `occurrences[]` | Exact locations in the original file: content-root-relative `path`, `record_id` (explicit or path-derived id, or `null`), `collection`, the block kind, the heading `section` path, the byte span `[byte_start, byte_end)`, the 1-based inclusive line range, and the 1-based byte `column` of `byte_start`. |
 | `occurrences_listed` | The number of listed occurrences. It is less than `occurrence_count` only when the 500-location cap applies. |
 | `rules[].excluded_sources` | Catalog entries that the rule's [scoped exclusions](rule-pack-v2.md#scoped-exclusions) removed from that rule. |
 | `rules[].stale_exclusions` | Exclusion entries that matched no catalog entry: paths first, then record ids, each sorted. |
+| `rules[].limits_reached` | Every bound that removed evidence from the rule, with a count in the bound's unit: `max_findings_per_rule` (findings dropped), `max_occurrences_per_finding` (findings whose occurrence list was cut), then module bounds such as `max_distinct_phrases` (occurrences not counted) and `max_words_per_source` (in-scope sources whose words were cut). Empty when the result is complete. |
 | `exception` | The [reviewed exception](rule-pack-v2.md#reviewed-exceptions) for this finding, or `null`. The finding and its measurements are unchanged. |
 | `summary.excepted_findings` | Findings that have an exception. They are still counted in `findings` and `blocking_intent_findings`. |
 | `exceptions` | Every exception in the pack, sorted by id, with `matched` false when no emitted finding has that rule and finding id. |
@@ -275,6 +330,7 @@ requires a new file name and schema version (`findings.v2.json`).
 | 3 | `occurrences[].memberships`, top-level `populations`, the `bounds` keys `max_listed_populations`, `max_listed_divergences`, and `max_alignment_cells`, and the `population.companion-copies` finding keys `population`, `divergence_count`, `divergences_listed`, and `divergences` (after `measurements`, where inventory findings have `distribution`). |
 | 4 | The `structure.section-fingerprints` module and the `outline` subject kind. No existing key changed. |
 | 5 | `findings[].evidence_digest` (after `exception`) and top-level `provenance` (after `populations`). Finding ids and instance digests did not change. |
+| 6 | `rules[].limits_reached`, the `words` index, the `text.phrase-frequency` and `text.placeholder-literals` modules, the `phrase` and `placeholder` subject kinds, and the `bounds` keys `max_words_per_source`, `max_distinct_phrases`, `max_phrase_bytes`, and `max_placeholder_bytes`. Existing finding ids, instance digests, and evidence digests did not change. |
 
 Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
 control bytes are escaped, and invalid bytes in paths use surrogate escapes.
@@ -330,6 +386,10 @@ Byte counting wraps the run allocator only when `--run-cost` is given.
 | Populations listed | 50,000 | The first 50,000 in id order are listed. `population_count` stays exact. |
 | Divergences per population finding | 500 | The first 500 in alignment order are listed. `divergence_count` stays exact. |
 | Alignment table | 4,000,000 cells | The population's copy is `comparison_limit`. |
+| Words per source | 250,000 | Later words are not indexed. Rules that read words report `max_words_per_source`. |
+| Distinct phrases per rule | 1,000,000 | Unseen phrases are not counted. The rule reports `max_distinct_phrases`. |
+| Phrase key | 256 bytes | Longer phrases are not counted. |
+| Template token or bracket placeholder | 128 bytes | Longer spans do not match. |
 
 Source, block, and section bounds are in
 [source-inspection.md](source-inspection.md).
