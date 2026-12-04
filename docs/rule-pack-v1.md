@@ -45,7 +45,8 @@ or `2e0`).
 `format` and `schema_version` are checked before unknown keys, so a future
 schema is reported as `unsupported_schema_version`, not as unknown keys.
 This build also reads [schema version 2](rule-pack-v2.md), which adds scoped
-exclusions and reviewed exceptions.
+exclusions and reviewed exceptions, and [schema version 3](rule-pack-v3.md),
+which adds continuity declarations.
 
 ### Rule
 
@@ -143,7 +144,7 @@ exits 4 for a missing, unreadable, or rejected rule pack.
 | `out_of_range` | An integer or list length is outside its range. |
 | `too_many` | A list, or the document (over 1 MiB), exceeds its bound. |
 | `unsupported_format` | `format` is not `boris-content-audit-rule-pack`. |
-| `unsupported_schema_version` | `schema_version` is not an integer this build reads (`1` or `2`). |
+| `unsupported_schema_version` | `schema_version` is not an integer this build reads (`1`, `2`, or `3`). |
 | `unknown_module` | No native module has that name. |
 | `unsupported_module_version` | The pack pins a module version this build does not implement. |
 | `duplicate_entry` | A list repeats an entry. |

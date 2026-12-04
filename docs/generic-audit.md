@@ -139,7 +139,10 @@ Findings are ordered like repetition findings.
 
 The output directory holds exactly the ownership marker and
 `findings.v1.json`, plus `baseline.v1.json` when `--previous-findings` is
-given (see [baselines.md](baselines.md)). The document depends only on the rule pack, the audited
+given (see [baselines.md](baselines.md)) and `run-cost.v1.json` when
+`--run-cost` is given (see [Run cost](#run-cost)), and
+`scan-conformance.v1.json` when `--scan-model` is given (see
+[scan-conformance.md](scan-conformance.md)). The document depends only on the rule pack, the audited
 paths and bytes, the explicit `--content-root` and `--revision` values, and
 the tool release. It contains no timestamps, host paths, or environment
 values, so repeat runs over unchanged input are byte-identical. Keys appear in
@@ -275,6 +278,34 @@ requires a new file name and schema version (`findings.v2.json`).
 
 Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
 control bytes are escaped, and invalid bytes in paths use surrogate escapes.
+
+## Run cost
+
+`--run-cost` also writes `run-cost.v1.json`. It is **noncanonical**: its
+durations differ on every run, so it is never byte-stable and no other
+document depends on it. Without the flag the run reads no clock.
+
+```json
+{
+  "format": "boris-content-audit-run-cost",
+  "schema_version": 1,
+  "canonical": false,
+  "tool": {"release_id": "boris-content-audit/0.2.0", "version": "0.2.0"},
+  "volume": {"sources": 12, "inspected": 11, "source_bytes": 5120, "rules": 4, "findings": 10, "previous_findings": 11},
+  "total": {"wall_ns": 2100000, "cpu_ns": 1900000},
+  "phases": [
+    {"kind": "input", "name": "rule_pack", "wall_ns": 41000, "cpu_ns": 40000},
+    {"kind": "index", "name": "blocks", "wall_ns": 310000, "cpu_ns": 300000},
+    {"kind": "rule", "name": "cross-record-verse", "wall_ns": 52000, "cpu_ns": 50000}
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `volume` | Catalog entries, inspected sources, source bytes read, rules, current findings, and previous findings (`null` without `--previous-findings`). |
+| `total` | From the start of generic mode to the manifest, on the monotonic (`wall_ns`) and process CPU (`cpu_ns`) clocks. Publishing the output is not included. |
+| `phases` | In execution order: `input` (`rule_pack`, `previous_findings`), `catalog` (`load`), `index` (one per built index), `rule` (one per rule id), and `emit` (`findings.v1.json`, which includes identity and evidence digests, and `baseline.v1.json`). |
 
 ## Bounds
 

@@ -51,7 +51,8 @@ Each current rule is matched with the previous rules in this order:
 | --- | --- | --- |
 | `same` | A previous rule has the same instance digest and id. | Compared by subject. |
 | `renamed` | A previous rule has the same instance digest and another id. | Compared by subject. |
-| `instance_changed` | No previous rule has the same instance digest, and one has the same id. | Not compared. |
+| `continued` | The pack declares [continuity](rule-pack-v3.md) from a previous instance digest to this rule, and the previous document has that instance. | Compared by subject across the migration. |
+| `instance_changed` | No previous rule has the same instance digest or a declared predecessor, and one has the same id. | Not compared. |
 | `added` | No previous rule has the same instance digest or id. | Not compared. |
 | `removed` | A previous rule that no current rule matched. | Not compared. |
 
@@ -59,12 +60,17 @@ An instance digest covers the module version, the parameters, the effective
 scope, and the inspection semantics (see
 [rule-pack-v1.md](rule-pack-v1.md#canonical-form-and-digests)). So a changed
 threshold, scope, exclusion, normalization switch, or module version is
-`instance_changed`, never a set of resolved findings and new findings.
+`instance_changed`, never a set of resolved findings and new findings. When
+the change is deliberate, the pack can declare continuity, and the findings
+are compared by subject. The engine never infers continuity from ids, names,
+or similar subjects.
 
 ## Classes
 
 Two findings are the same when their rule instances match and their subjects
-are equal, which is when their `finding_id`s are equal. Source locations are
+are equal, which is when their `finding_id`s are equal. Across a declared
+continuity the subjects are compared, and the two finding ids differ because
+the instances differ. Source locations are
 not compared, so moving a passage keeps it matched.
 
 | Class | Meaning |
@@ -73,7 +79,7 @@ not compared, so moving a passage keeps it matched.
 | `unchanged` | Same subject, same `evidence_digest`. Only byte, line, and column positions can differ. |
 | `evidence_changed` | Same subject; the measurements, records, sections, or memberships differ. |
 | `no_longer_observed` | The rule instance is still measured, and this subject is not observed. |
-| `excluded_by_rulepack` | The rule that observed it was removed from the pack. |
+| `excluded_by_rulepack` | The rule that observed it was removed from the pack, or its declared successor no longer measures it: an inventory subject that the successor does not list, or an occurrence in a collection, path, record, or block kind that the successor's scope excludes. |
 | `rule_instance_changed` | The rule id is the same, but its instance changed, so the subject is not compared. Current and previous findings of the rule are listed separately. |
 | `rule_added` | The rule is new, so there is nothing earlier to compare with. |
 | `beyond_finding_cap` | The finding would be `introduced` or `no_longer_observed`, but the side where it is absent hit the 5,000-finding cap for its rule, so the absence is not evidence. |
@@ -94,20 +100,24 @@ documents and the tool release, so repeat runs are byte-identical.
                 "catalog_digest": "sha256:…", "content_digest": "sha256:…", "findings": 11 },
   "current": { "…": "the same keys for this run" },
   "changed": {"engine": false, "rule_pack": true, "catalog": true, "content": true},
-  "rules": [ {"status": "renamed", "rule_id": "aphorism-endings", "previous_rule_id": "aphorism-generic-endings",
+  "rules": [ {"status": "continued", "continuity": "dash-rule-split", "rule_id": "dashes", "previous_rule_id": "dash-distribution",
               "instance_digest": "sha256:…", "previous_instance_digest": "sha256:…"} ],
+  "continuity": [ {"id": "dash-rule-split", "rule_id": "dashes", "from_instance_digest": "sha256:…",
+                   "reason": "…", "matched": true} ],
   "summary": {"introduced": 1, "unchanged": 2, "evidence_changed": 1, "no_longer_observed": 1,
               "excluded_by_rulepack": 3, "rule_instance_changed": 9, "rule_added": 1, "beyond_finding_cap": 0},
   "findings": [ {"class": "evidence_changed", "rule_id": "aphorism-endings", "previous_rule_id": "aphorism-generic-endings",
                  "subject": {"kind": "sentence", "text": "…"},
                  "finding_id": "sha256:…", "previous_finding_id": "sha256:…",
-                 "evidence_digest": "sha256:…", "previous_evidence_digest": "sha256:…"} ]
+                 "evidence_digest": "sha256:…", "previous_evidence_digest": "sha256:…", "continuity": null} ]
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `rules` | Current rules in pack order, then removed previous rules in their order. A key for a side that has no rule is `null`. |
+| `rules[].continuity`, `findings[].continuity` | The id of the declaration the match crossed, or `null`. |
+| `continuity` | Every declaration in the pack, sorted by id, with `matched` false when the previous document has no rule with its `from_instance_digest`. An unmatched declaration has no effect. |
 | `summary` | The count of each class, in the order above. |
 | `findings` | Current findings in `findings.v1.json` order, then previous findings that matched nothing, in their order. A key for a side that has no finding is `null`. |
 
@@ -117,3 +127,6 @@ the sample pack over [`fixtures/generic/`](../fixtures/generic/) compared with
 [`fixtures/baseline/`](../fixtures/baseline/), where one record was added, a
 passage moved, a verse was removed, and the pack renamed, re-parameterized,
 removed, and added one rule each.
+[`fixtures/compat/golden/baseline-continued/baseline.v1.json`](../fixtures/compat/golden/baseline-continued/baseline.v1.json)
+pins a schema 3 pack ([`fixtures/baseline/continued.rules.json`](../fixtures/baseline/continued.rules.json))
+that migrates the dash rule and declares one continuity that matches nothing.
