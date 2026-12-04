@@ -19,10 +19,11 @@ const inspect = @import("inspect.zig");
 
 pub const format_id = "boris-content-audit-rule-pack";
 /// Schema versions this build reads. Version 2 is version 1 plus scoped
-/// exclusions and reviewed exceptions (docs/rule-pack-v2.md); a version 1
-/// pack canonicalizes to the same bytes it always did.
+/// exclusions and reviewed exceptions (docs/rule-pack-v2.md); version 3 is
+/// version 2 plus continuity declarations (docs/rule-pack-v3.md). A pack
+/// canonicalizes to the same bytes it always did for its own version.
 pub const min_schema_version: u32 = 1;
-pub const max_schema_version: u32 = 2;
+pub const max_schema_version: u32 = 3;
 pub const max_pack_bytes: usize = util.max_policy_bytes;
 pub const max_rules: usize = 128;
 pub const max_id_bytes: usize = 64;
@@ -41,6 +42,7 @@ pub const max_host_sections: usize = 64;
 pub const max_relation_kinds: usize = 32;
 pub const max_mappings: usize = 100_000;
 pub const max_record_id_bytes: usize = 255;
+pub const max_continuity: usize = max_rules;
 
 /// Native module registry. A module's version changes whenever the findings
 /// it emits for unchanged input and parameters could change.
@@ -261,6 +263,18 @@ pub const Exception = struct {
     reason: []const u8,
 };
 
+/// A continuity declaration (schema 3): the pack author states that a rule
+/// deliberately replaces an earlier rule instance, so a baseline comparison
+/// matches the two by subject. The engine never infers this.
+pub const Continuity = struct {
+    id: []const u8,
+    /// Index into `Pack.rules` of the successor rule.
+    rule: usize,
+    /// `sha256:<hex>` instance digest of the predecessor rule.
+    from_instance_digest: []const u8,
+    reason: []const u8,
+};
+
 pub const Pack = struct {
     schema_version: u32 = 1,
     pack_id: []const u8,
@@ -271,6 +285,8 @@ pub const Pack = struct {
     exceptions: []const Exception = &.{},
     /// Sorted by id.
     populations: []const PopulationDecl = &.{},
+    /// Sorted by id.
+    continuity: []const Continuity = &.{},
     /// Canonical serialization and its `sha256:<hex>` digest.
     canonical: []const u8,
     digest: []const u8,
@@ -831,6 +847,42 @@ fn parseExceptions(ctx: *Ctx, root: Obj, rules: []const Rule) Error![]const Exce
     return out;
 }
 
+fn lessContinuity(_: void, a: Continuity, b: Continuity) bool {
+    return std.mem.order(u8, a.id, b.id) == .lt;
+}
+
+fn parseContinuity(ctx: *Ctx, root: Obj, rules: []const Rule) Error![]const Continuity {
+    const v = root.get("continuity") orelse return &.{};
+    const items = try root.array("continuity", v, 0, max_continuity);
+    const out = try ctx.gpa.alloc(Continuity, items.len);
+    for (items, out, 0..) |item, *c, i| {
+        const path = try ctx.index("$.continuity", i);
+        const o = try Obj.of(ctx, item, path);
+        try o.closed(&.{ "id", "rule", "from_instance_digest", "reason" });
+        const id = try idField(o, "id");
+        const rule_id = try idField(o, "rule");
+        const rule = for (rules, 0..) |r, ri| {
+            if (util.eql(r.id, rule_id)) break ri;
+        } else return ctx.fail(try ctx.child(path, "rule"), .unknown_rule, "no rule has id \"{s}\"", .{rule_id});
+        const from = try o.string("from_instance_digest", try o.require("from_instance_digest"));
+        if (!validFindingId(from)) return ctx.fail(try ctx.child(path, "from_instance_digest"), .invalid_value, "expected sha256: followed by 64 lowercase hex digits", .{});
+        for (rules, 0..) |r, ri| {
+            if (util.eql(r.instance_digest, from)) return ctx.fail(try ctx.child(path, "from_instance_digest"), .invalid_value, "is the instance of $.rules[{d}], which is still in this pack", .{ri});
+        }
+        const reason = try o.string("reason", try o.require("reason"));
+        if (reason.len == 0 or reason.len > max_reason_bytes or hasControl(reason))
+            return ctx.fail(try ctx.child(path, "reason"), .invalid_value, "expected 1..{d} bytes without control characters", .{max_reason_bytes});
+        for (out[0..i], 0..) |prior, j| {
+            if (util.eql(prior.id, id)) return ctx.fail(try ctx.child(path, "id"), .duplicate_entry, "continuity id \"{s}\" is already used by $.continuity[{d}]", .{ id, j });
+            if (prior.rule == rule) return ctx.fail(try ctx.child(path, "rule"), .duplicate_entry, "rule \"{s}\" already continues an instance in $.continuity[{d}]", .{ rule_id, j });
+            if (util.eql(prior.from_instance_digest, from)) return ctx.fail(try ctx.child(path, "from_instance_digest"), .duplicate_entry, "the instance is already continued by $.continuity[{d}]", .{j});
+        }
+        c.* = .{ .id = id, .rule = rule, .from_instance_digest = from, .reason = reason };
+    }
+    std.mem.sort(Continuity, out, {}, lessContinuity);
+    return out;
+}
+
 /// Parse, validate, and canonicalize a rule pack. All returned memory is
 /// owned by `gpa` (the CLI passes its process arena). On
 /// `error.InvalidRulePack`, `diag` names the first violation.
@@ -847,7 +899,9 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) Error
     if (sv != .integer or sv.integer < min_schema_version or sv.integer > max_schema_version)
         return ctx.fail("$.schema_version", .unsupported_schema_version, "expected integer {d}..{d}", .{ min_schema_version, max_schema_version });
     ctx.schema_version = @intCast(sv.integer);
-    if (ctx.schema_version >= 2) {
+    if (ctx.schema_version >= 3) {
+        try root.closed(&.{ "format", "schema_version", "pack_id", "pack_version", "description", "rules", "exceptions", "populations", "continuity" });
+    } else if (ctx.schema_version == 2) {
         try root.closed(&.{ "format", "schema_version", "pack_id", "pack_version", "description", "rules", "exceptions", "populations" });
     } else try root.closed(&.{ "format", "schema_version", "pack_id", "pack_version", "description", "rules" });
 
@@ -882,6 +936,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) Error
         .rules = rules,
         .exceptions = try parseExceptions(&ctx, root, rules),
         .populations = ctx.populations,
+        .continuity = try parseContinuity(&ctx, root, rules),
         .canonical = "",
         .digest = "",
     };
@@ -1026,6 +1081,22 @@ fn canonicalInstanceAt(gpa: std.mem.Allocator, rule: *const Rule, decls: []const
 fn canonicalPack(gpa: std.mem.Allocator, pack: *const Pack) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     try buf.append(gpa, '{');
+    if (pack.schema_version >= 3) {
+        try buf.appendSlice(gpa, "\"continuity\":[");
+        for (pack.continuity, 0..) |c, i| {
+            if (i > 0) try buf.append(gpa, ',');
+            try buf.appendSlice(gpa, "{\"from_instance_digest\":");
+            try util.appendJsonString(&buf, gpa, c.from_instance_digest);
+            try buf.appendSlice(gpa, ",\"id\":");
+            try util.appendJsonString(&buf, gpa, c.id);
+            try buf.appendSlice(gpa, ",\"reason\":");
+            try util.appendJsonString(&buf, gpa, c.reason);
+            try buf.appendSlice(gpa, ",\"rule\":");
+            try util.appendJsonString(&buf, gpa, pack.rules[c.rule].id);
+            try buf.append(gpa, '}');
+        }
+        try buf.appendSlice(gpa, "],");
+    }
     if (pack.description) |d| {
         try buf.appendSlice(gpa, "\"description\":");
         try util.appendJsonString(&buf, gpa, d);
@@ -1199,7 +1270,7 @@ test "document identity errors are exact" {
     try expectRejected("[]", "$", .wrong_type);
     try expectRejected("{\"format\":\"x\",\"schema_version\":1}", "$.format", .unsupported_format);
     try expectRejected("{\"schema_version\":1}", "$.format", .missing_key);
-    try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":3}", "$.schema_version", .unsupported_schema_version);
+    try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":4}", "$.schema_version", .unsupported_schema_version);
     try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1.0}", "$.schema_version", .unsupported_schema_version);
     try expectRejected("{\"format\":\"boris-content-audit-rule-pack\",\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1}", "$", .duplicate_key);
 }
@@ -1517,4 +1588,41 @@ test "section fingerprints params are range checked" {
     try expectRejected(try packWith(a,
         \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"scope":{"blocks":["heading"]}}
     ), "$.rules[0].scope.blocks", .invalid_value);
+}
+
+fn packV3(a: std.mem.Allocator, continuity: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\{{"format":"boris-content-audit-rule-pack","schema_version":3,"pack_id":"p","pack_version":"1",
+        \\ "rules":[{s},{{"id":"q","module":"text.punctuation-inventory","module_version":1,"params":{{"characters":[";"]}}}}],
+        \\ "continuity":{s}}}
+    , .{ minimal_rule, continuity });
+}
+
+const old_instance = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+test "schema 3 continuity declarations are explicit, unique, and outside instance digests" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const v1 = try parse(a, try packWith(a, minimal_rule), &diag);
+    const v3 = try parse(a, try packV3(a, "[{\"id\":\"m\",\"rule\":\"r\",\"from_instance_digest\":\"" ++ old_instance ++ "\",\"reason\":\"Split from the dash rule.\"}]"), &diag);
+    try std.testing.expectEqualStrings(v1.rules[0].instance_digest, v3.rules[0].instance_digest);
+    try std.testing.expectEqual(@as(usize, 1), v3.continuity.len);
+    try std.testing.expectEqual(@as(usize, 0), v3.continuity[0].rule);
+    try std.testing.expect(std.mem.startsWith(u8, v3.canonical, "{\"continuity\":[{\"from_instance_digest\":\"" ++ old_instance ++ "\",\"id\":\"m\",\"reason\":\"Split from the dash rule.\",\"rule\":\"r\"}],"));
+    const empty = try parse(a, try packV3(a, "[]"), &diag);
+    try std.testing.expect(!util.eql(empty.digest, v3.digest));
+
+    try expectRejected(try std.fmt.allocPrint(a, "{{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":2,\"pack_id\":\"p\",\"pack_version\":\"1\",\"rules\":[{s}],\"continuity\":[]}}", .{minimal_rule}), "$.continuity", .unknown_key);
+    const entry = "{\"id\":\"m\",\"rule\":\"r\",\"from_instance_digest\":\"" ++ old_instance ++ "\",\"reason\":\"x\"}";
+    try expectRejected(try packV3(a, "[{\"id\":\"m\",\"rule\":\"nope\",\"from_instance_digest\":\"" ++ old_instance ++ "\",\"reason\":\"x\"}]"), "$.continuity[0].rule", .unknown_rule);
+    try expectRejected(try packV3(a, "[{\"id\":\"m\",\"rule\":\"r\",\"from_instance_digest\":\"sha256:x\",\"reason\":\"x\"}]"), "$.continuity[0].from_instance_digest", .invalid_value);
+    try expectRejected(try packV3(a, "[{\"id\":\"m\",\"rule\":\"r\",\"from_instance_digest\":\"" ++ old_instance ++ "\",\"reason\":\"\"}]"), "$.continuity[0].reason", .invalid_value);
+    try expectRejected(try packV3(a, "[{\"id\":\"m\",\"rule\":\"r\",\"from_instance_digest\":\"" ++ old_instance ++ "\",\"reason\":\"x\",\"extra\":1}]"), "$.continuity[0].extra", .unknown_key);
+    try expectRejected(try packV3(a, "[" ++ entry ++ "," ++ entry ++ "]"), "$.continuity[1].id", .duplicate_entry);
+    try expectRejected(try packV3(a, "[" ++ entry ++ ",{\"id\":\"n\",\"rule\":\"r\",\"from_instance_digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"reason\":\"x\"}]"), "$.continuity[1].rule", .duplicate_entry);
+    try expectRejected(try packV3(a, "[" ++ entry ++ ",{\"id\":\"n\",\"rule\":\"q\",\"from_instance_digest\":\"" ++ old_instance ++ "\",\"reason\":\"x\"}]"), "$.continuity[1].from_instance_digest", .duplicate_entry);
+    // A predecessor still in the pack is not a migration.
+    try expectRejected(try packV3(a, try std.fmt.allocPrint(a, "[{{\"id\":\"m\",\"rule\":\"r\",\"from_instance_digest\":\"{s}\",\"reason\":\"x\"}}]", .{v3.rules[1].instance_digest})), "$.continuity[0].from_instance_digest", .invalid_value);
 }

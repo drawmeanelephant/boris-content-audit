@@ -10,6 +10,7 @@
 const std = @import("std");
 const catalog = @import("catalog.zig");
 const inspect = @import("inspect.zig");
+const run_cost = @import("run_cost.zig");
 const rulepack = @import("rulepack.zig");
 const populations = @import("populations.zig");
 
@@ -116,7 +117,7 @@ pub const Indexes = struct {
     populations: populations.Index = .{},
 };
 
-pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan, decls: []const rulepack.PopulationDecl) !Indexes {
+pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan, decls: []const rulepack.PopulationDecl, rec: *run_cost.Recorder) !Indexes {
     const sources = try gpa.alloc(SourceIndex, cat.entries.len);
     @memset(sources, .{});
     var builds: std.EnumArray(IndexKind, u32) = .initFill(0);
@@ -124,6 +125,8 @@ pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan, decls
     for (build_order) |kind| {
         if (!p.contains(kind)) continue;
         builds.getPtr(kind).* += 1;
+        const mark = rec.begin();
+        defer rec.end(mark, "index", @tagName(kind)) catch {};
         if (kind == .populations) {
             pops = try populations.build(gpa, cat, sources, decls);
             continue;

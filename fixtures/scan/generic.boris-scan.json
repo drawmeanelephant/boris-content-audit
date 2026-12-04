@@ -1,0 +1,817 @@
+{
+  "format": "boris-source-model",
+  "schemaVersion": "1.0.0",
+  "borisVersion": "2026.11.0",
+  "compiler": "boris/2026.11.0",
+  "vcsRevision": "c3176f31",
+  "contentRoot": "content",
+  "inputFormat": "markdown",
+  "ok": false,
+  "graphFrozen": false,
+  "pageCount": 11,
+  "errorCount": 10,
+  "pages": [
+    {
+      "id": "aphorisms/APH-0001",
+      "pathId": "aphorisms/aph-001",
+      "idSource": "frontmatter",
+      "sourcePath": "aphorisms/aph-001.md",
+      "inputFamily": "md",
+      "parent": "aphorisms",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "aphorisms/APH-0001",
+          "title": "Blamey McTypoface",
+          "parent": "aphorisms",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "aphorisms/APH-0002",
+      "pathId": "aphorisms/aph-002",
+      "idSource": "frontmatter",
+      "sourcePath": "aphorisms/aph-002.md",
+      "inputFamily": "md",
+      "parent": "aphorisms",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "aphorisms/APH-0002",
+          "title": "Boily McPlaterton",
+          "parent": "aphorisms",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "aphorisms/APH-0003",
+      "pathId": "aphorisms/aph-003",
+      "idSource": "frontmatter",
+      "sourcePath": "aphorisms/aph-003.md",
+      "inputFamily": "md",
+      "parent": "aphorisms",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "aphorisms/APH-0003",
+          "title": "Bricky Goldbricksworth",
+          "parent": "aphorisms",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "haikus/HAI-0030",
+      "pathId": "haikus/hai-0030",
+      "idSource": "frontmatter",
+      "sourcePath": "haikus/hai-0030.md",
+      "inputFamily": "md",
+      "parent": "haikus",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "haikus/HAI-0030",
+          "title": "Binding",
+          "parent": "haikus",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "haikus/HAI-0031",
+      "pathId": "haikus/hai-0031",
+      "idSource": "frontmatter",
+      "sourcePath": "haikus/hai-0031.md",
+      "inputFamily": "md",
+      "parent": "haikus",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "haikus/HAI-0031",
+          "title": "Binding Again",
+          "parent": "haikus",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "index",
+      "pathId": "index",
+      "idSource": "path",
+      "sourcePath": "index.md",
+      "inputFamily": "md",
+      "parent": null,
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": null,
+          "title": "Archive",
+          "parent": null,
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "limericks/LIM-0001",
+      "pathId": "limericks/lim-0001",
+      "idSource": "frontmatter",
+      "sourcePath": "limericks/lim-0001.md",
+      "inputFamily": "md",
+      "parent": "limericks",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "limericks/LIM-0001",
+          "title": "Night Record",
+          "parent": "limericks",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/bad-utf8",
+      "pathId": "lorelog/bad-utf8",
+      "idSource": "path",
+      "sourcePath": "lorelog/bad-utf8.md",
+      "inputFamily": "md",
+      "parent": null,
+      "relations": [],
+      "frontmatter": {
+        "present": false,
+        "complete": false,
+        "keys": [
+        ],
+        "normalized": {
+          "id": null,
+          "title": null,
+          "parent": null,
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/LLG-0001",
+      "pathId": "lorelog/llg-0001",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/llg-0001.md",
+      "inputFamily": "md",
+      "parent": "lorelog",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/LLG-0001",
+          "title": "Form DS-404",
+          "parent": "lorelog",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/LLG-0002",
+      "pathId": "lorelog/llg-0002",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/llg-0002.md",
+      "inputFamily": "md",
+      "parent": "lorelog",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/LLG-0002",
+          "title": "Unclosed Fence",
+          "parent": "lorelog",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "mascots/MAS-0001",
+      "pathId": "mascots/mascot-0001",
+      "idSource": "frontmatter",
+      "sourcePath": "mascots/mascot-0001.md",
+      "inputFamily": "md",
+      "parent": "mascots",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "mascots/MAS-0001",
+          "title": "Archive Mascot",
+          "parent": "mascots",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "aphorisms/APH-0001"
+      },
+      "to": {
+        "type": "page",
+        "value": "aphorisms"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "aphorisms/APH-0002"
+      },
+      "to": {
+        "type": "page",
+        "value": "aphorisms"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "aphorisms/APH-0003"
+      },
+      "to": {
+        "type": "page",
+        "value": "aphorisms"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "haikus/HAI-0030"
+      },
+      "to": {
+        "type": "page",
+        "value": "haikus"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "haikus/HAI-0031"
+      },
+      "to": {
+        "type": "page",
+        "value": "haikus"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "limericks/LIM-0001"
+      },
+      "to": {
+        "type": "page",
+        "value": "limericks"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "lorelog/LLG-0001"
+      },
+      "to": {
+        "type": "page",
+        "value": "lorelog"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "lorelog/LLG-0002"
+      },
+      "to": {
+        "type": "page",
+        "value": "lorelog"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "mascots/MAS-0001"
+      },
+      "to": {
+        "type": "page",
+        "value": "mascots"
+      },
+      "relation": null
+    }
+  ],
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"aphorisms\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "aphorisms/aph-001.md",
+      "line": 4,
+      "column": 1,
+      "id": "aphorisms/APH-0001"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"aphorisms\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "aphorisms/aph-002.md",
+      "line": 4,
+      "column": 1,
+      "id": "aphorisms/APH-0002"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"aphorisms\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "aphorisms/aph-003.md",
+      "line": 4,
+      "column": 1,
+      "id": "aphorisms/APH-0003"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"haikus\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "haikus/hai-0030.md",
+      "line": 4,
+      "column": 1,
+      "id": "haikus/HAI-0030"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"haikus\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "haikus/hai-0031.md",
+      "line": 4,
+      "column": 1,
+      "id": "haikus/HAI-0031"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"limericks\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "limericks/lim-0001.md",
+      "line": 4,
+      "column": 1,
+      "id": "limericks/LIM-0001"
+    },
+    {
+      "severity": "error",
+      "code": "EINVALIDUTF8",
+      "message": "source is not valid UTF-8",
+      "remediation": "Re-encode the file as UTF-8",
+      "sourcePath": "lorelog/bad-utf8.md",
+      "line": 1,
+      "column": 1,
+      "id": null
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"lorelog\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "lorelog/llg-0001.md",
+      "line": 4,
+      "column": 1,
+      "id": "lorelog/LLG-0001"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"lorelog\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "lorelog/llg-0002.md",
+      "line": 4,
+      "column": 1,
+      "id": "lorelog/LLG-0002"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"mascots\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "mascots/mascot-0001.md",
+      "line": 4,
+      "column": 1,
+      "id": "mascots/MAS-0001"
+    }
+  ]
+}

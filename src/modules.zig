@@ -12,6 +12,7 @@ const catalog = @import("catalog.zig");
 const inspect = @import("inspect.zig");
 const indexes = @import("indexes.zig");
 const rulepack = @import("rulepack.zig");
+const run_cost = @import("run_cost.zig");
 const populations = @import("populations.zig");
 
 /// Occurrence locations kept per finding. Counts stay exact; the kept list
@@ -591,10 +592,18 @@ pub const Result = struct {
 
 /// Plan and build the shared indexes once, then run every rule over them.
 pub fn run(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack) !Result {
-    const idx = try indexes.build(gpa, cat, indexes.plan(pack.rules, pack.populations.len > 0), pack.populations);
+    var rec: run_cost.Recorder = .{};
+    return runRecorded(gpa, cat, pack, &rec);
+}
+
+/// `run`, recording each index build and rule into `rec`.
+pub fn runRecorded(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack, rec: *run_cost.Recorder) !Result {
+    const idx = try indexes.build(gpa, cat, indexes.plan(pack.rules, pack.populations.len > 0), pack.populations, rec);
     const ctx: Context = .{ .gpa = gpa, .cat = cat, .idx = &idx };
     const results = try gpa.alloc(RuleResult, pack.rules.len);
     for (pack.rules, results) |*rule, *r| {
+        const mark = rec.begin();
+        defer rec.end(mark, "rule", rule.id) catch {};
         var rule_ctx = ctx;
         const exclusions = try resolveExclusions(gpa, cat, &rule.scope);
         rule_ctx.excluded = exclusions.excluded;

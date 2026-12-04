@@ -1,0 +1,749 @@
+{
+  "format": "boris-source-model",
+  "schemaVersion": "1.0.0",
+  "borisVersion": "2026.11.0",
+  "compiler": "boris/2026.11.0",
+  "vcsRevision": "c3176f31",
+  "contentRoot": "content",
+  "inputFormat": "markdown",
+  "ok": false,
+  "graphFrozen": false,
+  "pageCount": 13,
+  "errorCount": 12,
+  "pages": [
+    {
+      "id": "haikus/FOUR",
+      "pathId": "haikus/four-lines",
+      "idSource": "frontmatter",
+      "sourcePath": "haikus/four-lines.md",
+      "inputFamily": "md",
+      "parent": "lorelog/OK",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "title",
+            "normalizedKey": "title",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "haikus/FOUR",
+          "title": "Four",
+          "parent": "lorelog/OK",
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "haikus/no-frontmatter",
+      "pathId": "haikus/no-frontmatter",
+      "idSource": "path",
+      "sourcePath": "haikus/no-frontmatter.md",
+      "inputFamily": "md",
+      "parent": null,
+      "relations": [],
+      "frontmatter": {
+        "present": false,
+        "complete": true,
+        "keys": [
+        ],
+        "normalized": {
+          "id": null,
+          "title": null,
+          "parent": null,
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/bad-id",
+      "pathId": "lorelog/bad-id",
+      "idSource": "path",
+      "sourcePath": "lorelog/bad-id.md",
+      "inputFamily": "md",
+      "parent": null,
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": false,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "malformed",
+            "line": 2,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": null,
+          "title": null,
+          "parent": null,
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/BADSTATUS",
+      "pathId": "lorelog/bad-status",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/bad-status.md",
+      "inputFamily": "md",
+      "parent": "lorelog",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": false,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "malformed",
+            "line": 4,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/BADSTATUS",
+          "title": null,
+          "parent": "lorelog",
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/bad-utf8",
+      "pathId": "lorelog/bad-utf8",
+      "idSource": "path",
+      "sourcePath": "lorelog/bad-utf8.md",
+      "inputFamily": "md",
+      "parent": null,
+      "relations": [],
+      "frontmatter": {
+        "present": false,
+        "complete": false,
+        "keys": [
+        ],
+        "normalized": {
+          "id": null,
+          "title": null,
+          "parent": null,
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/bom",
+      "pathId": "lorelog/bom",
+      "idSource": "path",
+      "sourcePath": "lorelog/bom.md",
+      "inputFamily": "md",
+      "parent": null,
+      "relations": [],
+      "frontmatter": {
+        "present": false,
+        "complete": false,
+        "keys": [
+        ],
+        "normalized": {
+          "id": null,
+          "title": null,
+          "parent": null,
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/CRLF",
+      "pathId": "lorelog/crlf",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/crlf.md",
+      "inputFamily": "md",
+      "parent": "lorelog",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/CRLF",
+          "title": null,
+          "parent": "lorelog",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/SAME",
+      "pathId": "lorelog/dup-a",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/dup-a.md",
+      "inputFamily": "md",
+      "parent": "lorelog",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/SAME",
+          "title": null,
+          "parent": "lorelog",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/SAME",
+      "pathId": "lorelog/dup-b",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/dup-b.md",
+      "inputFamily": "md",
+      "parent": "lorelog",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/SAME",
+          "title": null,
+          "parent": "lorelog",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/DUP",
+      "pathId": "lorelog/dup-key",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/dup-key.md",
+      "inputFamily": "md",
+      "parent": null,
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": false,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "malformed",
+            "line": 3,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/DUP",
+          "title": null,
+          "parent": null,
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/LEGACY",
+      "pathId": "lorelog/legacy",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/legacy.md",
+      "inputFamily": "md",
+      "parent": "lorelog",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": false,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          },
+          {
+            "key": "updatedAt",
+            "normalizedKey": null,
+            "recognized": false,
+            "status": "unknown",
+            "line": 5,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/LEGACY",
+          "title": null,
+          "parent": "lorelog",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/OK",
+      "pathId": "lorelog/ok",
+      "idSource": "frontmatter",
+      "sourcePath": "lorelog/ok.md",
+      "inputFamily": "md",
+      "parent": "lorelog",
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": true,
+        "keys": [
+          {
+            "key": "id",
+            "normalizedKey": "id",
+            "recognized": true,
+            "status": "accepted",
+            "line": 2,
+            "column": 1
+          },
+          {
+            "key": "parent",
+            "normalizedKey": "parent",
+            "recognized": true,
+            "status": "accepted",
+            "line": 3,
+            "column": 1
+          },
+          {
+            "key": "status",
+            "normalizedKey": "status",
+            "recognized": true,
+            "status": "accepted",
+            "line": 4,
+            "column": 1
+          }
+        ],
+        "normalized": {
+          "id": "lorelog/OK",
+          "title": null,
+          "parent": "lorelog",
+          "status": "published",
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    },
+    {
+      "id": "lorelog/unclosed",
+      "pathId": "lorelog/unclosed",
+      "idSource": "path",
+      "sourcePath": "lorelog/unclosed.md",
+      "inputFamily": "md",
+      "parent": null,
+      "relations": [],
+      "frontmatter": {
+        "present": true,
+        "complete": false,
+        "keys": [
+        ],
+        "normalized": {
+          "id": null,
+          "title": null,
+          "parent": null,
+          "status": null,
+          "tags": [],
+          "relations": [],
+          "published_at": null,
+          "summary": null,
+          "servings": null
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "haikus/FOUR"
+      },
+      "to": {
+        "type": "page",
+        "value": "lorelog/OK"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "lorelog/BADSTATUS"
+      },
+      "to": {
+        "type": "page",
+        "value": "lorelog"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "lorelog/CRLF"
+      },
+      "to": {
+        "type": "page",
+        "value": "lorelog"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "lorelog/LEGACY"
+      },
+      "to": {
+        "type": "page",
+        "value": "lorelog"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "lorelog/OK"
+      },
+      "to": {
+        "type": "page",
+        "value": "lorelog"
+      },
+      "relation": null
+    },
+    {
+      "type": "parent",
+      "from": {
+        "type": "page",
+        "value": "lorelog/SAME"
+      },
+      "to": {
+        "type": "page",
+        "value": "lorelog"
+      },
+      "relation": null
+    }
+  ],
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "EINVALIDPATH",
+      "message": "id is not a valid canonical entity id",
+      "remediation": "Use a canonical entity id (relative /-separated segments, no '..' or spaces)",
+      "sourcePath": "lorelog/bad-id.md",
+      "line": 2,
+      "column": 1,
+      "id": null
+    },
+    {
+      "severity": "error",
+      "code": "EFRONTMATTER",
+      "message": "status must be draft, published, or archived",
+      "remediation": "Use draft, published, or archived",
+      "sourcePath": "lorelog/bad-status.md",
+      "line": 4,
+      "column": 1,
+      "id": null
+    },
+    {
+      "severity": "error",
+      "code": "EINVALIDUTF8",
+      "message": "source is not valid UTF-8",
+      "remediation": "Re-encode the file as UTF-8",
+      "sourcePath": "lorelog/bad-utf8.md",
+      "line": 1,
+      "column": 1,
+      "id": null
+    },
+    {
+      "severity": "error",
+      "code": "EINVALIDUTF8",
+      "message": "UTF-8 BOM is not allowed",
+      "remediation": "Remove the byte-order mark and save the file as UTF-8",
+      "sourcePath": "lorelog/bom.md",
+      "line": 1,
+      "column": 1,
+      "id": null
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"lorelog\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "lorelog/crlf.md",
+      "line": 3,
+      "column": 1,
+      "id": "lorelog/CRLF"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"lorelog\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "lorelog/dup-a.md",
+      "line": 3,
+      "column": 1,
+      "id": "lorelog/SAME"
+    },
+    {
+      "severity": "error",
+      "code": "EDUPLICATEID",
+      "message": "duplicate id \"lorelog/SAME\" (also lorelog/dup-a.md)",
+      "remediation": "Give each document a unique id (path-derived or id: override)",
+      "sourcePath": "lorelog/dup-b.md",
+      "line": 1,
+      "column": 1,
+      "id": "lorelog/SAME"
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"lorelog\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "lorelog/dup-b.md",
+      "line": 3,
+      "column": 1,
+      "id": "lorelog/SAME"
+    },
+    {
+      "severity": "error",
+      "code": "EFRONTMATTER",
+      "message": "duplicate frontmatter key \"id\"",
+      "remediation": "Keep each frontmatter key at most once",
+      "sourcePath": "lorelog/dup-key.md",
+      "line": 3,
+      "column": 1,
+      "id": null
+    },
+    {
+      "severity": "error",
+      "code": "EFRONTMATTER",
+      "message": "unsupported frontmatter key",
+      "remediation": "Use only the supported keys: id, title, parent, status, tags, relations, published_at, summary, servings",
+      "sourcePath": "lorelog/legacy.md",
+      "line": 5,
+      "column": 1,
+      "id": null
+    },
+    {
+      "severity": "error",
+      "code": "EPARENTMISSING",
+      "message": "parent \"lorelog\" does not exist",
+      "remediation": "Create the parent document or fix the parent id",
+      "sourcePath": "lorelog/ok.md",
+      "line": 3,
+      "column": 1,
+      "id": "lorelog/OK"
+    },
+    {
+      "severity": "error",
+      "code": "EFRONTMATTER",
+      "message": "unclosed frontmatter: missing closing ---",
+      "remediation": "Add a closing --- line after the last field",
+      "sourcePath": "lorelog/unclosed.md",
+      "line": 1,
+      "column": 1,
+      "id": null
+    }
+  ]
+}
