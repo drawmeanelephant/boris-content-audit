@@ -93,10 +93,6 @@ fn getCwdAlloc(io: std.Io, gpa: std.mem.Allocator) ![]u8 {
     return try gpa.dupe(u8, buf[0..n]);
 }
 
-fn readFileCwd(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
-    return output.readFileAlloc(io, std.Io.Dir.cwd(), path, gpa);
-}
-
 fn buildInfoJson(gpa: std.mem.Allocator) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
@@ -3174,7 +3170,14 @@ test "discovery skips reserved trees and non-regular files" {
     }
     try std.testing.expect(saw_visible);
     try std.testing.expect(saw_nested_include);
-    try std.testing.expectEqual(@as(usize, 0), audit.exceptions.len);
+    try std.testing.expectEqual(@as(usize, @intFromBool(have_fifo)), audit.exceptions.len);
+    if (have_fifo) {
+        const e = audit.exceptions[0];
+        try std.testing.expectEqualStrings("skipped_entry", e.kind);
+        try std.testing.expectEqual(audit_mod.Severity.info, e.severity);
+        try std.testing.expectEqualStrings("guides/pipe.mdx", e.record_id);
+        try std.testing.expectEqualStrings("non-regular file (named_pipe) skipped; discovery reads regular files only", e.detail);
+    }
 }
 
 test "oversized source file is classified oversized and not analyzed" {
