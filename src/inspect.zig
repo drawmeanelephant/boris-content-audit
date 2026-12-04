@@ -39,6 +39,13 @@ pub const BlockSet = std.EnumSet(BlockKind);
 /// Prose blocks: the default scope for every generic module.
 pub const default_blocks: BlockSet = .initMany(&.{ .paragraph, .blockquote, .list_item });
 
+/// Version of the shared inspection semantics every module reads: block
+/// classification, section paths, and the content mask. Bump it whenever
+/// any of them can change for unchanged input. Rule instance digests cover
+/// it, so a bump makes every rule instance explicitly not comparable with
+/// earlier runs instead of reporting false new and resolved findings.
+pub const semantics_version: u32 = 1;
+
 pub const max_blocks_per_source: usize = 20_000;
 pub const max_sections_per_source: usize = 4_096;
 pub const max_section_title_bytes: usize = 256;

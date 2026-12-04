@@ -19,6 +19,7 @@ determinism. It runs as part of `zig build test`.
 | Exit classes 0-4 per input class | `compat: exit classes per input class` | exact exit codes |
 | Output ownership: closed artifact set, owned replacement, no stage or backup leftovers, forged marker, foreign backup | `compat: output ownership` | entry lists and survivors |
 | Generic `findings.v1.json` bytes for the sample rule pack over `fixtures/generic/` (aphorism endings, cross-record verse, containment vocabulary, dash distribution, malformed and unclosed-fence inputs), repeat runs, read-only source tree, semantic anchors | case `generic` (`compat: generic findings golden, …`) | golden bytes, exit 0 |
+| Finding identity across line churn, passage moves, and section changes; catalog versus content provenance | `compat: finding identity ignores line churn and moves; …` | equal finding ids, equal or different evidence digests |
 | Generic exit classes and flag isolation; mutual output ownership with poetry | `compat: generic mode exit classes and flag isolation` | exact exit codes and entry lists |
 
 The schema-v1 delta bytes stay pinned separately by `fixtures/v1-byte-compat/`

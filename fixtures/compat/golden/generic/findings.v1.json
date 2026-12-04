@@ -126,7 +126,8 @@
         {"path": "aphorisms/aph-002.md", "record_id": "aphorisms/APH-0002", "collection": "aphorisms", "block": "paragraph", "section": ["Boily McPlaterton Aphorisms"], "byte_start": 259, "byte_end": 289, "line_start": 12, "line_end": 12, "column": 17, "memberships": []},
         {"path": "aphorisms/aph-003.md", "record_id": "aphorisms/APH-0003", "collection": "aphorisms", "block": "paragraph", "section": ["Bricky Goldbricksworth Aphorisms"], "byte_start": 247, "byte_end": 279, "line_start": 12, "line_end": 12, "column": 25, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:9954330ed953414809be04741eab493f808fca276840a3d58240a781c9317de6"
     },
     {
       "finding_id": "sha256:05d082bc5e01344f3c6917a0c00c0deec560d22af0ba200a6bd5d9b6d1fa3565",
@@ -145,7 +146,8 @@
         {"path": "aphorisms/aph-002.md", "record_id": "aphorisms/APH-0002", "collection": "aphorisms", "block": "paragraph", "section": ["Boily McPlaterton Aphorisms"], "byte_start": 183, "byte_end": 241, "line_start": 10, "line_end": 10, "column": 58, "memberships": []},
         {"path": "aphorisms/aph-003.md", "record_id": "aphorisms/APH-0003", "collection": "aphorisms", "block": "paragraph", "section": ["Bricky Goldbricksworth Aphorisms"], "byte_start": 371, "byte_end": 429, "line_start": 18, "line_end": 18, "column": 23, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:e5d344bb9fd5222178407d20754d2fe744b56ed733eb88dc231b43d15b82ac6b"
     },
     {
       "finding_id": "sha256:f57595c209f8d93f2616e975333e9cb66bcda2258dcc691f72923a9225ed3485",
@@ -164,7 +166,8 @@
         {"path": "lorelog/llg-0001.md", "record_id": "lorelog/LLG-0001", "collection": "lorelog", "block": "paragraph", "section": ["Form DS-404", "Limerick"], "byte_start": 332, "byte_end": 486, "line_start": 26, "line_end": 30, "column": 1, "memberships": []},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Verse"], "byte_start": 443, "byte_end": 597, "line_start": 27, "line_end": 31, "column": 1, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:a1b5e5bce57086181e517b490aa8b0000221b67fa02b2ccad3bcdc1e9020cfe3"
     },
     {
       "finding_id": "sha256:06e8d3a4a9ced4be1b0da9361217a1428c17c9cd22a79583002572e1704f411d",
@@ -183,7 +186,8 @@
         {"path": "haikus/hai-0031.md", "record_id": "haikus/HAI-0031", "collection": "haikus", "block": "paragraph", "section": ["Binding Again"], "byte_start": 111, "byte_end": 182, "line_start": 10, "line_end": 12, "column": 1, "memberships": []},
         {"path": "lorelog/llg-0001.md", "record_id": "lorelog/LLG-0001", "collection": "lorelog", "block": "paragraph", "section": ["Form DS-404", "Marginalia"], "byte_start": 248, "byte_end": 317, "line_start": 20, "line_end": 22, "column": 1, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:d19ef14b427c30ce306343295c467c67c30012e420d03b1d853c9a920e716139"
     },
     {
       "finding_id": "sha256:7158ed85f795893cf56216e773d36537e1ad8db2087822f91d81bd9f4dffab04",
@@ -208,7 +212,8 @@
       "occurrences": [
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Containment"], "byte_start": 155, "byte_end": 164, "line_start": 12, "line_end": 12, "column": 34, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:3f50f1a63973cdce83312a5ab731f04616897664e0a77983b68b801237641ab4"
     },
     {
       "finding_id": "sha256:fa5008d73def24b43ecf896a0d30241223c6185b18250bcc54e75c17f5f41e86",
@@ -234,7 +239,8 @@
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Containment"], "byte_start": 122, "byte_end": 133, "line_start": 12, "line_end": 12, "column": 1, "memberships": []},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 400, "byte_end": 411, "line_start": 23, "line_end": 23, "column": 3, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:9f1dd6cb64b7eab006732dc041b17a89bdf1b5254310557ffd291d57253bed21"
     },
     {
       "finding_id": "sha256:028e94448af359ee85baf3ba6b0050120aa95bf3645c8ca783ddd9e3742e23d9",
@@ -260,7 +266,8 @@
         {"path": "lorelog/llg-0002.md", "record_id": "lorelog/LLG-0002", "collection": "lorelog", "block": "paragraph", "section": ["Unclosed Fence"], "byte_start": 110, "byte_end": 120, "line_start": 10, "line_end": 10, "column": 5, "memberships": []},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 345, "byte_end": 355, "line_start": 22, "line_end": 22, "column": 3, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:3f132c131a923582d0e118a95068a375d73c1539900b0ac822cc6b78e86a580b"
     },
     {
       "finding_id": "sha256:e1530f99cfd9109e7117244c02b2a55466f5f927f23d4e78d17bb38f6d48dc3d",
@@ -289,7 +296,8 @@
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 384, "byte_end": 390, "line_start": 22, "line_end": 22, "column": 42, "memberships": []},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Verse"], "byte_start": 577, "byte_end": 583, "line_start": 31, "line_end": 31, "column": 20, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:eff08132ba8c6c0d1945715ba01511f0ad214ba483686ae556747739a1aafa40"
     },
     {
       "finding_id": "sha256:2adf062bc22dbff90ad739593cf5ef04630868e20fa01c075d7efd120f83c56c",
@@ -315,7 +323,8 @@
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 372, "byte_end": 373, "line_start": 22, "line_end": 22, "column": 30, "memberships": []},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 382, "byte_end": 383, "line_start": 22, "line_end": 22, "column": 40, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:476e2537a48944b92dd23991be9bc2b106a74eb6a41238e8e13bf99e53399bd2"
     },
     {
       "finding_id": "sha256:0fff0a11dfe89ece0c515690b1dcc90091f72a2f18e8ae3ba5b114a03ad154da",
@@ -338,7 +347,8 @@
       "occurrence_count": 0,
       "occurrences_listed": 0,
       "occurrences": [],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:ccf02d171b51703c0035202433c7e77a0a25f464fd1dcc7a07a694027bbf581b"
     },
     {
       "finding_id": "sha256:2d6c0c702ffadfa42f24410bbb24dd31460d3cb0c3896bbc3b0618ff66c48ea1",
@@ -369,7 +379,8 @@
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "paragraph", "section": ["Archive Mascot", "Containment"], "byte_start": 164, "byte_end": 167, "line_start": 12, "line_end": 12, "column": 43, "memberships": []},
         {"path": "mascots/mascot-0001.md", "record_id": "mascots/MAS-0001", "collection": "mascots", "block": "list_item", "section": ["Archive Mascot", "Containment"], "byte_start": 419, "byte_end": 422, "line_start": 23, "line_end": 23, "column": 22, "memberships": []}
       ],
-      "exception": null
+      "exception": null,
+      "evidence_digest": "sha256:37f87a949bbf5c228bed3d8dc58558fe13196652ae50cd9987732019d641f9a6"
     }
   ],
   "exceptions": [],
@@ -378,5 +389,23 @@
     "population_count": 0,
     "populations_listed": 0,
     "list": []
+  },
+  "provenance": {
+    "catalog_digest": "sha256:552ae293b952cf2f4f55c1e2b70b02599e0c61f68c6fb68c2893c8af622ae782",
+    "content_digest": "sha256:58429defd9d3244170bdd411740047875a75ac84d93a99e19ed631c6669c3f82",
+    "rule_pack_digest": "sha256:a5bfa110e80f35314b98f6c15a8c775bf7683d3e9c3ae6a2f34517f5649dd8e4",
+    "engine": {
+      "release_id": "boris-content-audit/0.2.0",
+      "findings_revision": 5,
+      "inspection_semantics": 1,
+      "modules": [
+        {"module": "text.exact-duplicate-passages", "version": 1},
+        {"module": "text.repeated-sentences", "version": 1},
+        {"module": "text.literal-inventory", "version": 1},
+        {"module": "text.punctuation-inventory", "version": 1},
+        {"module": "population.companion-copies", "version": 1},
+        {"module": "structure.section-fingerprints", "version": 1}
+      ]
+    }
   }
 }

@@ -342,6 +342,101 @@ test "compat: generic findings golden, byte-identical repeats, closed artifact s
     try std.testing.expectEqualStrings("unclosed_fence", inputs.get("inspection_issues").?.array.items[0].object.get("issues").?.array.items[0].string);
 }
 
+fn copyTree(io: std.Io, a: std.mem.Allocator, from: []const u8, to: []const u8) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, from, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        try writeAt(io, a, to, entry.path, try readAt(io, a, from, entry.path));
+    }
+}
+
+fn replaceOnce(a: std.mem.Allocator, s: []const u8, needle: []const u8, with: []const u8) ![]const u8 {
+    const at = std.mem.indexOf(u8, s, needle) orelse return error.TestUnexpectedResult;
+    return std.mem.concat(a, u8, &.{ s[0..at], with, s[at + needle.len ..] });
+}
+
+fn findingWithSubject(doc: std.json.Value, prefix: []const u8) ?std.json.ObjectMap {
+    for (doc.object.get("findings").?.array.items) |f| {
+        if (std.mem.startsWith(u8, f.object.get("subject").?.object.get("text").?.string, prefix)) return f.object;
+    }
+    return null;
+}
+
+fn occurrenceIn(f: std.json.ObjectMap, path: []const u8) std.json.ObjectMap {
+    for (f.get("occurrences").?.array.items) |o| {
+        if (util.eql(o.object.get("path").?.string, path)) return o.object;
+    }
+    unreachable;
+}
+
+const verse_subjects = [_][]const u8{ "A record was signed in the night", "Binding by the word" };
+
+test "compat: finding identity ignores line churn and moves; evidence digest tracks location changes only" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const root = try scratch.path(a, "corpus");
+    try copyTree(io, a, generic_root ++ "/content", try std.fmt.allocPrint(a, "{s}/content", .{root}));
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    const page = "lorelog/llg-0001.md";
+    const original = try readAt(io, a, content, page);
+    const runDoc = struct {
+        fn f(io_: std.Io, a_: std.mem.Allocator, root_: []const u8, out: []const u8) !std.json.Value {
+            try std.testing.expectEqual(@as(u8, 0), try runGeneric(io_, a_, root_, generic_pack, out, &.{}));
+            return std.json.parseFromSliceLeaky(std.json.Value, a_, try readAt(io_, a_, out, "findings.v1.json"), .{});
+        }
+    }.f;
+    const base = try runDoc(io, a, root, try scratch.path(a, "base"));
+
+    // Line churn above both verse passages, and the two sections swapped:
+    // every passage moves, none changes text, section, or record.
+    const marginalia = original[std.mem.indexOf(u8, original, "## Marginalia").?..std.mem.indexOf(u8, original, "## Limerick").?];
+    const limerick = original[std.mem.indexOf(u8, original, "## Limerick").?..];
+    const moved_src = try std.mem.concat(a, u8, &.{
+        try replaceOnce(a, original[0..std.mem.indexOf(u8, original, "## Marginalia").?], "## Overview", "A preface paragraph was added.\n\nAnd a second one.\n\n## Overview"),
+        limerick,
+        "\n",
+        marginalia,
+    });
+    try writeAt(io, a, content, page, moved_src);
+    const moved = try runDoc(io, a, root, try scratch.path(a, "moved"));
+    for (verse_subjects) |subject| {
+        const before = findingWithSubject(base, subject).?;
+        const after = findingWithSubject(moved, subject).?;
+        try std.testing.expectEqualStrings(before.get("finding_id").?.string, after.get("finding_id").?.string);
+        try std.testing.expectEqualStrings(before.get("evidence_digest").?.string, after.get("evidence_digest").?.string);
+        try std.testing.expect(occurrenceIn(before, page).get("line_start").?.integer != occurrenceIn(after, page).get("line_start").?.integer);
+    }
+
+    // Moving the haiku passage into another section keeps its identity but
+    // changes its evidence (the occurrence's section path).
+    try writeAt(io, a, content, page, try replaceOnce(a, original, "## Marginalia\n", "## Margin Notes\n"));
+    const resectioned = try runDoc(io, a, root, try scratch.path(a, "resectioned"));
+    const before = findingWithSubject(base, verse_subjects[1]).?;
+    const after = findingWithSubject(resectioned, verse_subjects[1]).?;
+    try std.testing.expectEqualStrings(before.get("finding_id").?.string, after.get("finding_id").?.string);
+    try std.testing.expect(!util.eql(before.get("evidence_digest").?.string, after.get("evidence_digest").?.string));
+    try std.testing.expectEqualStrings(findingWithSubject(base, verse_subjects[0]).?.get("evidence_digest").?.string, findingWithSubject(resectioned, verse_subjects[0]).?.get("evidence_digest").?.string);
+
+    // Provenance separates what exists (catalog) from what it says (content).
+    const prov = struct {
+        fn f(doc: std.json.Value, k: []const u8) []const u8 {
+            return doc.object.get("provenance").?.object.get(k).?.string;
+        }
+    }.f;
+    try std.testing.expectEqualStrings(prov(base, "catalog_digest"), prov(resectioned, "catalog_digest"));
+    try std.testing.expect(!util.eql(prov(base, "content_digest"), prov(resectioned, "content_digest")));
+    try std.testing.expectEqualStrings(prov(base, "rule_pack_digest"), base.object.get("rule_pack").?.object.get("digest").?.string);
+    try std.testing.expectEqual(@as(i64, 5), base.object.get("provenance").?.object.get("engine").?.object.get("findings_revision").?.integer);
+}
+
 fn findingsByRule(a: std.mem.Allocator, doc: std.json.Value, rule_id: []const u8) ![]const std.json.Value {
     var out: std.ArrayList(std.json.Value) = .empty;
     for (doc.object.get("findings").?.array.items) |f| {

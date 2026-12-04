@@ -1009,8 +1009,15 @@ fn appendInstanceFields(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, rule: *
 
 /// The behavior-only object hashed into `instance_digest`.
 pub fn canonicalInstanceIn(gpa: std.mem.Allocator, rule: *const Rule, decls: []const PopulationDecl) ![]const u8 {
+    return canonicalInstanceAt(gpa, rule, decls, inspect.semantics_version);
+}
+
+/// Inspection semantics version 1 is omitted, so every digest computed
+/// before the key existed stays valid until the semantics actually change.
+fn canonicalInstanceAt(gpa: std.mem.Allocator, rule: *const Rule, decls: []const PopulationDecl, semantics: u32) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     try buf.append(gpa, '{');
+    if (semantics != 1) try buf.print(gpa, "\"inspection_semantics\":{d},", .{semantics});
     try appendInstanceFields(&buf, gpa, rule, decls, true);
     try buf.append(gpa, '}');
     return buf.toOwnedSlice(gpa);
@@ -1146,6 +1153,26 @@ test "instance digest ignores rule metadata but pack digest does not" {
         \\{"id":"r","module":"text.punctuation-inventory","module_version":1,"params":{"characters":["–"]}}
     ), &diag);
     try std.testing.expect(!util.eql(base.rules[0].instance_digest, changed.rules[0].instance_digest));
+}
+
+test "instance digest covers module, version, params, effective scope, and inspection semantics" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const pack = try parse(a, try packWith(a,
+        \\{"id":"s","module":"text.repeated-sentences","module_version":1,"scope":{"collections":["b","a"]},"params":{"min_words":5}}
+    ), &diag);
+    const rule = &pack.rules[0];
+    // Every default is written out, so an omitted param or scope key and its
+    // explicit default are one instance.
+    try std.testing.expectEqualStrings(
+        \\{"module":"text.repeated-sentences","module_version":1,"params":{"case_sensitive":true,"ignore_emphasis":true,"min_occurrences":2,"min_records":2,"min_words":5,"position":"any"},"scope":{"blocks":["paragraph","blockquote","list_item"],"collections":["a","b"]}}
+    , try canonicalInstanceIn(a, rule, pack.populations));
+    try std.testing.expectEqual(@as(u32, 1), inspect.semantics_version);
+    const bumped = try canonicalInstanceAt(a, rule, pack.populations, 2);
+    try std.testing.expect(std.mem.startsWith(u8, bumped, "{\"inspection_semantics\":2,\"module\":"));
+    try std.testing.expect(!util.eql(rule.instance_digest, try digestOf(a, bumped)));
 }
 
 test "every module parses with explicit params" {

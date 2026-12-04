@@ -16,6 +16,10 @@ const populations = @import("populations.zig");
 
 pub const format_id = "boris-content-audit-findings";
 pub const schema_version: u32 = 1;
+/// The additive revision of `findings.v1.json` this build writes (the table
+/// in docs/generic-audit.md). Revision 5 added `evidence_digest` and
+/// `provenance`, which a baseline comparison requires.
+pub const revision: u32 = 5;
 pub const file_name = "findings.v1.json";
 /// Per-list cap for the input diagnostics lists (counts stay exact).
 pub const max_listed_inputs: usize = 1000;
@@ -147,8 +151,114 @@ fn corpusDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8
     return std.fmt.allocPrint(gpa, "sha256:{x}", .{&out});
 }
 
+/// Hash of every catalog entry's path, status, malformed reason, record id,
+/// and collection, plus the refused entries and truncation flags: which
+/// sources exist and what identity they have, independent of their bytes.
+fn catalogDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(gpa, "{d}\n{}\n{}\n", .{ cat.discovered, cat.discovery_truncated, cat.corpus_truncated });
+    for (cat.entries) |e| try buf.print(gpa, "{s}\x00{s}\x00{s}\x00{s}\x00{s}\n", .{ e.path, @tagName(e.status), if (e.malformed) |m| m.jsonName() else "", e.id orelse "\x00", e.collection });
+    for (cat.skipped) |s| try buf.print(gpa, "skipped\x00{s}\x00{s}\n", .{ s.path, @tagName(s.kind) });
+    return digest(gpa, buf.items);
+}
+
+/// Hash of every read entry's path and content SHA-256, in path order.
+fn contentDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (cat.entries) |e| {
+        if (e.status == .unreadable or e.status == .corpus_limit) continue;
+        var h: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(e.bytes, &h, .{});
+        hasher.update(e.path);
+        hasher.update("\x00");
+        hasher.update(&h);
+        hasher.update("\n");
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return std.fmt.allocPrint(gpa, "sha256:{x}", .{&out});
+}
+
+/// Identity: the rule instance plus the subject. Source locations are
+/// evidence, not identity, so a finding keeps its id when its text moves.
 pub fn findingId(gpa: std.mem.Allocator, rule: *const rulepack.Rule, f: *const modules.Finding) ![]const u8 {
-    return digest(gpa, try std.mem.concat(gpa, u8, &.{ rule.instance_digest, "\n", @tagName(f.subject_kind), "\n", f.subject }));
+    return findingIdOf(gpa, rule.instance_digest, @tagName(f.subject_kind), f.subject);
+}
+
+pub fn findingIdOf(gpa: std.mem.Allocator, instance_digest: []const u8, subject_kind: []const u8, subject: []const u8) ![]const u8 {
+    return digest(gpa, try std.mem.concat(gpa, u8, &.{ instance_digest, "\n", subject_kind, "\n", subject }));
+}
+
+fn appendEvidenceLocation(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, cat: *const catalog.Catalog, idx: *const indexes.Indexes, source: u32, block: u32) !void {
+    const entry = &cat.entries[source];
+    const insp = &idx.sources[source].inspection.?;
+    try buf.appendSlice(gpa, "{\"block\":");
+    try util.appendJsonString(buf, gpa, insp.blocks[block].kind.jsonName());
+    try buf.appendSlice(gpa, ",\"collection\":");
+    try util.appendJsonString(buf, gpa, entry.collection);
+    try buf.appendSlice(gpa, ",\"path\":");
+    try util.appendJsonString(buf, gpa, entry.path);
+    try buf.appendSlice(gpa, ",\"record_id\":");
+    if (entry.id) |id| try util.appendJsonString(buf, gpa, id) else try buf.appendSlice(gpa, "null");
+    try buf.appendSlice(gpa, ",\"section\":[");
+    for (try insp.sectionPath(gpa, insp.blocks[block].section), 0..) |title, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try util.appendJsonString(buf, gpa, title);
+    }
+    try buf.appendSlice(gpa, "]}");
+}
+
+/// The finding's evidence without byte, line, and column positions, as
+/// canonical JSON: measurements, distribution, population status and
+/// divergences, the exact occurrence count, and every listed occurrence's
+/// path, record id, collection, block kind, section path, and memberships.
+/// Equal digests mean the evidence is unchanged apart from where it sits in
+/// its file, so line churn elsewhere in a source never reads as a change.
+pub fn canonicalEvidence(gpa: std.mem.Allocator, cat: *const catalog.Catalog, idx: *const indexes.Indexes, f: *const modules.Finding) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(gpa, "{\"distribution\":[");
+    for (f.by_collection, 0..) |c, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try buf.appendSlice(gpa, "{\"collection\":");
+        try util.appendJsonString(&buf, gpa, c.collection);
+        try buf.print(gpa, ",\"inspected_bytes\":{d},\"occurrences\":{d},\"records\":{d}}}", .{ c.inspected_bytes, c.occurrences, c.records });
+    }
+    const pop: ?*const populations.Population = if (f.population) |pi| &idx.populations.list[pi] else null;
+    const divs = if (pop) |p| (if (p.comparison) |c| c.divergences else &.{}) else &.{};
+    try buf.print(gpa, "],\"divergence_count\":{d},\"divergences\":[", .{divs.len});
+    for (divs[0..@min(divs.len, max_listed_divergences)], 0..) |d, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try buf.appendSlice(gpa, "{\"embedded\":");
+        if (d.embedded) |b| try appendEvidenceLocation(&buf, gpa, cat, idx, memberSource(pop.?, .embedded).?, b) else try buf.appendSlice(gpa, "null");
+        try buf.print(gpa, ",\"kind\":\"{s}\",\"standalone\":", .{@tagName(d.kind)});
+        if (d.standalone) |b| try appendEvidenceLocation(&buf, gpa, cat, idx, memberSource(pop.?, .standalone).?, b) else try buf.appendSlice(gpa, "null");
+        try buf.append(gpa, '}');
+    }
+    try buf.appendSlice(gpa, "],\"measurements\":[");
+    for (f.measurements, 0..) |m, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try util.appendJsonString(&buf, gpa, m.name);
+        try buf.print(gpa, ",{d}", .{m.value});
+    }
+    try buf.print(gpa, "],\"occurrence_count\":{d},\"occurrences\":[", .{f.occurrence_count});
+    for (f.occurrences, 0..) |o, i| {
+        if (i > 0) try buf.append(gpa, ',');
+        try buf.appendSlice(gpa, "{\"location\":");
+        try appendEvidenceLocation(&buf, gpa, cat, idx, o.source, o.block);
+        try buf.appendSlice(gpa, ",\"memberships\":[");
+        for (try idx.populations.membershipsOf(gpa, o.source, o.block), 0..) |ref, ri| {
+            if (ri > 0) try buf.append(gpa, ',');
+            try util.appendJsonString(&buf, gpa, idx.populations.list[ref.population].id);
+            try buf.print(gpa, ",\"{s}\"", .{@tagName(ref.role)});
+        }
+        try buf.appendSlice(gpa, "]}");
+    }
+    try buf.appendSlice(gpa, "],\"population\":");
+    if (pop) |p| {
+        try buf.print(gpa, "[\"{s}\",\"{s}\",\"{s}\"]", .{ @tagName(p.status), if (p.reason) |r| @tagName(r) else "", if (p.comparison) |c| @tagName(c.copy) else "" });
+    } else try buf.appendSlice(gpa, "null");
+    try buf.append(gpa, '}');
+    return buf.toOwnedSlice(gpa);
 }
 
 fn exceptionKey(gpa: std.mem.Allocator, rule: usize, finding_id: []const u8) ![]const u8 {
@@ -284,6 +394,7 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     }
     try j.close(']');
     try emitPopulations(&j, cat, &result.indexes, pack);
+    try emitProvenance(&j, cat, pack);
     try j.close('}');
     try j.buf.append(gpa, '\n');
     return j.buf.toOwnedSlice(gpa);
@@ -417,6 +528,33 @@ fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexe
         try j.field("reason", ex.reason);
         try j.close('}');
     } else try j.optStr(null);
+    try j.field("evidence_digest", try digest(j.gpa, try canonicalEvidence(j.gpa, cat, idx, f)));
+    try j.close('}');
+}
+
+/// Deterministic provenance: what was read (catalog, content), which rule
+/// pack measured it, and which engine semantics produced the document.
+fn emitProvenance(j: *Json, cat: *const catalog.Catalog, pack: *const rulepack.Pack) !void {
+    try j.key("provenance");
+    try j.open('{');
+    try j.field("catalog_digest", try catalogDigest(j.gpa, cat));
+    try j.field("content_digest", try contentDigest(j.gpa, cat));
+    try j.field("rule_pack_digest", pack.digest);
+    try j.key("engine");
+    try j.open('{');
+    try j.field("release_id", util.release_id);
+    try j.field("findings_revision", revision);
+    try j.field("inspection_semantics", inspect.semantics_version);
+    try j.key("modules");
+    try j.open('[');
+    for (std.meta.tags(rulepack.ModuleId)) |m| {
+        try j.openCompact('{');
+        try j.field("module", m.name());
+        try j.field("version", m.version());
+        try j.close('}');
+    }
+    try j.close(']');
+    try j.close('}');
     try j.close('}');
 }
 
