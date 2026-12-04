@@ -555,8 +555,10 @@ whose report carries `identity` metadata.
 
 The audit is deliberately bounded. Source pages are capped by the existing
 frontmatter/source-size contract. Auxiliary contract inputs are stricter:
-`--policy` must be a regular, non-symlink file of at most 1 MiB, and
-`--previous-report` must be a regular, non-symlink file of at most 64 MiB.
+`--policy` must be a regular file of at most 1 MiB, and `--previous-report`
+a regular file of at most 64 MiB, each reached without a symlink in any path
+component (on macOS, `/tmp/...` is reached through a symlink; use a relative
+path or `/private/tmp/...`).
 Previous-report JSON nesting is limited to 64 containers. Violations are
 contract errors (exit 4), never hangs, device reads, or crashes.
 
@@ -579,7 +581,10 @@ The tool:
   `--content-root` values that escape `--root`;
 - never follows symlinks during discovery (they are skipped; see
   [Discovery](#discovery)), and refuses a symlink in any existing component
-  of the audited root, content root, and output path;
+  of the audited root, content root, and output path; directories are opened
+  one component at a time relative to the previous descriptor, and every
+  stage, backup, and publish rename is relative to the pinned output parent,
+  so a component swapped for a symlink during the run is refused too;
 - refuses replacing a non-empty unmarked output directory, and treats the
   public ownership marker as necessary but not sufficient: a non-empty output,
   stage, or backup may contain only the exact report artifacts this tool can

@@ -50,12 +50,33 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run boris-content-audit");
     run_step.dependOn(&run_cmd.step);
 
+    // Compatibility baselines (`src/compat.zig`) fail on any drift from the
+    // goldens under fixtures/compat/golden/. An intentional contract change is
+    // recorded with `zig build test -Dupdate-compat` and reviewed as a diff.
+    const compat_options = b.addOptions();
+    compat_options.addOption(bool, "update_compat", b.option(
+        bool,
+        "update-compat",
+        "Rewrite fixtures/compat/golden/ from the current build instead of comparing",
+    ) orelse false);
+
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_mod.addOptions("build_info", build_info);
+    test_mod.addOptions("compat_options", compat_options);
+
     const unit_tests = b.addTest(.{
-        .root_module = root_mod,
+        .root_module = test_mod,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
     // Tests open fixtures/ relative to this package directory.
     run_unit_tests.setCwd(b.path("."));
+    // Fixtures and goldens are read at run time, invisible to the step cache;
+    // without this an edited golden could pass on a cached earlier result.
+    run_unit_tests.has_side_effects = true;
     run_unit_tests.step.dependOn(b.getInstallStep());
 
     const test_step = b.step("test", "Run boris-content-audit unit + fixture tests");

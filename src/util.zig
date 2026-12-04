@@ -411,6 +411,19 @@ test "surrogateescape json input decoding is lexical and reversible" {
     try std.testing.expectEqualStrings("\xc3\xbf", obj.get("valid_utf8").?.string);
 }
 
+test "no-follow directory open refuses a symlink at any component" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/child");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+
+    var ok = try openDirNoFollow(io, tmp.dir, "real/./child", .{});
+    ok.close(io);
+    try std.testing.expect(std.meta.isError(openDirNoFollow(io, tmp.dir, "link/child", .{})));
+    try std.testing.expect(std.meta.isError(openDirNoFollow(io, tmp.dir, "real/../link", .{})));
+}
+
 test "identity display escaping is reversible for escapes whitespace and invalid bytes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -858,6 +871,26 @@ pub fn isSkippedDirName(name: []const u8) bool {
         if (eql(name, s)) return true;
     }
     return false;
+}
+
+/// Open the directory at `path` one component at a time without following a
+/// symlink at any component, not only the last one as `O_NOFOLLOW` does. An
+/// absolute `path` starts at `/`, a relative one at `base`. Because each step
+/// is relative to the previous descriptor, a concurrently swapped ancestor
+/// cannot redirect the result. The caller owns the returned directory.
+pub fn openDirNoFollow(io: std.Io, base: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) !std.Io.Dir {
+    var opts = options;
+    opts.follow_symlinks = false;
+    var dir = try base.openDir(io, if (path.len > 0 and path[0] == '/') "/" else ".", opts);
+    errdefer dir.close(io);
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (eql(part, ".")) continue;
+        const next = try dir.openDir(io, part, opts);
+        dir.close(io);
+        dir = next;
+    }
+    return dir;
 }
 
 pub fn hasSymlinkComponent(io: std.Io, root: std.Io.Dir, rel: []const u8) bool {

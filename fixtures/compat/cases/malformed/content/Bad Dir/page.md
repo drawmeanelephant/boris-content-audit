@@ -1,0 +1,4 @@
+---
+parent: lorelog
+---
+# odd path

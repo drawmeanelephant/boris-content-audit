@@ -1,0 +1,16 @@
+# boris-content-audit Filed poetry-report baseline
+tool_build_info: {"format": "boris-content-audit-build-info", "schemaVersion": "1", "version": "boris-content-audit/0.2.0", "vcsRevision": "731cac0"}
+filed_commit: af5233a8ec680f6f51d6ed90003d09a575d6cb00
+filed_content_clean: yes
+policy_sha256: b2e308857178e885bc924977f7998a1590404fe1af509043ce22e8739b2c86b3
+scoped_collections: lorelog mascots
+repeat_byte_identical: yes
+totals_full: {"ambiguous_poetry": 0, "dead_references": 0, "excluded_records": 0, "malformed_records": 0, "mapped_poetry": 837, "orphan_poetry": 867, "other_records": 442, "poetry_records": 1704, "records_discovered": 2614, "source_records": 468}
+totals_scoped: {"ambiguous_poetry": 0, "dead_references": 0, "excluded_records": 0, "malformed_records": 0, "mapped_poetry": 837, "orphan_poetry": 0, "other_records": 0, "poetry_records": 837, "records_discovered": 1305, "source_records": 468}
+# sha256 (verify: cd OUT_DIR && shasum -a 256 -c, after dropping these header lines)
+e306495317ffb5fe6347292805dc4987c40addb10cc5035f79252fee50851fb1  full/report.json
+f57fe6ba2c76e900efc3a9634424e3761df32dcccb1df41639e2f403f40773e6  full/report.v2.json
+00265eb88fcc6019063b44b84c570679e70dd98a73d98753b62da5af7d153fcd  full/REPORT.md
+cc414a1e13574d278d3a003c1770489e8b7b1361e2cc108541d3e39dfdd1d249  scoped/report.json
+4b674d8dec1875de83e2ebb6e451c434db82d23d89f14cf8e218d137cb37c493  scoped/report.v2.json
+fe59677873ba5353b0e97102fefe1f4cedff0fe3a3293c852f07bfc17c857089  scoped/REPORT.md
