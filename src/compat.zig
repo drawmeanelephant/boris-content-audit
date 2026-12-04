@@ -849,3 +849,92 @@ test "compat: declared continuity compares across a deliberate rule migration, n
     try std.testing.expect(entryWhere(doc, "no_longer_observed", ";") == null);
     try std.testing.expect(entryWhere(doc, "rule_instance_changed", "contained") != null);
 }
+
+test "compat: the run-cost manifest is opt-in and outside the byte-stable artifacts" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const out = try scratch.path(a, "costed");
+    try std.testing.expectEqual(@as(u8, 2), try run(io, a, cases_dir ++ "/poetry", out, &.{"--run-cost"}));
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, out, &.{ "--run-cost", "--previous-findings=" ++ baseline_previous }));
+    try expectEntries(io, a, out, &.{ util.output_owner_marker, "findings.v1.json", "baseline.v1.json", "run-cost.v1.json" });
+    try std.testing.expectEqualStrings(try readAt(io, a, golden_dir ++ "/baseline", "baseline.v1.json"), try readAt(io, a, out, "baseline.v1.json"));
+    const plain = try scratch.path(a, "plain");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, plain, &.{}));
+    try std.testing.expectEqualStrings(try readAt(io, a, plain, "findings.v1.json"), try readAt(io, a, out, "findings.v1.json"));
+
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, out, "run-cost.v1.json"), .{});
+    try std.testing.expectEqualStrings("boris-content-audit-run-cost", doc.object.get("format").?.string);
+    try std.testing.expect(!doc.object.get("canonical").?.bool);
+    const volume = doc.object.get("volume").?.object;
+    try std.testing.expectEqual(@as(i64, 4), volume.get("rules").?.integer);
+    try std.testing.expectEqual(@as(i64, 11), volume.get("previous_findings").?.integer);
+    var names: std.ArrayList(u8) = .empty;
+    for (doc.object.get("phases").?.array.items) |p| try names.print(a, "{s}:{s} ", .{ p.object.get("kind").?.string, p.object.get("name").?.string });
+    try std.testing.expectEqualStrings("input:rule_pack input:previous_findings catalog:load index:blocks index:content_mask index:passages index:sentences " ++
+        "rule:aphorism-endings rule:cross-record-verse rule:containment-vocabulary rule:aphorism-outlines emit:findings.v1.json emit:baseline.v1.json ", names.items);
+
+    // A later run without the flag replaces the manifest away.
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, out, &.{}));
+    try expectEntries(io, a, out, &.{ util.output_owner_marker, "findings.v1.json" });
+}
+
+// ---------------------------------------------------------------------------
+// Optional boris scan conformance (scan-conformance.v1.json)
+// ---------------------------------------------------------------------------
+
+const scan_root = "fixtures/scan";
+
+test "compat: boris scan conformance passes or names each difference, and Boris is never required" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    // The malformed corpus: one precise, documented difference.
+    const out = try scratch.path(a, "scan");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, scan_root, generic_pack, out, &.{"--scan-model=" ++ scan_root ++ "/boris-scan.json"}));
+    try expectGoldenArtifacts(io, a, "scan", out, &.{"scan-conformance.v1.json"});
+    try expectEntries(io, a, out, &.{ util.output_owner_marker, "findings.v1.json", "scan-conformance.v1.json" });
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, out, "scan-conformance.v1.json"), .{});
+    const diffs = doc.object.get("differences").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), diffs.len);
+    try std.testing.expectEqualStrings("frontmatter_acceptance", diffs[0].object.get("check").?.string);
+    try std.testing.expectEqualStrings("lorelog/legacy.md", diffs[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("EFRONTMATTER", diffs[0].object.get("scan_diagnostics").?.array.items[0].object.get("code").?.string);
+    const checks = doc.object.get("summary").?.object.get("checks").?.object;
+    try std.testing.expectEqual(@as(i64, 7), checks.get("identity").?.object.get("agree").?.integer);
+    try std.testing.expectEqual(@as(i64, 13), checks.get("presence").?.object.get("agree").?.integer);
+
+    // The generic sample conforms on every compared source.
+    const gen = try scratch.path(a, "scan-generic");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, gen, &.{"--scan-model=" ++ scan_root ++ "/generic.boris-scan.json"}));
+    const gdoc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, gen, "scan-conformance.v1.json"), .{});
+    try std.testing.expect(gdoc.object.get("summary").?.object.get("conforms").?.bool);
+    // The findings never depend on the oracle.
+    try std.testing.expectEqualStrings(try readAt(io, a, golden_dir ++ "/generic", "findings.v1.json"), try readAt(io, a, gen, "findings.v1.json"));
+
+    // A scan of another tree reports presence differences, not a merge.
+    const cross = try scratch.path(a, "scan-cross");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, cross, &.{"--scan-model=" ++ scan_root ++ "/boris-scan.json"}));
+    const cdoc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, cross, "scan-conformance.v1.json"), .{});
+    try std.testing.expect(cdoc.object.get("summary").?.object.get("checks").?.object.get("presence").?.object.get("differ").?.integer > 0);
+
+    // Usage (2) in poetry mode; contract (4) for another label, another
+    // format, or a symlinked input.
+    try std.testing.expectEqual(@as(u8, 2), try run(io, a, cases_dir ++ "/poetry", out, &.{"--scan-model=" ++ scan_root ++ "/boris-scan.json"}));
+    const dir = try scratch.path(a, "scan-inputs");
+    const scan_bytes = try readAt(io, a, scan_root, "boris-scan.json");
+    try writeAt(io, a, dir, "site.json", try replaceOnce(a, scan_bytes, "\"contentRoot\": \"content\"", "\"contentRoot\": \"site\""));
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, scan_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--scan-model={s}/site.json", .{dir})}));
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, scan_root, generic_pack, out, &.{"--scan-model=" ++ golden_dir ++ "/generic/findings.v1.json"}));
+    try writeAt(io, a, dir, "real.json", scan_bytes);
+    try std.Io.Dir.cwd().symLink(io, "real.json", try std.fmt.allocPrint(a, "{s}/link.json", .{dir}), .{});
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, scan_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--scan-model={s}/link.json", .{dir})}));
+}

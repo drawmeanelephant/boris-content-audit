@@ -1,0 +1,43 @@
+{
+  "format": "boris-content-audit-scan-conformance",
+  "schema_version": 1,
+  "tool": {"release_id": "boris-content-audit/0.2.0", "version": "0.2.0"},
+  "scan": {
+    "format": "boris-source-model",
+    "schema_version": "1.0.0",
+    "boris_version": "2026.11.0",
+    "compiler": "boris/2026.11.0",
+    "vcs_revision": "c3176f31",
+    "ok": false,
+    "graph_frozen": false,
+    "page_count": 13,
+    "error_count": 12
+  },
+  "summary": {
+    "catalog_entries": 13,
+    "scan_pages": 13,
+    "differences": 1,
+    "conforms": false,
+    "checks": {
+      "presence": {"agree": 13, "differ": 0, "not_compared": 0},
+      "identity": {"agree": 7, "differ": 0, "not_compared": 6},
+      "frontmatter_acceptance": {"agree": 12, "differ": 1, "not_compared": 0},
+      "parent": {"agree": 6, "differ": 0, "not_compared": 7},
+      "relations": {"agree": 6, "differ": 0, "not_compared": 7}
+    }
+  },
+  "differences_listed": 1,
+  "differences": [
+    {"check": "frontmatter_acceptance", "path": "lorelog/legacy.md", "auditor": "accepted", "scan": "rejected", "scan_diagnostics": [{"code": "EFRONTMATTER", "severity": "error", "line": 5}]}
+  ],
+  "diagnostics": {
+    "codes": [
+      {"code": "EDUPLICATEID", "count": 1},
+      {"code": "EFRONTMATTER", "count": 4},
+      {"code": "EINVALIDPATH", "count": 1},
+      {"code": "EINVALIDUTF8", "count": 2},
+      {"code": "EPARENTMISSING", "count": 4}
+    ],
+    "without_source": []
+  }
+}
