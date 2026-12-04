@@ -18,15 +18,9 @@ records, and never injects instructions into archive pages.
   see [Boris pins](#boris-pins).
 - **No dependency** on JavaScript, Node, Astro, Starlight, MDX, or any
   network. It parses a small bounded frontmatter grammar of its own.
-- **Mode registry.** `--mode=poetry` is the only implemented mode. The CLI is
-  designed so future audit modes can be registered, but none are implemented
-  here.
-- **Generic audit (in progress, issue #20).** A generic source audit driven by
-  closed JSON rule packs is being added. The rule-pack contract is
-  [docs/rule-pack-v1.md](docs/rule-pack-v1.md), source reading is
-  [docs/source-inspection.md](docs/source-inspection.md), and indexes and
-  modules are [docs/generic-audit.md](docs/generic-audit.md). None of it is
-  reachable from the CLI yet.
+- **Mode registry.** `--mode=poetry` (the default) is the poetry coverage
+  audit. `--mode=generic` runs native text modules that a closed JSON rule
+  pack selects and writes `findings.v1.json`. See [Generic audit](#generic-audit).
 
 ## Boris pins
 
@@ -96,11 +90,13 @@ zig build run -- \
 
 ```
 boris-content-audit --mode=poetry --root=DIR --content-root=content --out=DIR [options]
+boris-content-audit --mode=generic --rules=FILE --root=DIR --content-root=content --out=DIR
 ```
 
 | Flag | Meaning |
 | --- | --- |
-| `--mode=poetry` | Audit mode (registry; poetry is the initial mode). |
+| `--mode=poetry\|generic` | Audit mode (default `poetry`). See [Generic audit](#generic-audit) for `generic`. |
+| `--rules=FILE` | Rule pack for `--mode=generic` (required there, a usage error in poetry mode). A regular file of at most 1 MiB, reached without a symlink in any path component. |
 | `--root=DIR` | Project root (default `.`). Never mutated. |
 | `--content-root=RELATIVE_DIR` | Content root relative to `--root` (default `content`). |
 | `--out=DIR` | Output directory (required). Tool-owned, atomic, never inside the content root. A symlink in any existing `--root` or `--out` path component is refused with exit 3; on macOS `/tmp` and `/var` are symlinks, so use a relative path or `/private/tmp/...`. |
@@ -129,7 +125,7 @@ stop parsing, so `--help --bogus` prints help and exits 0.
 | `1` | Findings selected by `--fail-on` were present. |
 | `2` | Usage error. |
 | `3` | I/O or output-ownership error. |
-| `4` | Missing/unreadable or malformed policy or previous-report contract input. Malformed source files are reported as findings and can trigger exit 1. |
+| `4` | Missing/unreadable or malformed policy, previous-report, or rule-pack contract input. Malformed source files are reported as findings and can trigger exit 1. |
 
 By default: missing poetry is a report finding, not a failure; placeholder
 poetry is a finding, not a failure; density extremes are informational.
@@ -576,6 +572,43 @@ rather than consuming unbounded memory.
 A page directly at the content root has no collection prefix; collection-scoped
 policy and filters apply to named child directories.
 
+## Generic audit
+
+`--mode=generic` is a standalone generic source audit. It reads every page
+through the same discovery, identity, and frontmatter loader as poetry mode,
+inspects Markdown bodies shallowly over their original bytes, and runs the
+native modules that a repository-owned rule pack selects:
+
+```sh
+boris-content-audit --mode=generic \
+  --root=/path/to/project --content-root=content \
+  --rules=/path/to/rules.json --out=./generic-audit
+```
+
+Generic mode accepts only `--rules`, `--root`, `--content-root`, `--out`,
+`--revision`, and `-q`/`--quiet`. Any poetry-only flag (`--policy`,
+`--previous-report`, `--collection`, `--format`, `--fail-on`, `--textile`,
+`--cooklang`) is a usage error (exit 2), so a generic run is never a poetry
+run with ignored arguments. The output directory holds exactly the ownership
+marker and `findings.v1.json`, published through the same owned-stage
+machinery. Exit codes: 0 after a successful run, whatever the findings; 2
+usage; 3 I/O or ownership; 4 for a missing, unreadable, or rejected rule pack.
+A rejected pack prints one exact diagnostic such as
+`$.rules[2].params.min_words: out_of_range: expected integer in 1..64, found 65`.
+Rules may declare `blocking` intent. The engine records it in every finding
+and in the summary and never changes the exit status because of it; a
+consumer decides whether to enforce it.
+
+| Document | Contract |
+| --- | --- |
+| [docs/rule-pack-v1.md](docs/rule-pack-v1.md) | Rule-pack schema, errors, canonical form, digests |
+| [docs/source-inspection.md](docs/source-inspection.md) | Source catalog, Markdown blocks, content mask, malformed input |
+| [docs/generic-audit.md](docs/generic-audit.md) | Index planning, module semantics, `findings.v1.json`, bounds |
+
+[`fixtures/generic/filed-sample.rules.json`](fixtures/generic/filed-sample.rules.json)
+is a sample pack built from the Filed prototype discoveries. Filed owns its
+real rule pack.
+
 ## Safety and output ownership
 
 The tool:
@@ -594,7 +627,9 @@ The tool:
 - refuses replacing a non-empty unmarked output directory, and treats the
   public ownership marker as necessary but not sufficient: a non-empty output,
   stage, or backup may contain only the exact report artifacts this tool can
-  emit, all as regular files or the expected `site/` directory;
+  emit (`report.json`, `report.v2.json`, `REPORT.md`, `findings.v1.json`), all
+  as regular files or the expected `site/` directory, so either mode can
+  replace the other's output;
 - stages output in a sibling temporary directory, publishes atomically, and
   restores a surviving owned backup before reusing an output path whose final
   report is absent;
