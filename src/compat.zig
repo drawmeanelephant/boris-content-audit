@@ -849,3 +849,36 @@ test "compat: declared continuity compares across a deliberate rule migration, n
     try std.testing.expect(entryWhere(doc, "no_longer_observed", ";") == null);
     try std.testing.expect(entryWhere(doc, "rule_instance_changed", "contained") != null);
 }
+
+test "compat: the run-cost manifest is opt-in and outside the byte-stable artifacts" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const out = try scratch.path(a, "costed");
+    try std.testing.expectEqual(@as(u8, 2), try run(io, a, cases_dir ++ "/poetry", out, &.{"--run-cost"}));
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, out, &.{ "--run-cost", "--previous-findings=" ++ baseline_previous }));
+    try expectEntries(io, a, out, &.{ util.output_owner_marker, "findings.v1.json", "baseline.v1.json", "run-cost.v1.json" });
+    try std.testing.expectEqualStrings(try readAt(io, a, golden_dir ++ "/baseline", "baseline.v1.json"), try readAt(io, a, out, "baseline.v1.json"));
+    const plain = try scratch.path(a, "plain");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, plain, &.{}));
+    try std.testing.expectEqualStrings(try readAt(io, a, plain, "findings.v1.json"), try readAt(io, a, out, "findings.v1.json"));
+
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, out, "run-cost.v1.json"), .{});
+    try std.testing.expectEqualStrings("boris-content-audit-run-cost", doc.object.get("format").?.string);
+    try std.testing.expect(!doc.object.get("canonical").?.bool);
+    const volume = doc.object.get("volume").?.object;
+    try std.testing.expectEqual(@as(i64, 4), volume.get("rules").?.integer);
+    try std.testing.expectEqual(@as(i64, 11), volume.get("previous_findings").?.integer);
+    var names: std.ArrayList(u8) = .empty;
+    for (doc.object.get("phases").?.array.items) |p| try names.print(a, "{s}:{s} ", .{ p.object.get("kind").?.string, p.object.get("name").?.string });
+    try std.testing.expectEqualStrings("input:rule_pack input:previous_findings catalog:load index:blocks index:content_mask index:passages index:sentences " ++
+        "rule:aphorism-endings rule:cross-record-verse rule:containment-vocabulary rule:aphorism-outlines emit:findings.v1.json emit:baseline.v1.json ", names.items);
+
+    // A later run without the flag replaces the manifest away.
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, out, &.{}));
+    try expectEntries(io, a, out, &.{ util.output_owner_marker, "findings.v1.json" });
+}

@@ -35,6 +35,7 @@ fn isExpectedOutputFile(name: []const u8) bool {
         "REPORT.md",
         "findings.v1.json",
         "baseline.v1.json",
+        "run-cost.v1.json",
     };
     for (names) |expected| {
         if (util.eql(name, expected)) return true;

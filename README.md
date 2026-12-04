@@ -103,6 +103,7 @@ boris-content-audit --mode=generic --rules=FILE --root=DIR --content-root=conten
 | `--policy=FILE` | Optional versioned JSON policy defining editorial expectations. |
 | `--previous-report=FILE` | Optional earlier schema-v1 `report.json` for delta comparison. |
 | `--previous-findings=FILE` | Generic mode: an earlier `findings.v1.json` (revision 5 or later, same content root and pack id) to compare with; also writes `baseline.v1.json`. Same read bounds as `--previous-report` (regular file, no symlink component, at most 64 MiB). |
+| `--run-cost` | Generic mode: also write `run-cost.v1.json`, the noncanonical per-phase timings of the run. Never byte-stable; no other document depends on it. |
 | `--collection=NAME` | Repeatable scope: records physically in the named collection, plus poetry mapped to selected source collections (see “Collection scoping” below). |
 | `--format=json\|markdown\|md\|html\|all` | Report formats to emit (default `all`). Every `--flag=value` option also accepts `--flag value`. |
 | `-q`, `--quiet` | Suppress the summary line. |
@@ -587,12 +588,13 @@ boris-content-audit --mode=generic \
 ```
 
 Generic mode accepts only `--rules`, `--root`, `--content-root`, `--out`,
-`--revision`, `--previous-findings`, and `-q`/`--quiet`. Any poetry-only flag (`--policy`,
+`--revision`, `--previous-findings`, `--run-cost`, and `-q`/`--quiet`. Any poetry-only flag (`--policy`,
 `--previous-report`, `--collection`, `--format`, `--fail-on`, `--textile`,
 `--cooklang`) is a usage error (exit 2), so a generic run is never a poetry
 run with ignored arguments. The output directory holds exactly the ownership
 marker and `findings.v1.json` (plus `baseline.v1.json` with
-`--previous-findings`), published through the same owned-stage
+`--previous-findings`, and the noncanonical `run-cost.v1.json` with
+`--run-cost`), published through the same owned-stage
 machinery. Exit codes: 0 after a successful run, whatever the findings; 2
 usage; 3 I/O or ownership; 4 for a missing, unreadable, or rejected rule pack
 or previous findings document.
@@ -635,7 +637,7 @@ The tool:
   public ownership marker as necessary but not sufficient: a non-empty output,
   stage, or backup may contain only the exact report artifacts this tool can
   emit (`report.json`, `report.v2.json`, `REPORT.md`, `findings.v1.json`,
-  `baseline.v1.json`), all
+  `baseline.v1.json`, `run-cost.v1.json`), all
   as regular files or the expected `site/` directory, so either mode can
   replace the other's output;
 - stages output in a sibling temporary directory, publishes atomically, and
