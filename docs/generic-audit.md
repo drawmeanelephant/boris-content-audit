@@ -140,7 +140,9 @@ Findings are ordered like repetition findings.
 The output directory holds exactly the ownership marker and
 `findings.v1.json`, plus `baseline.v1.json` when `--previous-findings` is
 given (see [baselines.md](baselines.md)) and `run-cost.v1.json` when
-`--run-cost` is given (see [Run cost](#run-cost)). The document depends only on the rule pack, the audited
+`--run-cost` is given (see [Run cost](#run-cost)), and
+`scan-conformance.v1.json` when `--scan-model` is given (see
+[scan-conformance.md](scan-conformance.md)). The document depends only on the rule pack, the audited
 paths and bytes, the explicit `--content-root` and `--revision` values, and
 the tool release. It contains no timestamps, host paths, or environment
 values, so repeat runs over unchanged input are byte-identical. Keys appear in
