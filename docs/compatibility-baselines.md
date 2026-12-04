@@ -21,6 +21,7 @@ determinism. It runs as part of `zig build test`.
 | Generic `findings.v1.json` bytes for the sample rule pack over `fixtures/generic/` (aphorism endings, cross-record verse, containment vocabulary, dash distribution, malformed and unclosed-fence inputs), repeat runs, read-only source tree, semantic anchors | case `generic` (`compat: generic findings golden, …`) | golden bytes, exit 0 |
 | Finding identity across line churn, passage moves, and section changes; catalog versus content provenance | `compat: finding identity ignores line churn and moves; …` | equal finding ids, equal or different evidence digests |
 | `baseline.v1.json` bytes for `fixtures/baseline/` against the pinned generic findings; findings bytes independent of the previous input | case `baseline` (`compat: baseline golden …`) | golden bytes, exit 0 |
+| Declared continuity across a rule migration; an unmatched declaration has no effect | case `baseline-continued` (`compat: declared continuity …`) | golden bytes |
 | `--previous-findings` refusals (absent, symlink, poetry report, pack id, content root, revision) and self-comparison | `compat: previous findings are bounded inputs …` | exact exit codes, all `unchanged` |
 | Generic exit classes and flag isolation; mutual output ownership with poetry | `compat: generic mode exit classes and flag isolation` | exact exit codes and entry lists |
 

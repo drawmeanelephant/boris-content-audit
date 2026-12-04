@@ -815,3 +815,37 @@ test "compat: previous findings are bounded inputs with exact contract refusals"
     }
     try std.testing.expectEqual(@as(i64, 11), summary.get("unchanged").?.integer);
 }
+
+test "compat: declared continuity compares across a deliberate rule migration, never inferred" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const out = try scratch.path(a, "continued");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_root ++ "/continued.rules.json", out, &.{"--previous-findings=" ++ baseline_previous}));
+    try expectGoldenArtifacts(io, a, "baseline-continued", out, &.{"baseline.v1.json"});
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, out, "baseline.v1.json"), .{});
+
+    const rules = doc.object.get("rules").?.array.items;
+    try std.testing.expectEqualStrings("continued", rules[1].object.get("status").?.string);
+    try std.testing.expectEqualStrings("dash-rule-split", rules[1].object.get("continuity").?.string);
+    try std.testing.expectEqualStrings("dash-distribution", rules[1].object.get("previous_rule_id").?.string);
+    // A declaration whose predecessor is absent creates no continuity.
+    try std.testing.expectEqualStrings("instance_changed", rules[2].object.get("status").?.string);
+    const declared = doc.object.get("continuity").?.array.items;
+    try std.testing.expect(declared[0].object.get("matched").?.bool);
+    try std.testing.expect(!declared[1].object.get("matched").?.bool);
+
+    // Across the migration the em dash is the same subject with new
+    // evidence (the mascot record is now excluded); the semicolon is no
+    // longer measured by the successor at all.
+    const dash = entryWhere(doc, "evidence_changed", "\u{2014}").?;
+    try std.testing.expectEqualStrings("dash-rule-split", dash.get("continuity").?.string);
+    try std.testing.expect(!util.eql(dash.get("finding_id").?.string, dash.get("previous_finding_id").?.string));
+    try std.testing.expect(entryWhere(doc, "excluded_by_rulepack", ";") != null);
+    try std.testing.expect(entryWhere(doc, "no_longer_observed", ";") == null);
+    try std.testing.expect(entryWhere(doc, "rule_instance_changed", "contained") != null);
+}

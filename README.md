@@ -606,6 +606,7 @@ consumer decides whether to enforce it.
 | --- | --- |
 | [docs/rule-pack-v1.md](docs/rule-pack-v1.md) | Rule-pack schema, errors, canonical form, digests |
 | [docs/rule-pack-v2.md](docs/rule-pack-v2.md) | Rule-pack schema 2: scoped exclusions, reviewed exceptions, population declarations |
+| [docs/rule-pack-v3.md](docs/rule-pack-v3.md) | Rule-pack schema 3: continuity declarations for deliberate rule migrations |
 | [docs/populations.md](docs/populations.md) | Physical occurrences, logical populations, evidence, and expected-copy comparison |
 | [docs/source-inspection.md](docs/source-inspection.md) | Source catalog, Markdown blocks, content mask, malformed input |
 | [docs/generic-audit.md](docs/generic-audit.md) | Index planning, module semantics, `findings.v1.json`, bounds |

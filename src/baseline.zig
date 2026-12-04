@@ -12,6 +12,7 @@ const util = @import("util.zig");
 const catalog = @import("catalog.zig");
 const modules = @import("modules.zig");
 const rulepack = @import("rulepack.zig");
+const inspect = @import("inspect.zig");
 const findings = @import("findings.zig");
 const Json = @import("json_writer.zig").Writer;
 
@@ -34,7 +35,8 @@ pub const Class = enum {
     evidence_changed,
     /// The rule instance is still measured; this subject is no longer observed.
     no_longer_observed,
-    /// The rule pack no longer measures this: the rule instance was removed.
+    /// The rule pack no longer measures this: the rule was removed, or a
+    /// declared successor's scope excludes a source it was observed in.
     excluded_by_rulepack,
     /// The rule id is the same but its instance (module version, params,
     /// scope, or inspection semantics) changed, so the subject is not compared.
@@ -52,7 +54,10 @@ pub const RuleStatus = enum {
     same,
     /// Same instance digest under a new id: findings stay comparable.
     renamed,
-    /// Same id, different instance digest: not comparable.
+    /// A declared continuity (rule pack schema 3) names a previous instance
+    /// of this rule: findings are compared by subject across the migration.
+    continued,
+    /// Same id, different instance digest, no continuity: not comparable.
     instance_changed,
     /// No previous rule with this instance digest or id.
     added,
@@ -62,6 +67,15 @@ pub const RuleStatus = enum {
 
 pub const PrevRule = struct { id: []const u8, instance_digest: []const u8, truncated: bool };
 
+/// Where a previous finding was observed, enough to test a successor
+/// rule's scope against it.
+pub const PrevOccurrence = struct {
+    path: []const u8,
+    record_id: ?[]const u8,
+    collection: []const u8,
+    block: []const u8,
+};
+
 pub const PrevFinding = struct {
     finding_id: []const u8,
     /// Index into `Previous.rules`.
@@ -69,6 +83,7 @@ pub const PrevFinding = struct {
     kind: []const u8,
     text: []const u8,
     evidence: []const u8,
+    occurrences: []const PrevOccurrence,
 };
 
 pub const Previous = struct {
@@ -178,6 +193,17 @@ fn validDigest(s: []const u8) bool {
     return true;
 }
 
+fn parseOccurrences(r: *const Reader, o: std.json.ObjectMap, path: []const u8) Error![]const PrevOccurrence {
+    const items = try r.array(o, path, "occurrences");
+    const out = try r.gpa.alloc(PrevOccurrence, items.len);
+    for (items, out, 0..) |item, *occ, i| {
+        const p = try std.fmt.allocPrint(r.gpa, "{s}.occurrences[{d}]", .{ path, i });
+        const oo = try r.object(item, p);
+        occ.* = .{ .path = try r.string(oo, p, "path"), .record_id = try r.optString(oo, p, "record_id"), .collection = try r.string(oo, p, "collection"), .block = try r.string(oo, p, "block") };
+    }
+    return out;
+}
+
 /// Parse and validate an earlier `findings.v1.json`. The document must be a
 /// findings document of revision 5 or later over the same content root and
 /// rule pack id, and every finding id must be the hash of its rule instance
@@ -243,6 +269,7 @@ pub fn parsePrevious(gpa: std.mem.Allocator, bytes: []const u8, expect: Expect, 
             .kind = try r.string(subject, subject_path, "kind"),
             .text = try r.string(subject, subject_path, "text"),
             .evidence = try r.digest(o, path, "evidence_digest"),
+            .occurrences = try parseOccurrences(&r, o, path),
         };
         if (!util.eql(f.finding_id, try findings.findingIdOf(gpa, instance, f.kind, f.text)))
             return r.fail(try r.at(path, "finding_id"), .invalid_value, "is not the digest of its rule instance and subject", .{});
@@ -270,6 +297,7 @@ pub fn parsePrevious(gpa: std.mem.Allocator, bytes: []const u8, expect: Expect, 
 
 pub const RuleRow = struct {
     status: RuleStatus,
+    continuity: ?usize = null,
     /// Index into `pack.rules`; null for a removed rule.
     rule: ?usize,
     /// Index into `Previous.rules`; null for an added rule.
@@ -278,6 +306,8 @@ pub const RuleRow = struct {
 
 pub const Entry = struct {
     class: Class,
+    /// Index into `pack.continuity` when the match crossed a declared migration.
+    continuity: ?usize = null,
     rule: ?usize,
     prev_rule: ?usize,
     kind: []const u8,
@@ -290,6 +320,9 @@ pub const Entry = struct {
 
 pub const Comparison = struct {
     rules: []const RuleRow,
+    /// Parallel to `pack.continuity`: whether the predecessor instance is in
+    /// the previous document.
+    continuity_matched: []const bool,
     entries: []const Entry,
     counts: std.EnumArray(Class, u64),
 };
@@ -314,14 +347,28 @@ pub fn compare(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *cons
     @memset(successor, null);
     @memset(same_id, null);
 
+    const declared = try gpa.alloc(?usize, pack.rules.len);
+    @memset(declared, null);
+    const continuity_matched = try gpa.alloc(bool, pack.continuity.len);
+    @memset(continuity_matched, false);
+    for (pack.continuity, 0..) |c, ci| declared[c.rule] = ci;
+
     var rows: std.ArrayList(RuleRow) = .empty;
     const pred = try gpa.alloc(?usize, pack.rules.len);
+    const via = try gpa.alloc(?usize, pack.rules.len);
     for (pack.rules, 0..) |rule, ri| {
         pred[ri] = null;
+        via[ri] = null;
         if (prev_by_digest.get(rule.instance_digest)) |p| {
             pred[ri] = p;
             successor[p] = ri;
             try rows.append(gpa, .{ .status = if (util.eql(prev.rules[p].id, rule.id)) .same else .renamed, .rule = ri, .prev = p });
+        } else if (if (declared[ri]) |ci| prev_by_digest.get(pack.continuity[ci].from_instance_digest) else null) |p| {
+            pred[ri] = p;
+            via[ri] = declared[ri];
+            successor[p] = ri;
+            continuity_matched[declared[ri].?] = true;
+            try rows.append(gpa, .{ .status = .continued, .continuity = declared[ri], .rule = ri, .prev = p });
         } else if (prev_by_id.get(rule.id)) |p| {
             same_id[p] = ri;
             try rows.append(gpa, .{ .status = .instance_changed, .rule = ri, .prev = p });
@@ -340,6 +387,7 @@ pub fn compare(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *cons
             var e: Entry = .{ .class = .rule_added, .rule = ri, .prev_rule = null, .kind = @tagName(f.subject_kind), .text = f.subject, .finding_id = ident.id, .evidence = ident.evidence };
             if (pred[ri]) |p| {
                 e.prev_rule = p;
+                e.continuity = via[ri];
                 const key = try findings.findingIdOf(gpa, prev.rules[p].instance_digest, e.kind, e.text);
                 if (prev_by_finding.get(key)) |pi| {
                     matched[pi] = true;
@@ -360,7 +408,13 @@ pub fn compare(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *cons
         var e: Entry = .{ .class = .excluded_by_rulepack, .rule = null, .prev_rule = f.rule, .kind = f.kind, .text = f.text, .prev_finding_id = f.finding_id, .prev_evidence = f.evidence };
         if (successor[f.rule]) |ri| {
             e.rule = ri;
-            e.class = if (result.rules[ri].candidates > result.rules[ri].findings.len) .beyond_finding_cap else .no_longer_observed;
+            e.continuity = via[ri];
+            e.class = if (result.rules[ri].candidates > result.rules[ri].findings.len)
+                .beyond_finding_cap
+            else if (via[ri] != null and outsideSuccessor(&pack.rules[ri], f))
+                .excluded_by_rulepack
+            else
+                .no_longer_observed;
         } else if (same_id[f.rule]) |ri| {
             e.rule = ri;
             e.class = .rule_instance_changed;
@@ -368,7 +422,37 @@ pub fn compare(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *cons
         counts.getPtr(e.class).* += 1;
         try entries.append(gpa, e);
     }
-    return .{ .rules = rows.items, .entries = entries.items, .counts = counts };
+    return .{ .rules = rows.items, .continuity_matched = continuity_matched, .entries = entries.items, .counts = counts };
+}
+
+/// Whether a declared successor no longer measures what the predecessor
+/// observed: an inventory subject it no longer lists, or a source or block
+/// kind its scope excludes. Only a continued rule can differ in parameters
+/// or scope from the instance that observed the finding.
+fn outsideSuccessor(rule: *const rulepack.Rule, f: PrevFinding) bool {
+    switch (rule.params) {
+        .literal_inventory => |p| if (!contains(p.literals, f.text)) return true,
+        .punctuation_inventory => |p| if (!contains(p.characters, f.text)) return true,
+        else => {},
+    }
+    const reads_blocks = rule.module() != .companion_copies and rule.module() != .section_fingerprints;
+    for (f.occurrences) |o| {
+        if (!rule.scope.includesCollection(o.collection)) return true;
+        if (rulepack.containsSorted(rule.scope.exclude_paths, o.path)) return true;
+        if (o.record_id) |id| if (rulepack.containsSorted(rule.scope.exclude_records, id)) return true;
+        if (reads_blocks) {
+            const kind = for (std.meta.tags(inspect.BlockKind)) |k| {
+                if (util.eql(k.jsonName(), o.block)) break k;
+            } else return true;
+            if (!rule.scope.blocks.contains(kind)) return true;
+        }
+    }
+    return false;
+}
+
+fn contains(list: []const []const u8, s: []const u8) bool {
+    for (list) |x| if (util.eql(x, s)) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -430,10 +514,24 @@ pub fn emit(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *const m
         const p: ?*const PrevRule = if (row.prev) |pi| &prev.rules[pi] else null;
         try j.openCompact('{');
         try j.field("status", @tagName(row.status));
+        try j.field("continuity", if (row.continuity) |ci| pack.continuity[ci].id else null);
         try j.field("rule_id", if (rule) |x| x.id else null);
         try j.field("previous_rule_id", if (p) |x| x.id else null);
         try j.field("instance_digest", if (rule) |x| x.instance_digest else null);
         try j.field("previous_instance_digest", if (p) |x| x.instance_digest else null);
+        try j.close('}');
+    }
+    try j.close(']');
+
+    try j.key("continuity");
+    try j.open('[');
+    for (pack.continuity, cmp.continuity_matched) |c, hit| {
+        try j.openCompact('{');
+        try j.field("id", c.id);
+        try j.field("rule_id", pack.rules[c.rule].id);
+        try j.field("from_instance_digest", c.from_instance_digest);
+        try j.field("reason", c.reason);
+        try j.field("matched", hit);
         try j.close('}');
     }
     try j.close(']');
@@ -459,6 +557,7 @@ pub fn emit(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *const m
         try j.field("previous_finding_id", e.prev_finding_id);
         try j.field("evidence_digest", e.evidence);
         try j.field("previous_evidence_digest", e.prev_evidence);
+        try j.field("continuity", if (e.continuity) |ci| pack.continuity[ci].id else null);
         try j.close('}');
     }
     try j.close(']');
@@ -482,7 +581,7 @@ test "previous findings contract is checked before comparison" {
         .{ .json = "{\"format\":\"boris-content-audit-findings\",\"schema_version\":1,\"provenance\":{\"engine\":{\"findings_revision\":4}}}", .path = "$.provenance.engine.findings_revision", .code = .unsupported_revision },
         .{ .json = "{\"format\":\"boris-content-audit-findings\",\"schema_version\":1,\"provenance\":{\"engine\":{\"findings_revision\":5}},\"source\":{\"content_root\":\"site\"}}", .path = "$.source.content_root", .code = .contract_mismatch },
         .{ .json = "{\"format\":\"boris-content-audit-findings\",\"schema_version\":1,\"provenance\":{\"engine\":{\"findings_revision\":5}},\"source\":{\"content_root\":\"content\",\"page_family\":\"markdown\"},\"rule_pack\":{\"pack_id\":\"q\"}}", .path = "$.rule_pack.pack_id", .code = .contract_mismatch },
-        .{ .json = "{\"format\":\"boris-content-audit-findings\",\"schema_version\":1,\"provenance\":{\"engine\":{\"findings_revision\":5}},\"source\":{\"content_root\":\"content\",\"page_family\":\"markdown\"},\"rule_pack\":{\"pack_id\":\"p\"},\"rules\":[{\"id\":\"r\",\"instance_digest\":\"" ++ zero ++ "\",\"findings_truncated\":false}],\"findings\":[{\"finding_id\":\"" ++ zero ++ "\",\"rule_instance_digest\":\"" ++ zero ++ "\",\"subject\":{\"kind\":\"literal\",\"text\":\"x\"},\"evidence_digest\":\"" ++ zero ++ "\"}]}", .path = "$.findings[0].finding_id", .code = .invalid_value },
+        .{ .json = "{\"format\":\"boris-content-audit-findings\",\"schema_version\":1,\"provenance\":{\"engine\":{\"findings_revision\":5}},\"source\":{\"content_root\":\"content\",\"page_family\":\"markdown\"},\"rule_pack\":{\"pack_id\":\"p\"},\"rules\":[{\"id\":\"r\",\"instance_digest\":\"" ++ zero ++ "\",\"findings_truncated\":false}],\"findings\":[{\"finding_id\":\"" ++ zero ++ "\",\"rule_instance_digest\":\"" ++ zero ++ "\",\"subject\":{\"kind\":\"literal\",\"text\":\"x\"},\"evidence_digest\":\"" ++ zero ++ "\",\"occurrences\":[]}]}", .path = "$.findings[0].finding_id", .code = .invalid_value },
     };
     for (cases) |c| {
         var diag: Diagnostic = .{};
@@ -505,7 +604,7 @@ test "an absence on a side that hit the finding cap is not evidence" {
     const kept: modules.Finding = .{ .subject_kind = .literal, .subject = "a", .occurrence_count = 1, .record_count = 1, .measurements = &.{}, .occurrences = &.{} };
     const result: modules.Result = .{ .indexes = undefined, .rules = &.{.{ .findings = &.{kept}, .candidates = 2 }} };
     const ids: []const []const findings.Identity = &.{&.{.{ .id = try findings.findingIdOf(a, digest, "literal", "a"), .evidence = "e" }}};
-    const prev_finding: PrevFinding = .{ .finding_id = try findings.findingIdOf(a, digest, "literal", "b"), .rule = 0, .kind = "literal", .text = "b", .evidence = "e" };
+    const prev_finding: PrevFinding = .{ .finding_id = try findings.findingIdOf(a, digest, "literal", "b"), .rule = 0, .kind = "literal", .text = "b", .evidence = "e", .occurrences = &.{} };
     var prev: Previous = .{ .release_id = "", .revision = null, .pack_id = "p", .pack_version = "1", .pack_digest = "", .catalog_digest = "", .content_digest = "", .rules = &.{.{ .id = "r", .instance_digest = digest, .truncated = true }}, .findings = &.{prev_finding} };
     const both = try compare(a, &pack, &result, ids, &prev);
     try std.testing.expectEqual(Class.beyond_finding_cap, both.entries[0].class);
