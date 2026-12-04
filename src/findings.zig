@@ -19,8 +19,11 @@ pub const schema_version: u32 = 1;
 /// The additive revision of `findings.v1.json` this build writes (the table
 /// in docs/generic-audit.md). Revision 5 added `evidence_digest` and
 /// `provenance`, which a baseline comparison requires; revision 6 added
-/// `rules[].limits_reached` and the phrase and placeholder modules.
-pub const revision: u32 = 6;
+/// `rules[].limits_reached` and the phrase and placeholder modules;
+/// revision 7 added near-duplicate passages and their matched spans;
+/// revision 8 added the `inlines` index, link inventory, and formatting
+/// composition.
+pub const revision: u32 = 8;
 pub const file_name = "findings.v1.json";
 /// Per-list cap for the input diagnostics lists (counts stay exact).
 pub const max_listed_inputs: usize = 1000;
@@ -144,7 +147,20 @@ pub fn canonicalEvidence(gpa: std.mem.Allocator, cat: *const catalog.Catalog, id
         if (d.standalone) |b| try appendEvidenceLocation(&buf, gpa, cat, idx, memberSource(pop.?, .standalone).?, b) else try buf.appendSlice(gpa, "null");
         try buf.append(gpa, '}');
     }
-    try buf.appendSlice(gpa, "],\"measurements\":[");
+    try buf.append(gpa, ']');
+    // Only near-duplicate findings have matches, so every other finding
+    // keeps the digest it had before the key existed.
+    if (f.matches.len > 0) {
+        try buf.print(gpa, ",\"match_count\":{d},\"matches\":[", .{f.match_count});
+        for (f.matches, 0..) |m, i| {
+            if (i > 0) try buf.append(gpa, ',');
+            try buf.print(gpa, "{{\"location\":", .{});
+            try appendEvidenceLocation(&buf, gpa, cat, idx, m.span.source, m.span.block);
+            try buf.print(gpa, ",\"side\":\"{s}\",\"words\":{d}}}", .{ sideName(m.side), m.words });
+        }
+        try buf.append(gpa, ']');
+    }
+    try buf.appendSlice(gpa, ",\"measurements\":[");
     for (f.measurements, 0..) |m, i| {
         if (i > 0) try buf.append(gpa, ',');
         try util.appendJsonString(&buf, gpa, m.name);
@@ -169,6 +185,10 @@ pub fn canonicalEvidence(gpa: std.mem.Allocator, cat: *const catalog.Catalog, id
     } else try buf.appendSlice(gpa, "null");
     try buf.append(gpa, '}');
     return buf.toOwnedSlice(gpa);
+}
+
+fn sideName(side: u1) []const u8 {
+    return if (side == 0) "a" else "b";
 }
 
 fn exceptionKey(gpa: std.mem.Allocator, rule: usize, finding_id: []const u8) ![]const u8 {
@@ -245,6 +265,12 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     try j.field("max_distinct_phrases", @as(u64, modules.max_distinct_phrases));
     try j.field("max_phrase_bytes", @as(u64, modules.max_phrase_bytes));
     try j.field("max_placeholder_bytes", @as(u64, modules.max_placeholder_bytes));
+    try j.field("max_passage_words", @as(u64, rulepack.max_passage_words));
+    try j.field("near_sketch_size", @as(u64, modules.near_sketch_size));
+    try j.field("max_bucket_texts", @as(u64, modules.max_bucket_texts));
+    try j.field("max_candidate_pairs", @as(u64, modules.max_candidate_pairs));
+    try j.field("max_compared_pairs", @as(u64, modules.max_compared_pairs));
+    try j.field("max_listed_matches", @as(u64, modules.max_listed_matches));
     try j.close('}');
 
     // Reviewed exceptions, matched by (rule, finding id). The finding stays
@@ -452,6 +478,20 @@ fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexe
         try j.close(']');
     }
     if (f.population) |pi| try emitComparison(j, cat, idx, &idx.populations.list[pi]);
+    if (f.subject_kind == .passage_pair) {
+        try j.field("match_count", f.match_count);
+        try j.field("matches_listed", @as(u64, f.matches.len));
+        try j.key("matches");
+        try j.open('[');
+        for (f.matches) |m| {
+            try j.openCompact('{');
+            try j.field("side", sideName(m.side));
+            try j.field("words", @as(u64, m.words));
+            try emitLocation(j, cat, idx, m.span);
+            try j.close('}');
+        }
+        try j.close(']');
+    }
     try j.field("occurrence_count", f.occurrence_count);
     try j.field("occurrences_listed", @as(u64, f.occurrences.len));
     try j.key("occurrences");

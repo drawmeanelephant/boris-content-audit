@@ -27,11 +27,13 @@ pub const IndexKind = enum {
     populations,
     /// Word tokens of the content mask, with a line-start table.
     words,
+    /// Inline constructs (links, code spans, inline HTML) per source.
+    inlines,
 
     fn dependencies(self: IndexKind) []const IndexKind {
         return switch (self) {
             .blocks => &.{},
-            .content_mask, .passages, .populations => &.{.blocks},
+            .content_mask, .passages, .populations, .inlines => &.{.blocks},
             .sentences, .words => &.{.content_mask},
         };
     }
@@ -46,8 +48,10 @@ pub fn moduleRequires(module: rulepack.ModuleId) []const IndexKind {
         .literal_inventory, .punctuation_inventory => &.{.content_mask},
         .companion_copies => &.{.populations},
         .section_fingerprints => &.{.blocks},
-        .phrase_frequency => &.{.words},
+        .phrase_frequency, .near_duplicate_passages => &.{.words},
         .placeholder_literals => &.{.content_mask},
+        .link_inventory => &.{.inlines},
+        .formatting_composition => &.{ .content_mask, .inlines },
     };
 }
 
@@ -86,7 +90,7 @@ fn addWithDependencies(p: *Plan, kind: IndexKind) void {
 }
 
 /// Build order: every index after its dependencies.
-pub const build_order = [_]IndexKind{ .blocks, .content_mask, .passages, .sentences, .populations, .words };
+pub const build_order = [_]IndexKind{ .blocks, .content_mask, .passages, .sentences, .populations, .words, .inlines };
 
 comptime {
     for (build_order, 0..) |kind, i| {
@@ -145,6 +149,7 @@ pub const SourceIndex = struct {
     sentences: []const Sentence = &.{},
     words: []const Word = &.{},
     words_truncated: bool = false,
+    inlines: []const inspect.Inline = &.{},
     /// Byte offset of every line start, for O(log n) line and column
     /// lookups that never rescan a long line. Built with `words`.
     line_starts: []const u32 = &.{},
@@ -175,6 +180,7 @@ pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan, decls
     @memset(sources, .{});
     var builds: std.EnumArray(IndexKind, u32) = .initFill(0);
     var pops: populations.Index = .{};
+    var scratch: []u8 = &.{};
     for (build_order) |kind| {
         if (!p.contains(kind)) continue;
         builds.getPtr(kind).* += 1;
@@ -206,6 +212,11 @@ pub fn build(gpa: std.mem.Allocator, cat: *const catalog.Catalog, p: Plan, decls
                     const w = try buildWords(gpa, src.mask, insp);
                     src.words = w.words;
                     src.words_truncated = w.truncated;
+                },
+                .inlines => if (src.inspection) |*insp| {
+                    if (scratch.len < entry.bytes.len) scratch = try gpa.alloc(u8, entry.bytes.len);
+                    src.inlines = try inspect.inlineElements(gpa, entry.bytes, insp, scratch);
+                    if (src.line_starts.len == 0) src.line_starts = try buildLineStarts(gpa, entry.bytes);
                 },
                 .populations => unreachable,
             }
@@ -444,6 +455,9 @@ fn ruleFor(module: rulepack.ModuleId) rulepack.Rule {
         .section_fingerprints => .{ .section_fingerprints = .{} },
         .phrase_frequency => .{ .phrase_frequency = .{} },
         .placeholder_literals => .{ .placeholder_literals = .{} },
+        .near_duplicate_passages => .{ .near_duplicate_passages = .{} },
+        .link_inventory => .{ .link_inventory = .{} },
+        .formatting_composition => .{ .formatting_composition = .{} },
     } };
 }
 

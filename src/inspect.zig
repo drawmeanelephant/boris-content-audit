@@ -478,9 +478,99 @@ pub fn contentMask(gpa: std.mem.Allocator, bytes: []const u8, insp: *const Inspe
             .table => maskEachLine(bytes, mask, s, e, maskTableLine),
             .paragraph => {},
         }
-        maskInline(bytes, mask, s, e);
+        try maskInline(bytes, mask, s, e, null);
     }
     return mask;
+}
+
+pub const InlineKind = enum {
+    code_span,
+    html,
+    comment,
+    autolink,
+    wiki_link,
+    link,
+    image,
+    reference_link,
+    reference_definition,
+};
+
+/// One inline construct the content mask hides or unwraps, with its whole
+/// span and, for links, the span of its target as written.
+pub const Inline = struct {
+    kind: InlineKind,
+    block: u32,
+    start: u32,
+    end: u32,
+    target_start: u32 = 0,
+    target_end: u32 = 0,
+};
+
+const InlineSink = struct {
+    gpa: std.mem.Allocator,
+    list: *std.ArrayList(Inline),
+    block: u32,
+
+    fn add(self: *InlineSink, kind: InlineKind, start: usize, end: usize, target_start: usize, target_end: usize) !void {
+        try self.list.append(self.gpa, .{ .kind = kind, .block = self.block, .start = @intCast(start), .end = @intCast(end), .target_start = @intCast(target_start), .target_end = @intCast(target_end) });
+    }
+};
+
+/// Every inline construct in the blocks whose inline content the mask
+/// reads (not code, comment, or HTML blocks), in source order, plus
+/// reference definitions (`[label]: target` lines in paragraphs). It runs
+/// the same inline scan as `contentMask`, so the two always agree.
+/// `scratch` must hold at least `bytes.len` bytes.
+pub fn inlineElements(gpa: std.mem.Allocator, bytes: []const u8, insp: *const Inspection, scratch: []u8) ![]const Inline {
+    var list: std.ArrayList(Inline) = .empty;
+    for (insp.blocks, 0..) |blk, bi| {
+        const s = blk.span.start;
+        const e = blk.span.end;
+        switch (blk.kind) {
+            .code, .comment, .html => continue,
+            else => {},
+        }
+        var sink: InlineSink = .{ .gpa = gpa, .list = &list, .block = @intCast(bi) };
+        const first = list.items.len;
+        if (blk.kind == .paragraph) try referenceDefinitions(bytes, s, e, &sink);
+        try maskInline(bytes, scratch, s, e, &sink);
+        std.mem.sort(Inline, list.items[first..], {}, struct {
+            fn less(_: void, a: Inline, b: Inline) bool {
+                return a.start < b.start;
+            }
+        }.less);
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+/// `[label]: target` lines, with up to three leading spaces.
+fn referenceDefinitions(bytes: []const u8, s: usize, e: usize, sink: *InlineSink) !void {
+    var pos = s;
+    while (pos < e) {
+        const le = lineEnd(bytes, pos, e);
+        defer pos = le + 1;
+        const line = std.mem.trimEnd(u8, bytes[pos..le], "\r");
+        const ind = indentOf(line);
+        if (ind.columns > 3 or ind.bytes >= line.len or line[ind.bytes] != '[') continue;
+        const close = std.mem.indexOfAnyPos(u8, line, ind.bytes + 1, "[]") orelse continue;
+        if (line[close] != ']' or close == ind.bytes + 1 or close + 1 >= line.len or line[close + 1] != ':') continue;
+        var t = close + 2;
+        while (t < line.len and isSpace(line[t])) t += 1;
+        var te = t;
+        while (te < line.len and !isSpace(line[te])) te += 1;
+        if (te == t) continue;
+        try sink.add(.reference_definition, pos + ind.bytes, pos + line.len, pos + t, pos + te);
+    }
+}
+
+/// `<scheme:…>` or `<local@host>` with no spaces: an autolink, not HTML.
+fn isAutolink(inner: []const u8) bool {
+    if (std.mem.indexOfAny(u8, inner, " \t") != null) return false;
+    if (std.mem.indexOfScalar(u8, inner, '@') != null) return true;
+    const colon = std.mem.indexOfScalar(u8, inner, ':') orelse return false;
+    if (colon < 2 or colon > 32) return false;
+    for (inner[0..colon]) |c| if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '.' or c == '-')) return false;
+    return true;
 }
 
 fn blank(mask: []u8, from: usize, to: usize) void {
@@ -574,7 +664,7 @@ fn indexOfBounded(bytes: []const u8, from: usize, to: usize, needle: []const u8)
 /// Inline masking in `[s, e)`. Every search either succeeds and the cursor
 /// jumps past the match, or stops at the next opener of its own kind (or a
 /// memoized failure), so the pass is linear in the block size.
-fn maskInline(bytes: []const u8, mask: []u8, s: usize, e: usize) void {
+fn maskInline(bytes: []const u8, mask: []u8, s: usize, e: usize, sink: ?*InlineSink) !void {
     var backtick_fail: [33]usize = @splat(std.math.maxInt(usize));
     var comment_fail = false;
     var i = s;
@@ -606,6 +696,7 @@ fn maskInline(bytes: []const u8, mask: []u8, s: usize, e: usize) void {
                 } else null;
                 if (close) |k| {
                     blank(mask, i, k + n);
+                    if (sink) |sk| try sk.add(.code_span, i, k + n, 0, 0);
                     i = k + n;
                 } else {
                     if (n <= 32) backtick_fail[n] = i;
@@ -617,6 +708,7 @@ fn maskInline(bytes: []const u8, mask: []u8, s: usize, e: usize) void {
                 if (!comment_fail and std.mem.startsWith(u8, bytes[i..e], "<!--")) {
                     if (indexOfBounded(bytes, i + 4, e, "-->")) |k| {
                         blank(mask, i, k + 3);
+                        if (sink) |sk| try sk.add(.comment, i, k + 3, 0, 0);
                         i = k + 3;
                         continue;
                     }
@@ -626,6 +718,9 @@ fn maskInline(bytes: []const u8, mask: []u8, s: usize, e: usize) void {
                     while (j < e and bytes[j] != '>' and bytes[j] != '<' and bytes[j] != '\n') j += 1;
                     if (j < e and bytes[j] == '>') {
                         blank(mask, i, j + 1);
+                        if (sink) |sk| {
+                            if (isAutolink(bytes[i + 1 .. j])) try sk.add(.autolink, i, j + 1, i + 1, j) else try sk.add(.html, i, j + 1, 0, 0);
+                        }
                         i = j + 1;
                         continue;
                     }
@@ -639,6 +734,7 @@ fn maskInline(bytes: []const u8, mask: []u8, s: usize, e: usize) void {
                         const pipe = std.mem.indexOfScalarPos(u8, bytes[0..j], i + 2, '|');
                         blank(mask, i, if (pipe) |p| p + 1 else i + 2);
                         blank(mask, j, j + 2);
+                        if (sink) |sk| try sk.add(.wiki_link, i, j + 2, i + 2, pipe orelse j);
                         i = j + 2;
                         continue;
                     }
@@ -650,6 +746,13 @@ fn maskInline(bytes: []const u8, mask: []u8, s: usize, e: usize) void {
                         var k = j + 2;
                         while (k < e and bytes[k] != closer and bytes[k] != '[' and bytes[k] != ']' and !std.ascii.isWhitespace(bytes[k])) k += 1;
                         if (k < e and bytes[k] == closer) {
+                            if (sink) |sk| {
+                                const image = i > s and bytes[i - 1] == '!';
+                                const kind: InlineKind = if (closer == ']') .reference_link else if (image) .image else .link;
+                                // `[text][]` names its own text.
+                                const empty_ref = closer == ']' and k == j + 2;
+                                try sk.add(kind, if (image and closer == ')') i - 1 else i, k + 1, if (empty_ref) i + 1 else j + 2, if (empty_ref) j else k);
+                            }
                             if (i > s and bytes[i - 1] == '!') mask[i - 1] = ' ';
                             mask[i] = ' ';
                             blank(mask, j, k + 1);

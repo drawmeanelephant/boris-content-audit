@@ -80,6 +80,12 @@ pub const Writer = struct {
         try self.buf.print(self.gpa, "{d}", .{n});
     }
 
+    /// A signed integer (deltas can be negative).
+    pub fn int(self: *Writer, n: i64) !void {
+        try self.pre();
+        try self.buf.print(self.gpa, "{d}", .{n});
+    }
+
     pub fn boolean(self: *Writer, b: bool) !void {
         try self.pre();
         try self.buf.appendSlice(self.gpa, if (b) "true" else "false");

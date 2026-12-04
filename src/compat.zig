@@ -822,7 +822,7 @@ test "compat: previous findings are bounded inputs with exact contract refusals"
     const findings_bytes = try readAt(io, a, golden_dir ++ "/generic", "findings.v1.json");
     try writeAt(io, a, dir, "other-root.json", try replaceOnce(a, findings_bytes, "\"content_root\": \"content\"", "\"content_root\": \"site\""));
     try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/other-root.json", .{dir})}));
-    try writeAt(io, a, dir, "rev4.json", try replaceOnce(a, findings_bytes, "\"findings_revision\": 6", "\"findings_revision\": 4"));
+    try writeAt(io, a, dir, "rev4.json", try replaceOnce(a, findings_bytes, try std.fmt.allocPrint(a, "\"findings_revision\": {d}", .{findings_v1.revision}), "\"findings_revision\": 4"));
     try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/rev4.json", .{dir})}));
 
     // The previous findings may be the ones this run replaces; an unchanged
