@@ -71,8 +71,12 @@ fn writeAt(io: std.Io, a: std.mem.Allocator, dir: []const u8, name: []const u8, 
 }
 
 fn expectGolden(io: std.Io, a: std.mem.Allocator, case: []const u8, out: []const u8) !void {
+    return expectGoldenArtifacts(io, a, case, out, &golden_artifacts);
+}
+
+fn expectGoldenArtifacts(io: std.Io, a: std.mem.Allocator, case: []const u8, out: []const u8, artifacts: []const []const u8) !void {
     const golden_case = try std.fmt.allocPrint(a, "{s}/{s}", .{ golden_dir, case });
-    for (golden_artifacts) |name| {
+    for (artifacts) |name| {
         const actual = try readAt(io, a, out, name);
         if (compat_options.update_compat) {
             try writeAt(io, a, golden_case, name, actual);
@@ -257,4 +261,162 @@ test "compat: output ownership" {
     try std.testing.expectEqual(@as(u8, 3), try run(io, a, poetry, out, &.{"--fail-on=none"}));
     try std.testing.expectEqualStrings("keep\n", try readAt(io, a, backup, "mine.txt"));
     try expectEntries(io, a, out, &.{ util.output_owner_marker, "report.json", "report.v2.json" });
+}
+
+// ---------------------------------------------------------------------------
+// Generic mode (findings.v1)
+// ---------------------------------------------------------------------------
+
+const generic_root = "fixtures/generic";
+const generic_pack = generic_root ++ "/filed-sample.rules.json";
+
+fn runGeneric(io: std.Io, a: std.mem.Allocator, root: []const u8, pack: []const u8, out: []const u8, extra: []const []const u8) !u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(a, &.{ "boris-content-audit", "--mode=generic", "--content-root=content", "--quiet" });
+    try args.append(a, try std.fmt.allocPrint(a, "--root={s}", .{root}));
+    try args.append(a, try std.fmt.allocPrint(a, "--rules={s}", .{pack}));
+    try args.append(a, try std.fmt.allocPrint(a, "--out={s}", .{out}));
+    try args.appendSlice(a, extra);
+    return main.runTool(io, a, args.items);
+}
+
+fn hashContentTree(io: std.Io, a: std.mem.Allocator, root: []const u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    var lines: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const h = try output.hashFile(io, a, dir, entry.path);
+        try lines.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ entry.path, h }));
+    }
+    util.sortStrings(a, lines.items);
+    return std.mem.join(a, "\n", lines.items);
+}
+
+test "compat: generic findings golden, byte-identical repeats, closed artifact set, read-only source" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const before = try hashContentTree(io, a, generic_root);
+    const out1 = try scratch.path(a, "generic-1");
+    const out2 = try scratch.path(a, "generic-2");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, out1, &.{}));
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, out2, &.{}));
+    try expectGoldenArtifacts(io, a, "generic", out1, &.{"findings.v1.json"});
+    const bytes = try readAt(io, a, out1, "findings.v1.json");
+    try std.testing.expectEqualStrings(bytes, try readAt(io, a, out2, "findings.v1.json"));
+    try expectEntries(io, a, out1, &.{ util.output_owner_marker, "findings.v1.json" });
+    try std.testing.expectEqualStrings(before, try hashContentTree(io, a, generic_root));
+
+    // Owned replacement on repeat into the same directory.
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, out1, &.{}));
+    try std.testing.expectEqualStrings(bytes, try readAt(io, a, out1, "findings.v1.json"));
+
+    // Semantic anchors, so a regenerated golden cannot silently lose the
+    // evidence the fixtures exist for.
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    const findings = doc.object.get("findings").?.array.items;
+    var by_rule: std.StringHashMapUnmanaged(usize) = .empty;
+    for (findings) |f| (try by_rule.getOrPutValue(a, f.object.get("rule_id").?.string, 0)).value_ptr.* += 1;
+    try std.testing.expectEqual(@as(usize, 2), by_rule.get("aphorism-generic-endings").?);
+    try std.testing.expectEqual(@as(usize, 2), by_rule.get("cross-record-verse").?);
+    try std.testing.expectEqual(@as(usize, 4), by_rule.get("containment-vocabulary").?);
+    try std.testing.expectEqual(@as(usize, 3), by_rule.get("dash-distribution").?);
+    const ending = findings[1].object;
+    try std.testing.expectEqualStrings("The system kept the ritual and misplaced the function.", ending.get("subject").?.object.get("text").?.string);
+    try std.testing.expect(ending.get("blocking_intent").?.bool);
+    const occ = ending.get("occurrences").?.array.items[0].object;
+    try std.testing.expectEqualStrings("aphorisms/aph-001.md", occ.get("path").?.string);
+    try std.testing.expectEqualStrings("aphorisms/APH-0001", occ.get("record_id").?.string);
+    const src = try readAt(io, a, generic_root ++ "/content", "aphorisms/aph-001.md");
+    const span = src[@intCast(occ.get("byte_start").?.integer)..@intCast(occ.get("byte_end").?.integer)];
+    try std.testing.expectEqualStrings("**The system kept the ritual and misplaced the function.**", span);
+    const inputs = doc.object.get("inputs").?.object;
+    try std.testing.expectEqualStrings("invalid_utf8", inputs.get("not_inspected").?.array.items[0].object.get("reason").?.string);
+    try std.testing.expectEqualStrings("unclosed_fence", inputs.get("inspection_issues").?.array.items[0].object.get("issues").?.array.items[0].string);
+}
+
+test "compat: generic mode exit classes and flag isolation" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+    const out = try scratch.path(a, "out");
+
+    // Usage (2): missing --rules, poetry-only flags in generic mode, --rules in poetry mode.
+    try std.testing.expectEqual(@as(u8, 2), main.runTool(io, a, &.{ "boris-content-audit", "--mode=generic", "--root=.", "--out=x" }));
+    for ([_][]const u8{ "--policy=p.json", "--previous-report=r.json", "--collection=lorelog", "--format=json", "--fail-on=none", "--textile", "--cooklang" }) |flag| {
+        try std.testing.expectEqual(@as(u8, 2), try runGeneric(io, a, generic_root, generic_pack, out, &.{flag}));
+    }
+    try std.testing.expectEqual(@as(u8, 2), try run(io, a, cases_dir ++ "/poetry", out, &.{"--rules=" ++ generic_pack}));
+    try std.testing.expectEqual(@as(u8, 2), try runGeneric(io, a, generic_root, "", out, &.{}));
+
+    // Contract (4): missing, malformed, or rejected rule pack.
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, try scratch.path(a, "absent.json"), out, &.{}));
+    const bad = try scratch.path(a, "bad.json");
+    try writeAt(io, a, try scratch.path(a, ""), "bad.json", "{\"format\":\"boris-content-audit-rule-pack\",\"schema_version\":1,\"pack_id\":\"p\",\"pack_version\":\"1\",\"rules\":[{\"id\":\"r\",\"module\":\"text.regex\",\"module_version\":1}]}");
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, bad, out, &.{}));
+
+    // I/O and ownership (3): output inside the content root, unowned output.
+    try std.testing.expectEqual(@as(u8, 3), try runGeneric(io, a, generic_root, generic_pack, generic_root ++ "/content/out", &.{}));
+    const unowned = try scratch.path(a, "unowned");
+    try writeAt(io, a, unowned, "keep.txt", "not ours\n");
+    try std.testing.expectEqual(@as(u8, 3), try runGeneric(io, a, generic_root, generic_pack, unowned, &.{}));
+    try std.testing.expectEqualStrings("not ours\n", try readAt(io, a, unowned, "keep.txt"));
+
+    // Both modes own each other's output trees (same marker, closed set).
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, out, &.{"--revision=rev-1"}));
+    try std.testing.expect(std.mem.indexOf(u8, try readAt(io, a, out, "findings.v1.json"), "\"revision\": \"rev-1\"") != null);
+    try std.testing.expectEqual(@as(u8, 0), try run(io, a, cases_dir ++ "/poetry", out, &.{ "--fail-on=none", "--format=json" }));
+    try expectEntries(io, a, out, &.{ util.output_owner_marker, "report.json", "report.v2.json" });
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, out, &.{}));
+    try expectEntries(io, a, out, &.{ util.output_owner_marker, "findings.v1.json" });
+}
+
+test "compat: generic pathological and truncated inputs hit explicit bounds" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const root = try scratch.path(a, "pathological");
+    const max_source = @import("frontmatter.zig").max_source_bytes;
+    const oversized = try a.alloc(u8, max_source + 1);
+    @memset(oversized, 'x');
+    var blocks: std.ArrayList(u8) = .empty;
+    for (0..@import("inspect.zig").max_blocks_per_source + 100) |_| try blocks.appendSlice(a, "a\n\n");
+    var openers: std.ArrayList(u8) = .empty;
+    for (0..120_000) |_| try openers.appendSlice(a, "`[a(<!--");
+    try writeAt(io, a, root, "content/x/oversized.md", oversized);
+    try writeAt(io, a, root, "content/x/blocks.md", blocks.items);
+    try writeAt(io, a, root, "content/x/openers.md", openers.items);
+    try writeAt(io, a, root, "content/x/truncated.md", "---\nid: x/truncated\ntitle: cut");
+    try writeAt(io, a, root, "content/x/unclosed.md", "text\n<!-- never closed\n\n```\n");
+
+    const out = try scratch.path(a, "pathological-out");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, root, generic_pack, out, &.{}));
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, out, "findings.v1.json"), .{});
+    const inputs = doc.object.get("inputs").?.object;
+    try std.testing.expectEqual(@as(i64, 5), inputs.get("audited").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), inputs.get("inspected").?.integer);
+    const skipped = inputs.get("not_inspected").?.array.items;
+    try std.testing.expectEqualStrings("x/oversized.md", skipped[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("oversized", skipped[0].object.get("reason").?.string);
+    try std.testing.expectEqualStrings("unclosed_frontmatter", skipped[1].object.get("reason").?.string);
+    const issues = inputs.get("inspection_issues").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), issues.len);
+    try std.testing.expectEqualStrings("x/blocks.md", issues[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("block_limit", issues[0].object.get("issues").?.array.items[0].string);
+    try std.testing.expectEqualStrings("x/unclosed.md", issues[1].object.get("path").?.string);
+    try std.testing.expectEqualStrings("unclosed_comment", issues[1].object.get("issues").?.array.items[0].string);
 }

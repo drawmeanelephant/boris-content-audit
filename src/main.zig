@@ -23,6 +23,10 @@ const output = @import("output.zig");
 const report_json = @import("report_json.zig");
 const report_md = @import("report_md.zig");
 const report_html = @import("report_html.zig");
+const rulepack = @import("rulepack.zig");
+const catalog = @import("catalog.zig");
+const modules = @import("modules.zig");
+const findings_v1 = @import("findings.zig");
 const build_info = @import("build_info");
 
 const ExitCode = enum(u8) {
@@ -230,6 +234,8 @@ pub fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 
         return @backingInt(ExitCode.io_error);
     }
 
+    if (options.mode == .generic) return runGeneric(io, gpa, &options, out_dir, out_abs, content_abs, root_abs);
+
     // Policy.
     var policy_opt: ?policy_mod.Policy = null;
     var policy_digest: []const u8 = "";
@@ -309,65 +315,28 @@ pub fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 
         };
     }
 
-    // Stage + emit. The output parent is pinned by a descriptor opened without
-    // following any symlink component, and every later stage/backup/final
-    // operation is a single-name operation relative to it.
     const final_path = out_abs;
-    const out_parent_path = std.fs.path.dirname(out_abs) orelse "/";
-    const final_name = std.fs.path.basename(out_abs);
-    const stage_name = std.fmt.allocPrint(gpa, "{s}{s}", .{ final_name, util.stage_suffix }) catch {
-        diag("boris-content-audit: out of memory building stage path\n", .{});
-        return @backingInt(ExitCode.io_error);
-    };
-    const backup_name = std.fmt.allocPrint(gpa, "{s}{s}", .{ final_name, util.backup_suffix }) catch {
-        diag("boris-content-audit: out of memory building backup path\n", .{});
-        return @backingInt(ExitCode.io_error);
-    };
-    std.Io.Dir.cwd().createDirPath(io, out_parent_path) catch |err| {
-        diag("boris-content-audit: cannot create output parent: {s}\n", .{@errorName(err)});
-        return @backingInt(ExitCode.io_error);
-    };
-    var out_parent = util.openDirNoFollow(io, std.Io.Dir.cwd(), out_parent_path, .{}) catch |err| {
-        diag("boris-content-audit: refused: cannot open output parent without following symlinks: {s}\n", .{@errorName(err)});
-        return @backingInt(ExitCode.io_error);
-    };
-    defer out_parent.close(io);
-
-    output.prepareOwnedStage(io, out_parent, final_name, stage_name) catch |err| {
-        diag("boris-content-audit: output ownership refusal: {s}\n", .{@errorName(err)});
-        return @backingInt(ExitCode.io_error);
-    };
-    var stage_dir = out_parent.openDir(io, stage_name, .{ .follow_symlinks = false }) catch |err| {
-        diag("boris-content-audit: cannot open stage dir: {s}\n", .{@errorName(err)});
-        output.cleanupPath(io, out_parent, stage_name);
-        return @backingInt(ExitCode.io_error);
-    };
-    defer stage_dir.close(io);
-
-    // Ownership marker first (exact content validated on later runs).
-    output.writeBytes(io, stage_dir, util.output_owner_marker, util.output_owner_marker_content) catch |err| {
-        diag("boris-content-audit: marker write failed: {s}\n", .{@errorName(err)});
-        output.cleanupPath(io, out_parent, stage_name);
-        return @backingInt(ExitCode.io_error);
-    };
+    var stage = Stage.open(io, gpa, out_abs) orelse return @backingInt(ExitCode.io_error);
+    defer stage.close(io);
+    const stage_dir = stage.dir;
 
     // Reproduction command.
     const repro = buildRepro(gpa, &options) catch |err| {
         diag("boris-content-audit: repro build failed: {s}\n", .{@errorName(err)});
-        output.cleanupPath(io, out_parent, stage_name);
+        stage.discard(io);
         return @backingInt(ExitCode.io_error);
     };
 
     if (options.format.includeJson()) {
         const json = report_json.emit(gpa, &audit, &.{ .collections = options.collections }) catch |err| {
             diag("boris-content-audit: json emit failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(json);
         output.writeBytes(io, stage_dir, "report.json", json) catch |err| {
             diag("boris-content-audit: report.json write failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
 
@@ -375,59 +344,49 @@ pub fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 
         // byte-stable v1 compatibility contract for existing consumers.
         const json_v2 = report_json.emit(gpa, &audit, &.{ .collections = options.collections, .schema = .v2 }) catch |err| {
             diag("boris-content-audit: json v2 emit failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(json_v2);
         output.writeBytes(io, stage_dir, "report.v2.json", json_v2) catch |err| {
             diag("boris-content-audit: report.v2.json write failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
     }
     if (options.format.includeMarkdown()) {
         const md = report_md.emit(gpa, &audit, &.{ .collections = options.collections, .reproduction = repro }) catch |err| {
             diag("boris-content-audit: md emit failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(md);
         output.writeBytes(io, stage_dir, "REPORT.md", md) catch |err| {
             diag("boris-content-audit: REPORT.md write failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
     }
     if (options.format.includeHtml()) {
         stage_dir.createDirPath(io, "site") catch |err| {
             diag("boris-content-audit: site dir create failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
         var site_dir = stage_dir.openDir(io, "site", .{}) catch |err| {
             diag("boris-content-audit: site dir open failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
         defer site_dir.close(io);
         report_html.emitAll(gpa, &audit, &.{ .collections = options.collections }, site_dir, io) catch |err| {
             diag("boris-content-audit: html emit failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, out_parent, stage_name);
+            stage.discard(io);
             return @backingInt(ExitCode.io_error);
         };
     }
 
-    output.publishOwnedStage(io, out_parent, final_name, stage_name, backup_name) catch |err| {
-        if (err == error.BackupRestoreFailed) {
-            diag("boris-content-audit: publish failed: {s} — the previous report was not restored; it remains recoverable at {s}{s} (do not delete it by hand)\n", .{ @errorName(err), out_dir, util.backup_suffix });
-        } else if (err == error.RefuseUnownedBackup) {
-            diag("boris-content-audit: publish refused: the backup path {s}{s} is not a boris-content-audit backup (no valid ownership marker); it was left untouched\n", .{ out_dir, util.backup_suffix });
-        } else {
-            diag("boris-content-audit: publish failed: {s}\n", .{@errorName(err)});
-        }
-        output.cleanupPath(io, out_parent, stage_name);
-        return @backingInt(ExitCode.io_error);
-    };
+    if (!stage.publish(io, out_dir)) return @backingInt(ExitCode.io_error);
 
     // Findings.
     const findings = countFindings(&audit, options.collections);
@@ -457,6 +416,176 @@ pub fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 
         }
     }
     return @backingInt(exit_code);
+}
+
+/// A staged output tree. The output parent is pinned by a descriptor opened
+/// without following any symlink component, and every later stage/backup/final
+/// operation is a single-name operation relative to it.
+const Stage = struct {
+    parent: std.Io.Dir,
+    dir: std.Io.Dir,
+    final_name: []const u8,
+    stage_name: []const u8,
+    backup_name: []const u8,
+
+    /// Validate ownership, create the stage, and write the ownership marker
+    /// first (its exact content is validated on later runs). Null after a
+    /// reported failure (exit 3).
+    fn open(io: std.Io, gpa: std.mem.Allocator, out_abs: []const u8) ?Stage {
+        const out_parent_path = std.fs.path.dirname(out_abs) orelse "/";
+        const final_name = std.fs.path.basename(out_abs);
+        const stage_name = std.fmt.allocPrint(gpa, "{s}{s}", .{ final_name, util.stage_suffix }) catch {
+            diag("boris-content-audit: out of memory building stage path\n", .{});
+            return null;
+        };
+        const backup_name = std.fmt.allocPrint(gpa, "{s}{s}", .{ final_name, util.backup_suffix }) catch {
+            diag("boris-content-audit: out of memory building backup path\n", .{});
+            return null;
+        };
+        std.Io.Dir.cwd().createDirPath(io, out_parent_path) catch |err| {
+            diag("boris-content-audit: cannot create output parent: {s}\n", .{@errorName(err)});
+            return null;
+        };
+        var parent = util.openDirNoFollow(io, std.Io.Dir.cwd(), out_parent_path, .{}) catch |err| {
+            diag("boris-content-audit: refused: cannot open output parent without following symlinks: {s}\n", .{@errorName(err)});
+            return null;
+        };
+        output.prepareOwnedStage(io, parent, final_name, stage_name) catch |err| {
+            diag("boris-content-audit: output ownership refusal: {s}\n", .{@errorName(err)});
+            parent.close(io);
+            return null;
+        };
+        var dir = parent.openDir(io, stage_name, .{ .follow_symlinks = false }) catch |err| {
+            diag("boris-content-audit: cannot open stage dir: {s}\n", .{@errorName(err)});
+            output.cleanupPath(io, parent, stage_name);
+            parent.close(io);
+            return null;
+        };
+        output.writeBytes(io, dir, util.output_owner_marker, util.output_owner_marker_content) catch |err| {
+            diag("boris-content-audit: marker write failed: {s}\n", .{@errorName(err)});
+            output.cleanupPath(io, parent, stage_name);
+            dir.close(io);
+            parent.close(io);
+            return null;
+        };
+        return .{ .parent = parent, .dir = dir, .final_name = final_name, .stage_name = stage_name, .backup_name = backup_name };
+    }
+
+    /// Remove the stage after a failed emit.
+    fn discard(self: *const Stage, io: std.Io) void {
+        output.cleanupPath(io, self.parent, self.stage_name);
+    }
+
+    /// Atomically replace the output with the stage. False after a reported
+    /// failure (exit 3).
+    fn publish(self: *const Stage, io: std.Io, out_dir: []const u8) bool {
+        output.publishOwnedStage(io, self.parent, self.final_name, self.stage_name, self.backup_name) catch |err| {
+            if (err == error.BackupRestoreFailed) {
+                diag("boris-content-audit: publish failed: {s} — the previous report was not restored; it remains recoverable at {s}{s} (do not delete it by hand)\n", .{ @errorName(err), out_dir, util.backup_suffix });
+            } else if (err == error.RefuseUnownedBackup) {
+                diag("boris-content-audit: publish refused: the backup path {s}{s} is not a boris-content-audit backup (no valid ownership marker); it was left untouched\n", .{ out_dir, util.backup_suffix });
+            } else {
+                diag("boris-content-audit: publish failed: {s}\n", .{@errorName(err)});
+            }
+            self.discard(io);
+            return false;
+        };
+        return true;
+    }
+
+    fn close(self: *Stage, io: std.Io) void {
+        self.dir.close(io);
+        self.parent.close(io);
+    }
+};
+
+/// Generic mode: load and validate the rule pack (exit 4 on rejection), read
+/// the corpus through the source catalog, run the selected native modules
+/// over shared indexes, and publish `findings.v1.json` through the same
+/// owned-stage machinery as poetry reports. Blocking intent never changes
+/// the exit status; consumers enforce it.
+fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, out_dir: []const u8, out_abs: []const u8, content_abs: []const u8, root_abs: []const u8) u8 {
+    const rules_path = options.rules_path.?;
+    const bytes = output.readAuxInputAlloc(io, std.Io.Dir.cwd(), rules_path, gpa, rulepack.max_pack_bytes) catch |err| {
+        diag("boris-content-audit: could not read rule pack '{s}': {s}\n", .{ rules_path, @errorName(err) });
+        return @backingInt(if (err == error.OutOfMemory) ExitCode.io_error else ExitCode.contract);
+    };
+    var pack_diag: rulepack.Diagnostic = .{};
+    const pack = rulepack.parse(gpa, bytes, &pack_diag) catch |err| switch (err) {
+        error.OutOfMemory => {
+            diag("boris-content-audit: out of memory parsing rule pack\n", .{});
+            return @backingInt(ExitCode.io_error);
+        },
+        error.InvalidRulePack => {
+            diag("boris-content-audit: malformed rule pack '{s}': {s}\n", .{ rules_path, pack_diag.render(gpa) catch pack_diag.path });
+            return @backingInt(ExitCode.contract);
+        },
+    };
+
+    var root_dir = util.openDirNoFollow(io, std.Io.Dir.cwd(), root_abs, .{}) catch {
+        diag("boris-content-audit: cannot open --root '{s}'\n", .{options.root_dir});
+        return @backingInt(ExitCode.io_error);
+    };
+    defer root_dir.close(io);
+    const cat = catalog.load(io, gpa, root_dir, .{
+        .content_root = options.content_root,
+        .content_root_abs = content_abs,
+        .out_abs = out_abs,
+    }) catch |err| {
+        diag("boris-content-audit: audit failed: {s}\n", .{@errorName(err)});
+        return @backingInt(ExitCode.io_error);
+    };
+    const result = modules.run(gpa, &cat, &pack) catch |err| {
+        diag("boris-content-audit: audit failed: {s}\n", .{@errorName(err)});
+        return @backingInt(ExitCode.io_error);
+    };
+    const findings_json = emit: {
+        const invocation = buildGenericRepro(gpa, options) catch break :emit null;
+        break :emit findings_v1.emit(gpa, &cat, &pack, &result, .{
+            .content_root = options.content_root,
+            .source_revision = options.source_revision,
+            .invocation = invocation,
+        }) catch null;
+    } orelse {
+        diag("boris-content-audit: out of memory building {s}\n", .{findings_v1.file_name});
+        return @backingInt(ExitCode.io_error);
+    };
+
+    var stage = Stage.open(io, gpa, out_abs) orelse return @backingInt(ExitCode.io_error);
+    defer stage.close(io);
+    output.writeBytes(io, stage.dir, findings_v1.file_name, findings_json) catch |err| {
+        diag("boris-content-audit: {s} write failed: {s}\n", .{ findings_v1.file_name, @errorName(err) });
+        stage.discard(io);
+        return @backingInt(ExitCode.io_error);
+    };
+    if (!stage.publish(io, out_dir)) return @backingInt(ExitCode.io_error);
+
+    if (!options.quiet) {
+        var inspected: usize = 0;
+        for (cat.entries) |e| inspected += @intFromBool(e.status == .inspectable);
+        var total: usize = 0;
+        var blocking: usize = 0;
+        for (pack.rules, result.rules) |rule, r| {
+            total += r.findings.len;
+            if (rule.blocking) blocking += r.findings.len;
+        }
+        diag("boris-content-audit: wrote {s}/{s} · {d} of {d} sources inspected, {d} rules, {d} findings ({d} with blocking intent), exit 0\n", .{ out_abs, findings_v1.file_name, inspected, cat.entries.len, pack.rules.len, total, blocking });
+    }
+    return @backingInt(ExitCode.success);
+}
+
+/// Host-independent reproduction command for findings.v1.json, built with
+/// the same placeholder and quoting rules as the poetry REPORT.md command.
+fn buildGenericRepro(gpa: std.mem.Allocator, options: *const cli.Options) ![]u8 {
+    var repro: std.ArrayList(u8) = .empty;
+    try repro.appendSlice(gpa, "boris-content-audit --mode=generic --root=<project-root> --content-root=");
+    try appendShellQuotedDisplayValue(&repro, gpa, options.content_root);
+    try repro.appendSlice(gpa, " --rules=<rule-pack> --out=<output-dir>");
+    if (options.source_revision) |r| {
+        try repro.appendSlice(gpa, " --revision=");
+        try appendShellQuotedDisplayValue(&repro, gpa, r);
+    }
+    return repro.toOwnedSlice(gpa);
 }
 
 /// The "wrote ..." summary lists only the report artifacts the selected
@@ -595,6 +724,9 @@ test {
     _ = @import("rulepack.zig");
     _ = @import("inspect.zig");
     _ = @import("catalog.zig");
+    _ = @import("indexes.zig");
+    _ = @import("modules.zig");
+    _ = @import("findings.zig");
 }
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]u8 {
