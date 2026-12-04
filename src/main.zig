@@ -3220,6 +3220,13 @@ test "usage errors exit 2" {
     const a = arena.allocator();
     const c = runTool(io, a, &.{ "boris-content-audit", "--mode=poetry", "--root=.", "--content-root=content" });
     try std.testing.expectEqual(@as(u8, 2), c); // missing --out
+    try std.testing.expectEqual(@as(u8, 2), runTool(io, a, &.{ "boris-content-audit", "--bogus", "--help" }));
+    try std.testing.expect((try cli.parseOptions(a, &.{ "boris-content-audit", "--help", "--bogus" })).help);
+}
+
+test "help example output path has no symlinked ancestor on macOS" {
+    try std.testing.expect(std.mem.indexOf(u8, cli.help_text, "--out=./poetry-audit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cli.help_text, "--out=/tmp") == null);
 }
 
 fn scanExceptions(io: std.Io, a: std.mem.Allocator, out_dir: []const u8, kind: []const u8) !usize {
