@@ -59,6 +59,8 @@ pub const ModuleId = enum {
     phrase_frequency,
     placeholder_literals,
     near_duplicate_passages,
+    link_inventory,
+    formatting_composition,
 
     pub fn name(self: ModuleId) []const u8 {
         return switch (self) {
@@ -71,12 +73,14 @@ pub const ModuleId = enum {
             .phrase_frequency => "text.phrase-frequency",
             .placeholder_literals => "text.placeholder-literals",
             .near_duplicate_passages => "text.near-duplicate-passages",
+            .link_inventory => "text.link-inventory",
+            .formatting_composition => "structure.formatting-composition",
         };
     }
 
     pub fn version(self: ModuleId) u32 {
         return switch (self) {
-            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints, .phrase_frequency, .placeholder_literals, .near_duplicate_passages => 1,
+            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints, .phrase_frequency, .placeholder_literals, .near_duplicate_passages, .link_inventory, .formatting_composition => 1,
         };
     }
 
@@ -221,6 +225,60 @@ pub const NearDuplicatePassages = struct {
     case_sensitive: bool = false,
 };
 
+/// Link kinds the link inventory can select, in canonical order.
+pub const LinkKind = enum {
+    link,
+    image,
+    autolink,
+    wiki_link,
+    reference_link,
+    reference_definition,
+
+    pub fn parse(s: []const u8) ?LinkKind {
+        return std.meta.stringToEnum(LinkKind, s);
+    }
+};
+
+pub const LinkKinds = std.EnumSet(LinkKind);
+
+pub const LinkInventory = struct {
+    kinds: LinkKinds = .full,
+    min_occurrences: u32 = 1,
+};
+
+/// Formatting features, in canonical (and output) order.
+pub const Feature = enum {
+    @"block.paragraph",
+    @"block.heading",
+    @"block.blockquote",
+    @"block.list_item",
+    @"block.table",
+    @"block.code",
+    @"block.html",
+    @"block.comment",
+    @"inline.emphasis",
+    @"inline.strong",
+    @"inline.strikethrough",
+    @"inline.code_span",
+    @"inline.link",
+    @"inline.image",
+    @"inline.autolink",
+    @"inline.wiki_link",
+    @"inline.reference_link",
+    @"inline.html",
+    @"inline.hard_break",
+
+    pub fn parse(s: []const u8) ?Feature {
+        return std.meta.stringToEnum(Feature, s);
+    }
+};
+
+pub const Features = std.EnumSet(Feature);
+
+pub const FormattingComposition = struct {
+    features: Features = .full,
+};
+
 pub const Params = union(ModuleId) {
     exact_duplicate_passages: ExactDuplicatePassages,
     repeated_sentences: RepeatedSentences,
@@ -231,6 +289,8 @@ pub const Params = union(ModuleId) {
     phrase_frequency: PhraseFrequency,
     placeholder_literals: PlaceholderLiterals,
     near_duplicate_passages: NearDuplicatePassages,
+    link_inventory: LinkInventory,
+    formatting_composition: FormattingComposition,
 };
 
 /// One configured standalone-to-host mapping: explicit companion evidence.
@@ -739,6 +799,17 @@ fn parseParams(ctx: *Ctx, module: ModuleId, v: ?std.json.Value, path: []const u8
                 .case_sensitive = try o.optBool("case_sensitive", false),
             } };
         },
+        .link_inventory => {
+            try o.closed(&.{ "kinds", "min_occurrences" });
+            return .{ .link_inventory = .{
+                .kinds = try enumSetField(LinkKind, o, "kinds", "link, image, autolink, wiki_link, reference_link, reference_definition"),
+                .min_occurrences = try o.optIntIn("min_occurrences", 1, 1, 1_000_000),
+            } };
+        },
+        .formatting_composition => {
+            try o.closed(&.{"features"});
+            return .{ .formatting_composition = .{ .features = try enumSetField(Feature, o, "features", "a feature name listed in docs/rule-pack-v1.md") } };
+        },
         .placeholder_literals => {
             try o.closed(&.{ "classes", "literals", "min_records" });
             var classes: PlaceholderClasses = .full;
@@ -772,6 +843,35 @@ fn parseParams(ctx: *Ctx, module: ModuleId, v: ?std.json.Value, path: []const u8
             } };
         },
     }
+}
+
+/// An optional list of unique enum names; absent means every name, and an
+/// empty list is rejected.
+fn enumSetField(comptime E: type, o: Obj, key: []const u8, comptime expected: []const u8) Error!std.EnumSet(E) {
+    const v = o.get(key) orelse return .full;
+    const items = try o.array(key, v, 1, std.meta.tags(E).len);
+    const path = try o.ctx.child(o.path, key);
+    var set: std.EnumSet(E) = .empty;
+    for (items, 0..) |item, i| {
+        const ipath = try o.ctx.index(path, i);
+        if (item != .string) return o.ctx.fail(ipath, .wrong_type, "expected string, found {s}", .{typeName(item)});
+        const e = E.parse(item.string) orelse return o.ctx.fail(ipath, .invalid_value, "expected " ++ expected, .{});
+        if (set.contains(e)) return o.ctx.fail(path, .duplicate_entry, "entry \"{s}\" appears more than once", .{item.string});
+        set.insert(e);
+    }
+    return set;
+}
+
+fn appendEnumSet(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, comptime E: type, set: std.EnumSet(E)) !void {
+    try buf.append(gpa, '[');
+    var first = true;
+    for (std.meta.tags(E)) |e| {
+        if (!set.contains(e)) continue;
+        if (!first) try buf.append(gpa, ',');
+        first = false;
+        try util.appendJsonString(buf, gpa, @tagName(e));
+    }
+    try buf.append(gpa, ']');
 }
 
 fn validRecordId(s: []const u8) bool {
@@ -1156,6 +1256,16 @@ fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params,
         .section_fingerprints => |p| try buf.print(gpa, "{{\"max_level\":{d},\"min_level\":{d},\"min_records\":{d},\"titles\":{}}}", .{ p.max_level, p.min_level, p.min_records, p.titles }),
         .phrase_frequency => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"min_occurrences\":{d},\"min_records\":{d},\"n\":{d}}}", .{ p.case_sensitive, p.min_occurrences, p.min_records, p.n }),
         .near_duplicate_passages => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"min_similarity\":{d},\"min_words\":{d},\"shingle_words\":{d}}}", .{ p.case_sensitive, p.min_similarity, p.min_words, p.shingle_words }),
+        .link_inventory => |p| {
+            try buf.appendSlice(gpa, "{\"kinds\":");
+            try appendEnumSet(buf, gpa, LinkKind, p.kinds);
+            try buf.print(gpa, ",\"min_occurrences\":{d}}}", .{p.min_occurrences});
+        },
+        .formatting_composition => |p| {
+            try buf.appendSlice(gpa, "{\"features\":");
+            try appendEnumSet(buf, gpa, Feature, p.features);
+            try buf.append(gpa, '}');
+        },
         .placeholder_literals => |p| {
             try buf.appendSlice(gpa, "{\"classes\":[");
             var first = true;
@@ -1740,6 +1850,22 @@ test "phrase and placeholder params canonicalize and are range checked" {
     try expectRejected(try packWith(a,
         \\{"id":"n","module":"text.near-duplicate-passages","module_version":1,"params":{"min_similarity":0}}
     ), "$.rules[0].params.min_similarity", .out_of_range);
+    const links = try parse(a, try packWith(a,
+        \\{"id":"l","module":"text.link-inventory","module_version":1,"params":{"kinds":["image","link"]}},
+        \\{"id":"f","module":"structure.formatting-composition","module_version":1,"params":{"features":["inline.link","block.table"]}}
+    ), &diag);
+    try std.testing.expect(std.mem.indexOf(u8, links.canonical,
+        \\"params":{"kinds":["link","image"],"min_occurrences":1}
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, links.canonical,
+        \\"params":{"features":["block.table","inline.link"]}
+    ) != null);
+    try expectRejected(try packWith(a,
+        \\{"id":"l","module":"text.link-inventory","module_version":1,"params":{"kinds":[]}}
+    ), "$.rules[0].params.kinds", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"f","module":"structure.formatting-composition","module_version":1,"params":{"features":["inline.bold"]}}
+    ), "$.rules[0].params.features[0]", .invalid_value);
     try expectRejected(try packWith(a,
         \\{"id":"p","module":"text.phrase-frequency","module_version":1,"params":{"n":9}}
     ), "$.rules[0].params.n", .out_of_range);

@@ -76,6 +76,11 @@ pub const PrevOccurrence = struct {
     block: []const u8,
 };
 
+pub const PrevMeasurement = struct { name: []const u8, value: i64 };
+
+/// One previous distribution row: the composition of one collection.
+pub const PrevRow = struct { collection: []const u8, occurrences: i64, records: i64, inspected_bytes: i64 };
+
 pub const PrevFinding = struct {
     finding_id: []const u8,
     /// Index into `Previous.rules`.
@@ -84,6 +89,9 @@ pub const PrevFinding = struct {
     text: []const u8,
     evidence: []const u8,
     occurrences: []const PrevOccurrence,
+    /// In document order.
+    measurements: []const PrevMeasurement = &.{},
+    distribution: []const PrevRow = &.{},
 };
 
 pub const Previous = struct {
@@ -195,6 +203,27 @@ fn validDigest(s: []const u8) bool {
     return true;
 }
 
+fn parseMeasurements(r: *const Reader, o: std.json.ObjectMap, path: []const u8) Error![]const PrevMeasurement {
+    if (o.get("measurements") == null) return &.{};
+    const m = try r.objectAt(o, path, "measurements");
+    const mpath = try r.at(path, "measurements");
+    const out = try r.gpa.alloc(PrevMeasurement, m.count());
+    for (m.keys(), out) |name, *pm| pm.* = .{ .name = name, .value = try r.integer(m, mpath, name) };
+    return out;
+}
+
+fn parseDistribution(r: *const Reader, o: std.json.ObjectMap, path: []const u8) Error![]const PrevRow {
+    if (o.get("distribution") == null) return &.{};
+    const items = try r.array(o, path, "distribution");
+    const out = try r.gpa.alloc(PrevRow, items.len);
+    for (items, out, 0..) |item, *row, i| {
+        const p = try std.fmt.allocPrint(r.gpa, "{s}.distribution[{d}]", .{ path, i });
+        const ro = try r.object(item, p);
+        row.* = .{ .collection = try r.string(ro, p, "collection"), .occurrences = try r.integer(ro, p, "occurrences"), .records = try r.integer(ro, p, "records"), .inspected_bytes = try r.integer(ro, p, "inspected_bytes") };
+    }
+    return out;
+}
+
 fn parseOccurrences(r: *const Reader, o: std.json.ObjectMap, path: []const u8) Error![]const PrevOccurrence {
     const items = try r.array(o, path, "occurrences");
     const out = try r.gpa.alloc(PrevOccurrence, items.len);
@@ -272,6 +301,8 @@ pub fn parsePrevious(gpa: std.mem.Allocator, bytes: []const u8, expect: Expect, 
             .text = try r.string(subject, subject_path, "text"),
             .evidence = try r.digest(o, path, "evidence_digest"),
             .occurrences = try parseOccurrences(&r, o, path),
+            .measurements = try parseMeasurements(&r, o, path),
+            .distribution = try parseDistribution(&r, o, path),
         };
         if (!util.eql(f.finding_id, try findings.findingIdOf(gpa, instance, f.kind, f.text)))
             return r.fail(try r.at(path, "finding_id"), .invalid_value, "is not the digest of its rule instance and subject", .{});
@@ -318,6 +349,10 @@ pub const Entry = struct {
     prev_finding_id: ?[]const u8 = null,
     evidence: ?[]const u8 = null,
     prev_evidence: ?[]const u8 = null,
+    /// `evidence_changed` entries: the current finding and the previous
+    /// one, whose measured composition the entry compares.
+    current: ?*const modules.Finding = null,
+    previous: ?*const PrevFinding = null,
 };
 
 pub const Comparison = struct {
@@ -385,7 +420,7 @@ pub fn compare(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *cons
     const matched = try gpa.alloc(bool, prev.findings.len);
     @memset(matched, false);
     for (pack.rules, result.rules, ids, 0..) |rule, r, rule_ids, ri| {
-        for (r.findings, rule_ids) |f, ident| {
+        for (r.findings, rule_ids) |*f, ident| {
             var e: Entry = .{ .class = .rule_added, .rule = ri, .prev_rule = null, .kind = @tagName(f.subject_kind), .text = f.subject, .finding_id = ident.id, .evidence = ident.evidence };
             if (pred[ri]) |p| {
                 e.prev_rule = p;
@@ -396,6 +431,10 @@ pub fn compare(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *cons
                     e.prev_finding_id = prev.findings[pi].finding_id;
                     e.prev_evidence = prev.findings[pi].evidence;
                     e.class = if (util.eql(ident.evidence, prev.findings[pi].evidence)) .unchanged else .evidence_changed;
+                    if (e.class == .evidence_changed) {
+                        e.current = f;
+                        e.previous = &prev.findings[pi];
+                    }
                 } else e.class = if (prev.rules[p].truncated) .beyond_finding_cap else .introduced;
             } else if (prev_by_id.get(rule.id)) |p| {
                 e.prev_rule = p;
@@ -560,12 +599,92 @@ pub fn emit(gpa: std.mem.Allocator, pack: *const rulepack.Pack, result: *const m
         try j.field("evidence_digest", e.evidence);
         try j.field("previous_evidence_digest", e.prev_evidence);
         try j.field("continuity", if (e.continuity) |ci| pack.continuity[ci].id else null);
+        try j.key("composition");
+        if (e.current) |cur_f| try emitComposition(&j, cur_f, e.previous.?) else try j.optStr(null);
         try j.close('}');
     }
     try j.close(']');
     try j.close('}');
     try j.buf.append(gpa, '\n');
     return j.buf.toOwnedSlice(gpa);
+}
+
+fn prevMeasurement(list: []const PrevMeasurement, name: []const u8) ?i64 {
+    for (list) |m| if (util.eql(m.name, name)) return m.value;
+    return null;
+}
+
+fn prevRow(rows: []const PrevRow, collection: []const u8) ?PrevRow {
+    for (rows) |row| if (util.eql(row.collection, collection)) return row;
+    return null;
+}
+
+fn emitValue(j: *Json, name: []const u8, v: ?i64) !void {
+    try j.key(name);
+    if (v) |n| try j.int(n) else try j.optStr(null);
+}
+
+fn emitDelta(j: *Json, previous: ?i64, current: ?i64) !void {
+    try emitValue(j, "previous", previous);
+    try emitValue(j, "current", current);
+    try emitValue(j, "delta", (current orelse 0) - (previous orelse 0));
+}
+
+/// How the measured composition of a finding moved between the two runs:
+/// every measurement and every distribution row whose value differs, with
+/// the previous value, the current value, and the difference. Names and
+/// collections present on one side only have `null` on the other.
+fn emitComposition(j: *Json, cur: *const modules.Finding, prev: *const PrevFinding) !void {
+    try j.openCompact('{');
+    try j.key("measurements");
+    try j.open('[');
+    for (cur.measurements) |m| {
+        const before = prevMeasurement(prev.measurements, m.name);
+        const now: i64 = @intCast(m.value);
+        if (before != null and before.? == now) continue;
+        try j.openCompact('{');
+        try j.field("name", m.name);
+        try emitDelta(j, before, now);
+        try j.close('}');
+    }
+    for (prev.measurements) |pm| {
+        const present = for (cur.measurements) |m| {
+            if (util.eql(m.name, pm.name)) break true;
+        } else false;
+        if (present) continue;
+        try j.openCompact('{');
+        try j.field("name", pm.name);
+        try emitDelta(j, pm.value, null);
+        try j.close('}');
+    }
+    try j.close(']');
+    try j.key("distribution");
+    try j.open('[');
+    for (cur.by_collection) |row| {
+        const before = prevRow(prev.distribution, row.collection);
+        if (before) |b| if (b.occurrences == row.occurrences and b.records == row.records and b.inspected_bytes == row.inspected_bytes) continue;
+        try emitRow(j, row.collection, before, row);
+    }
+    for (prev.distribution) |b| {
+        const present = for (cur.by_collection) |row| {
+            if (util.eql(row.collection, b.collection)) break true;
+        } else false;
+        if (!present) try emitRow(j, b.collection, b, null);
+    }
+    try j.close(']');
+    try j.close('}');
+}
+
+fn emitRow(j: *Json, collection: []const u8, before: ?PrevRow, now: ?modules.CollectionStats) !void {
+    try j.openCompact('{');
+    try j.field("collection", collection);
+    inline for (.{ "occurrences", "records", "inspected_bytes" }) |name| {
+        try j.key(name);
+        try j.openCompact('{');
+        try emitDelta(j, if (before) |b| @field(b, name) else null, if (now) |n| @as(i64, @intCast(@field(n, name))) else null);
+        try j.close('}');
+    }
+    try j.close('}');
 }
 
 test "previous findings contract is checked before comparison" {
@@ -617,4 +736,34 @@ test "an absence on a side that hit the finding cap is not evidence" {
     const plain = try compare(a, &pack, &uncapped, ids, &prev);
     try std.testing.expectEqual(Class.introduced, plain.entries[0].class);
     try std.testing.expectEqual(Class.no_longer_observed, plain.entries[1].class);
+}
+
+test "composition lists only measurements and collections that moved" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cur: modules.Finding = .{
+        .subject_kind = .character,
+        .subject = "\u{2014}",
+        .occurrence_count = 7,
+        .record_count = 3,
+        .measurements = &.{ .{ .name = "occurrences", .value = 7 }, .{ .name = "records", .value = 3 } },
+        .by_collection = &.{ .{ .collection = "haikus", .occurrences = 2, .records = 1, .inspected_bytes = 40 }, .{ .collection = "lorelog", .occurrences = 5, .records = 2, .inspected_bytes = 90 } },
+        .occurrences = &.{},
+    };
+    const prev: PrevFinding = .{
+        .finding_id = "",
+        .rule = 0,
+        .kind = "character",
+        .text = "\u{2014}",
+        .evidence = "",
+        .occurrences = &.{},
+        .measurements = &.{ .{ .name = "occurrences", .value = 9 }, .{ .name = "records", .value = 3 }, .{ .name = "retired", .value = 1 } },
+        .distribution = &.{ .{ .collection = "haikus", .occurrences = 2, .records = 1, .inspected_bytes = 40 }, .{ .collection = "lorelog", .occurrences = 6, .records = 2, .inspected_bytes = 95 }, .{ .collection = "posts", .occurrences = 1, .records = 1, .inspected_bytes = 10 } },
+    };
+    var j: Json = .{ .gpa = a };
+    try emitComposition(&j, &cur, &prev);
+    try std.testing.expectEqualStrings(
+        \\{"measurements": [{"name": "occurrences", "previous": 9, "current": 7, "delta": -2}, {"name": "retired", "previous": 1, "current": null, "delta": -1}], "distribution": [{"collection": "lorelog", "occurrences": {"previous": 6, "current": 5, "delta": -1}, "records": {"previous": 2, "current": 2, "delta": 0}, "inspected_bytes": {"previous": 95, "current": 90, "delta": -5}}, {"collection": "posts", "occurrences": {"previous": 1, "current": null, "delta": -1}, "records": {"previous": 1, "current": null, "delta": -1}, "inspected_bytes": {"previous": 10, "current": null, "delta": -10}}]}
+    , j.buf.items);
 }

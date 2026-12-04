@@ -96,6 +96,19 @@ Only body blocks are inspected. Frontmatter is never an audit target in v1.
 | --- | --- | --- |
 | `literals` | required | 1–256 unique strings, each 1–128 bytes, no control characters, no leading or trailing space. With `case_sensitive: false`, two literals that differ only in ASCII case are duplicates. |
 | `case_sensitive` | `false` | boolean (ASCII case folding only) |
+
+### `text.link-inventory` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `kinds` | all six | 1–6 unique names from `link`, `image`, `autolink`, `wiki_link`, `reference_link`, `reference_definition` |
+| `min_occurrences` | `1` | 1–1000000 |
+
+### `structure.formatting-composition` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `features` | all | 1 or more unique names from `block.paragraph`, `block.heading`, `block.blockquote`, `block.list_item`, `block.table`, `block.code`, `block.html`, `block.comment`, `inline.emphasis`, `inline.strong`, `inline.strikethrough`, `inline.code_span`, `inline.link`, `inline.image`, `inline.autolink`, `inline.wiki_link`, `inline.reference_link`, `inline.html`, `inline.hard_break` |
 | `whole_word` | `true` | boolean |
 | `min_occurrences` | `1` | 1–1000000 |
 

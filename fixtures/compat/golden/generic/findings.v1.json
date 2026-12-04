@@ -410,7 +410,7 @@
     "rule_pack_digest": "sha256:a5bfa110e80f35314b98f6c15a8c775bf7683d3e9c3ae6a2f34517f5649dd8e4",
     "engine": {
       "release_id": "boris-content-audit/0.2.0",
-      "findings_revision": 7,
+      "findings_revision": 8,
       "inspection_semantics": 1,
       "modules": [
         {"module": "text.exact-duplicate-passages", "version": 1},
@@ -421,7 +421,9 @@
         {"module": "structure.section-fingerprints", "version": 1},
         {"module": "text.phrase-frequency", "version": 1},
         {"module": "text.placeholder-literals", "version": 1},
-        {"module": "text.near-duplicate-passages", "version": 1}
+        {"module": "text.near-duplicate-passages", "version": 1},
+        {"module": "text.link-inventory", "version": 1},
+        {"module": "structure.formatting-composition", "version": 1}
       ]
     }
   }

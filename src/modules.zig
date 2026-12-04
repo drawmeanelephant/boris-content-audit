@@ -38,7 +38,7 @@ pub const Occurrence = struct {
     column: u32,
 };
 
-pub const SubjectKind = enum { passage, sentence, literal, character, population, outline, phrase, placeholder, passage_pair };
+pub const SubjectKind = enum { passage, sentence, literal, character, population, outline, phrase, placeholder, passage_pair, link_target, feature };
 
 pub const Measurement = struct { name: []const u8, value: u64 };
 
@@ -150,6 +150,8 @@ pub fn runRule(ctx: *const Context, rule: *const rulepack.Rule) !RuleResult {
         .phrase_frequency => |p| phraseFrequency(ctx, &rule.scope, p),
         .placeholder_literals => |p| placeholderLiterals(ctx, &rule.scope, p),
         .near_duplicate_passages => |p| nearDuplicatePassages(ctx, &rule.scope, p),
+        .link_inventory => |p| linkInventory(ctx, &rule.scope, p),
+        .formatting_composition => |p| formattingComposition(ctx, &rule.scope, p),
     };
 }
 
@@ -1173,6 +1175,211 @@ fn nearDuplicatePassages(ctx: *const Context, scope: *const rulepack.Scope, p: r
 }
 
 // ---------------------------------------------------------------------------
+// Links and formatting
+// ---------------------------------------------------------------------------
+
+fn linkKind(k: inspect.InlineKind) ?rulepack.LinkKind {
+    return switch (k) {
+        .link => .link,
+        .image => .image,
+        .autolink => .autolink,
+        .wiki_link => .wiki_link,
+        .reference_link => .reference_link,
+        .reference_definition => .reference_definition,
+        .code_span, .html, .comment => null,
+    };
+}
+
+fn spanOccurrence(src: *const indexes.SourceIndex, si: usize, block: u32, start: u32, end: u32) Occurrence {
+    const a = src.lineColumn(start);
+    return .{ .source = @intCast(si), .block = block, .start = start, .end = end, .line_start = a.line, .line_end = src.lineColumn(@max(start, end -| 1)).line, .column = a.column };
+}
+
+/// Group link and reference targets, exactly as written, with a count per
+/// link kind. Offline: targets are never resolved or fetched.
+fn linkInventory(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.LinkInventory) !RuleResult {
+    const kinds_n = std.meta.tags(rulepack.LinkKind).len;
+    var groups: Groups = .{};
+    var by_kind: std.StringHashMapUnmanaged([kinds_n]u64) = .empty;
+    for (ctx.idx.sources, 0..) |*src, si| {
+        const bytes = ctx.cat.entries[si].bytes;
+        for (src.inlines) |il| {
+            const kind = linkKind(il.kind) orelse continue;
+            if (!p.kinds.contains(kind) or !ctx.inScope(scope, si, il.block)) continue;
+            const target = bytes[il.target_start..il.target_end];
+            try groups.add(ctx, target, 0, spanOccurrence(src, si, il.block, il.start, il.end));
+            const gop = try by_kind.getOrPut(ctx.gpa, target);
+            if (!gop.found_existing) gop.value_ptr.* = @splat(0);
+            gop.value_ptr[@backingInt(kind)] += 1;
+        }
+    }
+    const r = try groups.finish(ctx, .link_target, "", p.min_occurrences, 1);
+    for (@constCast(r.findings)) |*f| {
+        var m: std.ArrayList(Measurement) = .empty;
+        try m.appendSlice(ctx.gpa, f.measurements);
+        const counts = by_kind.get(f.subject).?;
+        for (std.meta.tags(rulepack.LinkKind)) |k| {
+            if (p.kinds.contains(k)) try m.append(ctx.gpa, .{ .name = @tagName(k), .value = counts[@backingInt(k)] });
+        }
+        f.measurements = m.items;
+    }
+    return r;
+}
+
+fn inlineFeature(k: inspect.InlineKind) ?rulepack.Feature {
+    return switch (k) {
+        .code_span => .@"inline.code_span",
+        .link => .@"inline.link",
+        .image => .@"inline.image",
+        .autolink => .@"inline.autolink",
+        .wiki_link => .@"inline.wiki_link",
+        .reference_link => .@"inline.reference_link",
+        .html => .@"inline.html",
+        .comment, .reference_definition => null,
+    };
+}
+
+fn blockFeature(k: inspect.BlockKind) rulepack.Feature {
+    return switch (k) {
+        .paragraph => .@"block.paragraph",
+        .heading => .@"block.heading",
+        .blockquote => .@"block.blockquote",
+        .list_item => .@"block.list_item",
+        .table => .@"block.table",
+        .code => .@"block.code",
+        .html => .@"block.html",
+        .comment => .@"block.comment",
+    };
+}
+
+/// Open emphasis delimiter runs tracked per block.
+const max_open_delimiters = 64;
+
+/// Emphasis, strong, and strikethrough spans of one block's mask, by a
+/// bounded delimiter stack: a run of `*`, `_`, or `~~` that can open is
+/// pushed, and a run that can close pairs with the nearest open run of the
+/// same character. One delimiter is emphasis, two strong, three both;
+/// `~~` is strikethrough. This approximates CommonMark's delimiter rules;
+/// it never builds an inline tree.
+fn emphasisSpans(mask: []const u8, s: usize, e: usize, out: anytype) !void {
+    const Open = struct { c: u8, len: usize, pos: usize };
+    var stack: [max_open_delimiters]Open = undefined;
+    var depth: usize = 0;
+    var i = s;
+    while (i < e) {
+        const c = mask[i];
+        if (c != '*' and c != '_' and c != '~') {
+            i += 1;
+            continue;
+        }
+        var n: usize = 0;
+        while (i + n < e and mask[i + n] == c) n += 1;
+        defer i += n;
+        if (c == '~' and n != 2) continue;
+        const prev: u8 = if (i > s) mask[i - 1] else ' ';
+        const next: u8 = if (i + n < e) mask[i + n] else ' ';
+        var opens = !std.ascii.isWhitespace(next);
+        var closes = !std.ascii.isWhitespace(prev);
+        if (c == '_') {
+            opens = opens and !std.ascii.isAlphanumeric(prev);
+            closes = closes and !std.ascii.isAlphanumeric(next);
+        }
+        if (closes) {
+            var d = depth;
+            const match: ?usize = while (d > 0) {
+                d -= 1;
+                if (stack[d].c == c) break d;
+            } else null;
+            if (match) |m| {
+                const o = stack[m];
+                depth = m;
+                const end = i + n;
+                if (c == '~') {
+                    try out.feature(.@"inline.strikethrough", o.pos, end);
+                } else switch (@min(o.len, n, 3)) {
+                    1 => try out.feature(.@"inline.emphasis", o.pos, end),
+                    2 => try out.feature(.@"inline.strong", o.pos, end),
+                    else => {
+                        try out.feature(.@"inline.strong", o.pos, end);
+                        try out.feature(.@"inline.emphasis", o.pos, end);
+                    },
+                }
+                continue;
+            }
+        }
+        if (opens and depth < max_open_delimiters) {
+            stack[depth] = .{ .c = c, .len = n, .pos = i };
+            depth += 1;
+        }
+    }
+}
+
+/// Per-collection counts of block kinds and inline formatting in scope:
+/// one finding per selected feature, including features that never occur.
+fn formattingComposition(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.FormattingComposition) !RuleResult {
+    const gpa = ctx.gpa;
+    const features = std.meta.tags(rulepack.Feature);
+    const tallies = try gpa.alloc(Tally, features.len);
+    @memset(tallies, .{});
+    var scanned: CollectionTable = .{};
+    const Out = struct {
+        ctx: *const Context,
+        p: rulepack.FormattingComposition,
+        tallies: []Tally,
+        src: *const indexes.SourceIndex,
+        si: usize,
+        block: u32,
+
+        fn feature(self: *@This(), f: rulepack.Feature, start: usize, end: usize) !void {
+            if (!self.p.features.contains(f)) return;
+            try self.tallies[@backingInt(f)].record(self.ctx.gpa, self.ctx.cat.entries[self.si].collection, spanOccurrence(self.src, self.si, self.block, @intCast(start), @intCast(end)));
+        }
+    };
+    for (ctx.idx.sources, 0..) |*src, si| {
+        const insp = src.inspection orelse continue;
+        const bytes = ctx.cat.entries[si].bytes;
+        var next_inline: usize = 0;
+        for (insp.blocks, 0..) |blk, bi| {
+            const b: u32 = @intCast(bi);
+            while (next_inline < src.inlines.len and src.inlines[next_inline].block < b) next_inline += 1;
+            if (!ctx.inScope(scope, si, b)) continue;
+            (try scanned.get(gpa, ctx.cat.entries[si].collection)).inspected_bytes += blk.span.end - blk.span.start;
+            var out: Out = .{ .ctx = ctx, .p = p, .tallies = tallies, .src = src, .si = si, .block = b };
+            try out.feature(blockFeature(blk.kind), blk.span.start, blk.span.end);
+            switch (blk.kind) {
+                .code, .comment, .html => continue,
+                else => {},
+            }
+            while (next_inline < src.inlines.len and src.inlines[next_inline].block == b) : (next_inline += 1) {
+                const il = src.inlines[next_inline];
+                if (inlineFeature(il.kind)) |f| try out.feature(f, il.start, il.end);
+            }
+            try emphasisSpans(src.mask, blk.span.start, blk.span.end, &out);
+            if (blk.kind == .paragraph or blk.kind == .blockquote or blk.kind == .list_item) {
+                // A hard break ends a line that is not the block's last with
+                // two or more spaces or a backslash.
+                var pos: usize = blk.span.start;
+                while (std.mem.indexOfScalarPos(u8, bytes[0..blk.span.end], pos, '\n')) |nl| : (pos = nl + 1) {
+                    const line = std.mem.trimEnd(u8, bytes[pos..nl], "\r");
+                    const trimmed = std.mem.trimEnd(u8, line, " ");
+                    if (line.len - trimmed.len >= 2) {
+                        try out.feature(.@"inline.hard_break", pos + trimmed.len, pos + line.len);
+                    } else if (std.mem.endsWith(u8, line, "\\")) try out.feature(.@"inline.hard_break", pos + line.len - 1, pos + line.len);
+                }
+            }
+        }
+    }
+    const rows = try scanned.sorted(gpa);
+    var findings: std.ArrayList(Finding) = .empty;
+    for (features, tallies) |f, *t| {
+        if (!p.features.contains(f)) continue;
+        std.mem.sort(Occurrence, t.occurrences.items, {}, lessOccurrence);
+        try findings.append(gpa, try inventoryFinding(ctx, .feature, @tagName(f), t, rows));
+    }
+    return .{ .findings = findings.items, .candidates = findings.items.len };
+}
+
+// ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 
@@ -1687,4 +1894,56 @@ test "near-duplicate candidate generation skips boilerplate buckets and reports 
     const result = try run(a, &cat, &pack);
     try std.testing.expectEqualStrings("max_bucket_texts", result.rules[0].limits[0].bound);
     try std.testing.expect(result.rules[0].limits[0].count > 0);
+}
+
+test "link inventory groups targets as written with a count per kind" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &.{
+        .{ .path = "notes/a.md", .data = "See [the roster](../r.md) and ![s](s.png) and <https://e.com/x> and [[notes/B|b]].\n\n`[not](a.md)`\n" },
+        .{ .path = "notes/b.md", .data = "Again [roster](../r.md) and [desk][d] and [d][].\n\n[d]: https://e.com/desk\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"links","module":"text.link-inventory","module_version":1},
+        \\{"id":"images","module":"text.link-inventory","module_version":1,"params":{"kinds":["image"]}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(u32, 1), result.indexes.builds.get(.inlines));
+    try std.testing.expectEqual(@as(u32, 0), result.indexes.builds.get(.content_mask));
+    var subjects: std.ArrayList(u8) = .empty;
+    for (result.rules[0].findings) |f| try subjects.print(a, "{s}={d}|", .{ f.subject, f.occurrence_count });
+    try std.testing.expectEqualStrings("../r.md=2|d=2|https://e.com/desk=1|https://e.com/x=1|notes/B=1|s.png=1|", subjects.items);
+    const roster = result.rules[0].findings[0];
+    try std.testing.expectEqualStrings("[the roster](../r.md)", occText(&cat, roster.occurrences[0]));
+    try std.testing.expectEqualStrings("link", roster.measurements[4].name);
+    try std.testing.expectEqual(@as(u64, 2), roster.measurements[4].value);
+    try std.testing.expectEqualStrings("reference_link", result.rules[0].findings[1].measurements[8].name);
+    try std.testing.expectEqual(@as(u64, 2), result.rules[0].findings[1].measurements[8].value);
+    try std.testing.expectEqualStrings("![s](s.png)", occText(&cat, result.rules[1].findings[0].occurrences[0]));
+    try std.testing.expectEqual(@as(usize, 5), result.rules[1].findings[0].measurements.len);
+}
+
+test "formatting composition counts blocks and inline formatting per collection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &.{
+        .{ .path = "notes/a.md", .data = "# T\n\n*One* and **two** and ***three*** and ~~gone~~ and snake_case_word.  \nNext `code` [l](x).\n\n- item\n" },
+        .{ .path = "posts/b.md", .data = "Plain * not emphasis * here.\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"fmt","module":"structure.formatting-composition","module_version":1,"scope":{"blocks":["heading","paragraph","list_item"]}}
+    );
+    const result = try run(a, &cat, &pack);
+    var counts: std.ArrayList(u8) = .empty;
+    for (result.rules[0].findings) |f| {
+        if (f.occurrence_count > 0) try counts.print(a, "{s}={d} ", .{ f.subject, f.occurrence_count });
+    }
+    try std.testing.expectEqualStrings("block.paragraph=2 block.heading=1 block.list_item=1 inline.emphasis=2 inline.strong=2 inline.strikethrough=1 inline.code_span=1 inline.link=1 inline.hard_break=1 ", counts.items);
+    const f = result.rules[0].findings;
+    try std.testing.expectEqual(std.meta.tags(rulepack.Feature).len, f.len);
+    try std.testing.expectEqualStrings("***three***", occText(&cat, f[@backingInt(rulepack.Feature.@"inline.emphasis")].occurrences[1]));
+    try std.testing.expectEqualStrings("notes", f[0].by_collection[0].collection);
+    try std.testing.expectEqual(@as(u64, 1), f[0].by_collection[1].occurrences);
 }
