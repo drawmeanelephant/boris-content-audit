@@ -44,6 +44,8 @@ pub const max_mappings: usize = 100_000;
 pub const max_record_id_bytes: usize = 255;
 pub const max_continuity: usize = max_rules;
 pub const max_phrase_words: u32 = 8;
+/// Passages with more words are not compared for near duplication.
+pub const max_passage_words: u32 = 2_000;
 
 /// Native module registry. A module's version changes whenever the findings
 /// it emits for unchanged input and parameters could change.
@@ -56,6 +58,7 @@ pub const ModuleId = enum {
     section_fingerprints,
     phrase_frequency,
     placeholder_literals,
+    near_duplicate_passages,
 
     pub fn name(self: ModuleId) []const u8 {
         return switch (self) {
@@ -67,12 +70,13 @@ pub const ModuleId = enum {
             .section_fingerprints => "structure.section-fingerprints",
             .phrase_frequency => "text.phrase-frequency",
             .placeholder_literals => "text.placeholder-literals",
+            .near_duplicate_passages => "text.near-duplicate-passages",
         };
     }
 
     pub fn version(self: ModuleId) u32 {
         return switch (self) {
-            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints, .phrase_frequency, .placeholder_literals => 1,
+            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints, .phrase_frequency, .placeholder_literals, .near_duplicate_passages => 1,
         };
     }
 
@@ -207,6 +211,16 @@ pub const PlaceholderLiterals = struct {
     min_records: u32 = 1,
 };
 
+pub const NearDuplicatePassages = struct {
+    /// Passages (in-scope blocks) with fewer words are not compared.
+    min_words: u32 = 12,
+    /// Words per shingle.
+    shingle_words: u32 = 4,
+    /// Minimum shingle-set Jaccard similarity, in percent.
+    min_similarity: u32 = 70,
+    case_sensitive: bool = false,
+};
+
 pub const Params = union(ModuleId) {
     exact_duplicate_passages: ExactDuplicatePassages,
     repeated_sentences: RepeatedSentences,
@@ -216,6 +230,7 @@ pub const Params = union(ModuleId) {
     section_fingerprints: SectionFingerprints,
     phrase_frequency: PhraseFrequency,
     placeholder_literals: PlaceholderLiterals,
+    near_duplicate_passages: NearDuplicatePassages,
 };
 
 /// One configured standalone-to-host mapping: explicit companion evidence.
@@ -712,6 +727,18 @@ fn parseParams(ctx: *Ctx, module: ModuleId, v: ?std.json.Value, path: []const u8
                 .case_sensitive = try o.optBool("case_sensitive", false),
             } };
         },
+        .near_duplicate_passages => {
+            try o.closed(&.{ "min_words", "shingle_words", "min_similarity", "case_sensitive" });
+            const shingle_words = try o.optIntIn("shingle_words", 4, 2, max_phrase_words);
+            const min_words = try o.optIntIn("min_words", 12, 4, max_passage_words);
+            if (min_words < shingle_words) return ctx.fail(try ctx.child(path, "min_words"), .out_of_range, "expected integer in {d}..{d} (at least shingle_words), found {d}", .{ shingle_words, max_passage_words, min_words });
+            return .{ .near_duplicate_passages = .{
+                .min_words = min_words,
+                .shingle_words = shingle_words,
+                .min_similarity = try o.optIntIn("min_similarity", 70, 1, 100),
+                .case_sensitive = try o.optBool("case_sensitive", false),
+            } };
+        },
         .placeholder_literals => {
             try o.closed(&.{ "classes", "literals", "min_records" });
             var classes: PlaceholderClasses = .full;
@@ -1128,6 +1155,7 @@ fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params,
         },
         .section_fingerprints => |p| try buf.print(gpa, "{{\"max_level\":{d},\"min_level\":{d},\"min_records\":{d},\"titles\":{}}}", .{ p.max_level, p.min_level, p.min_records, p.titles }),
         .phrase_frequency => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"min_occurrences\":{d},\"min_records\":{d},\"n\":{d}}}", .{ p.case_sensitive, p.min_occurrences, p.min_records, p.n }),
+        .near_duplicate_passages => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"min_similarity\":{d},\"min_words\":{d},\"shingle_words\":{d}}}", .{ p.case_sensitive, p.min_similarity, p.min_words, p.shingle_words }),
         .placeholder_literals => |p| {
             try buf.appendSlice(gpa, "{\"classes\":[");
             var first = true;
@@ -1700,6 +1728,18 @@ test "phrase and placeholder params canonicalize and are range checked" {
     try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
         \\"params":{"classes":["todo_markers","template_tokens"],"literals":["AA","ZZ"],"min_records":1}
     ) != null);
+    const near = try parse(a, try packWith(a,
+        \\{"id":"n","module":"text.near-duplicate-passages","module_version":1}
+    ), &diag);
+    try std.testing.expect(std.mem.indexOf(u8, near.canonical,
+        \\"params":{"case_sensitive":false,"min_similarity":70,"min_words":12,"shingle_words":4}
+    ) != null);
+    try expectRejected(try packWith(a,
+        \\{"id":"n","module":"text.near-duplicate-passages","module_version":1,"params":{"shingle_words":6,"min_words":5}}
+    ), "$.rules[0].params.min_words", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"n","module":"text.near-duplicate-passages","module_version":1,"params":{"min_similarity":0}}
+    ), "$.rules[0].params.min_similarity", .out_of_range);
     try expectRejected(try packWith(a,
         \\{"id":"p","module":"text.phrase-frequency","module_version":1,"params":{"n":9}}
     ), "$.rules[0].params.n", .out_of_range);

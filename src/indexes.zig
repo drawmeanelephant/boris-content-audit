@@ -46,7 +46,7 @@ pub fn moduleRequires(module: rulepack.ModuleId) []const IndexKind {
         .literal_inventory, .punctuation_inventory => &.{.content_mask},
         .companion_copies => &.{.populations},
         .section_fingerprints => &.{.blocks},
-        .phrase_frequency => &.{.words},
+        .phrase_frequency, .near_duplicate_passages => &.{.words},
         .placeholder_literals => &.{.content_mask},
     };
 }
@@ -444,6 +444,7 @@ fn ruleFor(module: rulepack.ModuleId) rulepack.Rule {
         .section_fingerprints => .{ .section_fingerprints = .{} },
         .phrase_frequency => .{ .phrase_frequency = .{} },
         .placeholder_literals => .{ .placeholder_literals = .{} },
+        .near_duplicate_passages => .{ .near_duplicate_passages = .{} },
     } };
 }
 

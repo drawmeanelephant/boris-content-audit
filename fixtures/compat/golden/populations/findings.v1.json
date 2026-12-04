@@ -45,7 +45,13 @@
     "max_words_per_source": 250000,
     "max_distinct_phrases": 1000000,
     "max_phrase_bytes": 256,
-    "max_placeholder_bytes": 128
+    "max_placeholder_bytes": 128,
+    "max_passage_words": 2000,
+    "near_sketch_size": 32,
+    "max_bucket_texts": 64,
+    "max_candidate_pairs": 1000000,
+    "max_compared_pairs": 200000,
+    "max_listed_matches": 128
   },
   "rules": [
     {
@@ -1313,7 +1319,7 @@
     "rule_pack_digest": "sha256:e84f865a2fa8f80d143c56193c55a33e0ac3c1696a26a196a3a509cb1e93a668",
     "engine": {
       "release_id": "boris-content-audit/0.2.0",
-      "findings_revision": 6,
+      "findings_revision": 7,
       "inspection_semantics": 1,
       "modules": [
         {"module": "text.exact-duplicate-passages", "version": 1},
@@ -1323,7 +1329,8 @@
         {"module": "population.companion-copies", "version": 1},
         {"module": "structure.section-fingerprints", "version": 1},
         {"module": "text.phrase-frequency", "version": 1},
-        {"module": "text.placeholder-literals", "version": 1}
+        {"module": "text.placeholder-literals", "version": 1},
+        {"module": "text.near-duplicate-passages", "version": 1}
       ]
     }
   }

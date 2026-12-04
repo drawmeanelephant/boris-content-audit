@@ -31,6 +31,7 @@ when they read an index.
 | `population.companion-copies` | `populations` |
 | `structure.section-fingerprints` | `blocks` |
 | `text.phrase-frequency` | `words` |
+| `text.near-duplicate-passages` | `words` |
 | `text.placeholder-literals` | `content_mask` |
 
 For example, a pack that has only inventory rules never segments sentences.
@@ -188,6 +189,61 @@ must not continue a word in the text. A finding is a matched text in at
 least `min_records` records. Measurements: `occurrences`, `records`,
 `collections`, `bytes`. Findings are ordered like repetition findings.
 
+### `text.near-duplicate-passages` v1
+
+A passage is one in-scope block with at least `min_words` words. Its text
+is its words joined by one space, ASCII case-folded unless `case_sensitive`
+is true, so blocks that differ only in punctuation, markup, case, or line
+breaks have the same text. Blocks with the same text are one text with
+several occurrences: exact repetition is what `text.exact-duplicate-passages`
+measures, so a text is never paired with itself.
+
+A text's shingles are its runs of `shingle_words` consecutive words, hashed
+with 64-bit Wyhash (seed 0). Similarity is the Jaccard index of two texts'
+shingle sets: shared shingles × 100 / shingles in either, floored. A finding
+is a pair of texts with at least `min_similarity` that occur in at least two
+records.
+
+Candidate generation is bounded and never compares all pairs:
+
+1. Each text's sketch is its 32 smallest shingle hashes.
+2. Texts that share a sketch hash meet in that hash's bucket. A bucket with
+   more than 64 texts is skipped (`max_bucket_texts`): a shingle that common
+   is boilerplate.
+3. Pairs in the same bucket count their shared sketch hashes. At most
+   1,000,000 distinct pairs are tracked (`max_candidate_pairs`).
+4. Pairs that share at least two sketch hashes are candidates. At most
+   200,000 are measured (`max_compared_pairs`), most shared hashes first,
+   then by text id.
+5. Every measured pair's similarity is computed exactly over the full
+   shingle sets.
+
+Passages with more than 2,000 words are not compared (`max_passage_words`).
+Every bound that removes work is reported in `limits_reached`.
+
+The subject kind is `passage_pair`, and its text is the two texts in byte
+order, separated by a line that holds only `≈` (U+2248). The occurrences are
+every block of both texts, in path order. Measurements: `occurrences`,
+`records`, `words_a`, `words_b`, `shingles_a`, `shingles_b`,
+`shared_shingles`, `similarity_percent`, and `containment_percent` (shared
+shingles × 100 / the smaller set). After `measurements`, the finding lists
+its evidence:
+
+```json
+"match_count": 4, "matches_listed": 4,
+"matches": [
+  {"side": "a", "words": 20, "path": "notes/n-002.md", "…": "…", "byte_start": 62, "byte_end": 166, "line_start": 8, "line_end": 9, "column": 1}
+]
+```
+
+A match is a maximal run of words in the first block of one side (`a` or
+`b`, the subject order) that is covered by shingles the other side also has.
+So the unmatched bytes between matches are exactly what differs. At most
+128 matches are listed; `match_count` is exact.
+
+Findings are ordered by similarity (descending), shared shingles
+(descending), then subject bytes.
+
 ## `findings.v1.json`
 
 The output directory holds exactly the ownership marker and
@@ -296,7 +352,7 @@ Every occurrence ends with its memberships:
 | `finding_id` | SHA-256 over `rule_instance_digest`, the subject kind, and the subject text. It is stable when the rule is renamed or its severity or blocking intent changes, and when unrelated sources change. Source locations are evidence, not identity: moving a passage, or adding lines above it, keeps its finding id. |
 | `evidence_digest` | SHA-256 over the finding's evidence without byte, line, and column positions: the measurements, the distribution, the population status and listed divergences, `occurrence_count`, and each listed occurrence's path, record id, collection, block kind, section path, and memberships. Two runs with equal finding ids and equal evidence digests observed the same thing in the same records and sections. Line churn does not change it. Moving an occurrence to another section or record does. The serialization is internal; compare digests for equality only. |
 | `blocking_intent` | The rule's `blocking` flag. It is data for consumers. The engine exit status ignores it. |
-| `subject` | `passage`, `sentence`, `literal`, `character`, `population`, `outline`, `phrase`, or `placeholder`, with the normalized text that the finding groups or counts. |
+| `subject` | `passage`, `sentence`, `literal`, `character`, `population`, `outline`, `phrase`, `placeholder`, or `passage_pair`, with the normalized text that the finding groups or counts. |
 | `measurements` | Module-specific integers in a fixed order (see [Modules](#modules)). |
 | `distribution` | Inventory modules only: one row per in-scope collection, sorted by name. Each row has `collection`, `occurrences`, `records`, `inspected_bytes`, and `per_million_bytes`. |
 | `occurrences[]` | Exact locations in the original file: content-root-relative `path`, `record_id` (explicit or path-derived id, or `null`), `collection`, the block kind, the heading `section` path, the byte span `[byte_start, byte_end)`, the 1-based inclusive line range, and the 1-based byte `column` of `byte_start`. |
@@ -331,6 +387,7 @@ requires a new file name and schema version (`findings.v2.json`).
 | 4 | The `structure.section-fingerprints` module and the `outline` subject kind. No existing key changed. |
 | 5 | `findings[].evidence_digest` (after `exception`) and top-level `provenance` (after `populations`). Finding ids and instance digests did not change. |
 | 6 | `rules[].limits_reached`, the `words` index, the `text.phrase-frequency` and `text.placeholder-literals` modules, the `phrase` and `placeholder` subject kinds, and the `bounds` keys `max_words_per_source`, `max_distinct_phrases`, `max_phrase_bytes`, and `max_placeholder_bytes`. Existing finding ids, instance digests, and evidence digests did not change. |
+| 7 | The `text.near-duplicate-passages` module, the `passage_pair` subject kind, its finding keys `match_count`, `matches_listed`, and `matches` (after `measurements`), and the `bounds` keys `max_passage_words`, `near_sketch_size`, `max_bucket_texts`, `max_candidate_pairs`, `max_compared_pairs`, and `max_listed_matches`. The evidence digest covers matches only for findings that have them. |
 
 Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
 control bytes are escaped, and invalid bytes in paths use surrogate escapes.
@@ -390,6 +447,10 @@ Byte counting wraps the run allocator only when `--run-cost` is given.
 | Distinct phrases per rule | 1,000,000 | Unseen phrases are not counted. The rule reports `max_distinct_phrases`. |
 | Phrase key | 256 bytes | Longer phrases are not counted. |
 | Template token or bracket placeholder | 128 bytes | Longer spans do not match. |
+| Near-duplicate passage | 2,000 words | Longer passages are not compared (`max_passage_words`). |
+| Near-duplicate bucket | 64 texts | The bucket is skipped (`max_bucket_texts`). |
+| Near-duplicate candidate pairs | 1,000,000 tracked, 200,000 measured | Further pairs are not tracked (`max_candidate_pairs`) or not measured (`max_compared_pairs`). |
+| Matches per near-duplicate finding | 128 | The first 128 are listed. `match_count` stays exact. |
 
 Source, block, and section bounds are in
 [source-inspection.md](source-inspection.md).
@@ -397,7 +458,7 @@ Source, block, and section bounds are in
 ### Adversarial input
 
 The test `adversarial fanout, long lines, and malformed sources finish
-within documented bounds` (in `src/modules.zig`) runs every module over 20
+within documented bounds` (in `src/modules.zig`) runs every text and structure module over 20
 sources that each repeat one passage 5,000 times, a single 1 MiB line with
 170,000 matches, and sources that exceed the block and section bounds,
 leave a fence open, hold NUL bytes, nest 100,000 quote markers, or open
@@ -407,4 +468,5 @@ allocate less than 1 MiB, and the run to finish in under 60 seconds in a
 debug build.
 
 Every index and module is linear in the bytes it reads, plus sorting its
-findings. No module compares every pair of records.
+findings. No module compares every pair of records: near-duplicate
+candidates come from capped sketch buckets.

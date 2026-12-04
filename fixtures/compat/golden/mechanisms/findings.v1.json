@@ -12,7 +12,7 @@
     "pack_id": "mechanisms-sample",
     "pack_version": "2026.12.0",
     "schema_version": 1,
-    "digest": "sha256:97ab5fb15cbc874fb0115eded22b3ac4801e582ce7308bb1467e34d00ca0be64"
+    "digest": "sha256:727aea9276177ebd448cff62a6635d05c2d912093554234fafa851198c961ca0"
   },
   "inputs": {
     "discovered": 6,
@@ -45,7 +45,13 @@
     "max_words_per_source": 250000,
     "max_distinct_phrases": 1000000,
     "max_phrase_bytes": 256,
-    "max_placeholder_bytes": 128
+    "max_placeholder_bytes": 128,
+    "max_passage_words": 2000,
+    "near_sketch_size": 32,
+    "max_bucket_texts": 64,
+    "max_candidate_pairs": 1000000,
+    "max_compared_pairs": 200000,
+    "max_listed_matches": 128
   },
   "rules": [
     {
@@ -75,10 +81,24 @@
       "excluded_sources": 0,
       "stale_exclusions": [],
       "limits_reached": []
+    },
+    {
+      "id": "near-duplicate-passages",
+      "module": "text.near-duplicate-passages",
+      "module_version": 1,
+      "instance_digest": "sha256:18d223ffb64d44c69bc2aece4ee40890acdacba0352c54b98f42ff6363f6ad63",
+      "severity": "info",
+      "blocking_intent": false,
+      "finding_count": 1,
+      "candidate_count": 1,
+      "findings_truncated": false,
+      "excluded_sources": 0,
+      "stale_exclusions": [],
+      "limits_reached": []
     }
   ],
   "summary": {
-    "findings": 34,
+    "findings": 35,
     "blocking_intent_findings": 0,
     "truncated_rules": 0,
     "excepted_findings": 0,
@@ -888,6 +908,34 @@
       ],
       "exception": null,
       "evidence_digest": "sha256:698fb3b3151369d15ec60ec3f9163a2d0d308962f517cb4ed6977cb6abde59df"
+    },
+    {
+      "finding_id": "sha256:0f96e3e445a86bc16c2c41ad40a268af12ef4b4fc0a331ef6757d02486e1f86b",
+      "rule_id": "near-duplicate-passages",
+      "module": "text.near-duplicate-passages",
+      "module_version": 1,
+      "rule_instance_digest": "sha256:18d223ffb64d44c69bc2aece4ee40890acdacba0352c54b98f42ff6363f6ad63",
+      "severity": "info",
+      "blocking_intent": false,
+      "subject": {"kind": "passage_pair", "text": "the ledger lists every intake by hand one line per visitor and nothing in the ledger is ever erased or amended after the night shift closes it\n≈\nthe ledger lists every intake by hand one line per visitor and nothing in the ledger is ever erased or corrected after the night shift closes it"},
+      "measurements": {"occurrences": 3, "records": 3, "words_a": 27, "words_b": 27, "shingles_a": 24, "shingles_b": 24, "shared_shingles": 20, "similarity_percent": 71, "containment_percent": 83},
+      "match_count": 4,
+      "matches_listed": 4,
+      "matches": [
+        {"side": "a", "words": 20, "path": "notes/n-002.md", "record_id": "notes/N-0002", "collection": "notes", "block": "paragraph", "section": ["Archive Room"], "byte_start": 62, "byte_end": 166, "line_start": 8, "line_end": 9, "column": 1},
+        {"side": "a", "words": 6, "path": "notes/n-002.md", "record_id": "notes/N-0002", "collection": "notes", "block": "paragraph", "section": ["Archive Room"], "byte_start": 175, "byte_end": 206, "line_start": 9, "line_end": 9, "column": 38},
+        {"side": "b", "words": 20, "path": "notes/n-001.md", "record_id": "notes/N-0001", "collection": "notes", "block": "paragraph", "section": ["Intake Desk"], "byte_start": 209, "byte_end": 313, "line_start": 11, "line_end": 12, "column": 1},
+        {"side": "b", "words": 6, "path": "notes/n-001.md", "record_id": "notes/N-0001", "collection": "notes", "block": "paragraph", "section": ["Intake Desk"], "byte_start": 324, "byte_end": 355, "line_start": 12, "line_end": 12, "column": 40}
+      ],
+      "occurrence_count": 3,
+      "occurrences_listed": 3,
+      "occurrences": [
+        {"path": "notes/n-001.md", "record_id": "notes/N-0001", "collection": "notes", "block": "paragraph", "section": ["Intake Desk"], "byte_start": 209, "byte_end": 356, "line_start": 11, "line_end": 12, "column": 1, "memberships": []},
+        {"path": "notes/n-002.md", "record_id": "notes/N-0002", "collection": "notes", "block": "paragraph", "section": ["Archive Room"], "byte_start": 62, "byte_end": 207, "line_start": 8, "line_end": 9, "column": 1, "memberships": []},
+        {"path": "notes/n-003.md", "record_id": "notes/N-0003", "collection": "notes", "block": "paragraph", "section": ["Night Shift"], "byte_start": 215, "byte_end": 362, "line_start": 15, "line_end": 16, "column": 1, "memberships": []}
+      ],
+      "exception": null,
+      "evidence_digest": "sha256:13f57da61205079aa35cb780b9f7afccc35cb572fd225f3281337cbfb6217cb2"
     }
   ],
   "exceptions": [],
@@ -900,10 +948,10 @@
   "provenance": {
     "catalog_digest": "sha256:710912bde4c3d24b318504b4983579dd0189bd84c95a36d43b2a5f3505369966",
     "content_digest": "sha256:b93777cabce5ceac442c33b9e7796ee2beb726796015de9d3c78961efe1e9d09",
-    "rule_pack_digest": "sha256:97ab5fb15cbc874fb0115eded22b3ac4801e582ce7308bb1467e34d00ca0be64",
+    "rule_pack_digest": "sha256:727aea9276177ebd448cff62a6635d05c2d912093554234fafa851198c961ca0",
     "engine": {
       "release_id": "boris-content-audit/0.2.0",
-      "findings_revision": 6,
+      "findings_revision": 7,
       "inspection_semantics": 1,
       "modules": [
         {"module": "text.exact-duplicate-passages", "version": 1},
@@ -913,7 +961,8 @@
         {"module": "population.companion-copies", "version": 1},
         {"module": "structure.section-fingerprints", "version": 1},
         {"module": "text.phrase-frequency", "version": 1},
-        {"module": "text.placeholder-literals", "version": 1}
+        {"module": "text.placeholder-literals", "version": 1},
+        {"module": "text.near-duplicate-passages", "version": 1}
       ]
     }
   }

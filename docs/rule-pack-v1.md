@@ -134,6 +134,15 @@ This module reads headings only, so its `scope` must not set `blocks`.
 | `min_records` | `1` | 1–100000 |
 
 At least one class or literal is required.
+
+### `text.near-duplicate-passages` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `min_words` | `12` | `shingle_words`–2000 |
+| `shingle_words` | `4` | 2–8 |
+| `min_similarity` | `70` | 1–100 (percent) |
+| `case_sensitive` | `false` | boolean (ASCII case folding only) |
 `population.companion-copies` needs population declarations, so it is
 specified with [schema 2](rule-pack-v2.md#populationcompanion-copies-version-1).
 

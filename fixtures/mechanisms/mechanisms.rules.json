@@ -17,6 +17,13 @@
       "description": "Placeholder text left in prose.",
       "module": "text.placeholder-literals",
       "module_version": 1
+    },
+    {
+      "id": "near-duplicate-passages",
+      "description": "Paragraphs that are close but not exact copies across records.",
+      "module": "text.near-duplicate-passages",
+      "module_version": 1,
+      "params": { "min_words": 12, "min_similarity": 60 }
     }
   ]
 }

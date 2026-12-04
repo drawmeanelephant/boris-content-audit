@@ -38,7 +38,7 @@ pub const Occurrence = struct {
     column: u32,
 };
 
-pub const SubjectKind = enum { passage, sentence, literal, character, population, outline, phrase, placeholder };
+pub const SubjectKind = enum { passage, sentence, literal, character, population, outline, phrase, placeholder, passage_pair };
 
 pub const Measurement = struct { name: []const u8, value: u64 };
 
@@ -92,6 +92,19 @@ pub const Finding = struct {
     occurrences: []const Occurrence,
     /// Population findings: index into `indexes.populations.list`.
     population: ?u32 = null,
+    /// Near-duplicate findings: the spans of each passage that the other
+    /// shares, at most `max_listed_matches`, and their exact count.
+    matches: []const Match = &.{},
+    match_count: u64 = 0,
+};
+
+/// A run of words in one side of a passage pair that is covered by
+/// shingles the other side also has.
+pub const Match = struct {
+    /// 0 for the first passage of the subject, 1 for the second.
+    side: u1,
+    span: Occurrence,
+    words: u32,
 };
 
 /// A module bound that removed evidence: which bound and how much it
@@ -136,6 +149,7 @@ pub fn runRule(ctx: *const Context, rule: *const rulepack.Rule) !RuleResult {
         .section_fingerprints => |p| sectionFingerprints(ctx, &rule.scope, p),
         .phrase_frequency => |p| phraseFrequency(ctx, &rule.scope, p),
         .placeholder_literals => |p| placeholderLiterals(ctx, &rule.scope, p),
+        .near_duplicate_passages => |p| nearDuplicatePassages(ctx, &rule.scope, p),
     };
 }
 
@@ -870,6 +884,295 @@ fn placeholderLiterals(ctx: *const Context, scope: *const rulepack.Scope, p: rul
 }
 
 // ---------------------------------------------------------------------------
+// Near-duplicate passages
+// ---------------------------------------------------------------------------
+
+/// Smallest shingle hashes kept per passage text for candidate generation.
+pub const near_sketch_size: usize = 32;
+/// Sketch buckets with more texts are skipped: a shingle shared by that
+/// many texts is boilerplate, and comparing all of them is quadratic.
+pub const max_bucket_texts: usize = 64;
+/// Distinct candidate pairs a rule tracks.
+pub const max_candidate_pairs: usize = 1_000_000;
+/// Candidate pairs a rule measures exactly, best candidates first.
+pub const max_compared_pairs: usize = 200_000;
+/// Matched spans listed per near-duplicate finding.
+pub const max_listed_matches: usize = 128;
+/// Candidate pairs must share at least this many sketch hashes.
+const min_shared_sketch: u32 = 2;
+
+/// One distinct passage text: the in-scope blocks whose words, joined by
+/// one space and case-folded unless case sensitive, are equal.
+const NearText = struct {
+    key: []const u8,
+    /// Byte offset of every word in `key`.
+    offsets: []const u32,
+    /// Sorted, unique shingle hashes.
+    shingles: []const u64,
+    /// The first block with this text: source and first word index.
+    rep_source: u32,
+    rep_word: u32,
+    count: u64 = 0,
+    units: std.ArrayList(Occurrence) = .empty,
+    /// Distinct sources, ascending.
+    sources: std.ArrayList(u32) = .empty,
+
+    fn shingle(self: *const NearText, i: usize, k: usize) []const u8 {
+        const end = if (i + k < self.offsets.len) self.offsets[i + k] - 1 else self.key.len;
+        return self.key[self.offsets[i]..end];
+    }
+};
+
+fn shingleHash(s: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, s);
+}
+
+fn containsHash(sorted: []const u64, h: u64) bool {
+    return std.sort.binarySearch(u64, sorted, h, struct {
+        fn order(key: u64, item: u64) std.math.Order {
+            return std.math.order(key, item);
+        }
+    }.order) != null;
+}
+
+fn sharedCount(a: []const u64, b: []const u64) u64 {
+    var i: usize = 0;
+    var j: usize = 0;
+    var n: u64 = 0;
+    while (i < a.len and j < b.len) {
+        if (a[i] == b[j]) {
+            n += 1;
+            i += 1;
+            j += 1;
+        } else if (a[i] < b[j]) i += 1 else j += 1;
+    }
+    return n;
+}
+
+fn unionCount(a: []const u32, b: []const u32) u64 {
+    var i: usize = 0;
+    var j: usize = 0;
+    var n: u64 = 0;
+    while (i < a.len or j < b.len) : (n += 1) {
+        if (j == b.len or (i < a.len and a[i] < b[j])) {
+            i += 1;
+        } else if (i == a.len or b[j] < a[i]) {
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    return n;
+}
+
+fn lessOccurrence(_: void, a: Occurrence, b: Occurrence) bool {
+    return if (a.source != b.source) a.source < b.source else a.start < b.start;
+}
+
+/// Words of `x`'s first block covered by a shingle that `y` also has, as
+/// maximal runs.
+fn sharedRuns(ctx: *const Context, out: *std.ArrayList(Match), side: u1, x: *const NearText, y: *const NearText, k: usize) !void {
+    const n = x.offsets.len;
+    const covered = try ctx.gpa.alloc(bool, n);
+    @memset(covered, false);
+    for (0..n + 1 - k) |i| {
+        if (containsHash(y.shingles, shingleHash(x.shingle(i, k)))) @memset(covered[i .. i + k], true);
+    }
+    const src = &ctx.idx.sources[x.rep_source];
+    const words = src.words[x.rep_word..][0..n];
+    var i: usize = 0;
+    while (i < n) {
+        if (!covered[i]) {
+            i += 1;
+            continue;
+        }
+        var j = i;
+        while (j + 1 < n and covered[j + 1]) j += 1;
+        try out.append(ctx.gpa, .{ .side = side, .span = wordsOccurrence(src, x.rep_source, words[i], words[j]), .words = @intCast(j + 1 - i) });
+        i = j + 1;
+    }
+}
+
+/// Pairs of distinct passage texts whose word-shingle sets are similar.
+/// Candidates come from shared sketch hashes in capped buckets, never from
+/// comparing all pairs; each candidate is then measured exactly.
+fn nearDuplicatePassages(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.NearDuplicatePassages) !RuleResult {
+    const gpa = ctx.gpa;
+    const k: usize = p.shingle_words;
+    var texts: std.ArrayList(NearText) = .empty;
+    var by_key: std.StringHashMapUnmanaged(u32) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
+    var offsets: std.ArrayList(u32) = .empty;
+    var too_long: u64 = 0;
+    var truncated_sources: u64 = 0;
+    for (ctx.idx.sources, 0..) |*src, si| {
+        const insp = src.inspection orelse continue;
+        var in_scope = false;
+        var i: usize = 0;
+        while (i < src.words.len) {
+            const block = src.words[i].block;
+            var j = i;
+            while (j < src.words.len and src.words[j].block == block) j += 1;
+            const first = i;
+            i = j;
+            if (!ctx.inScope(scope, si, block)) continue;
+            in_scope = true;
+            if (j - first < p.min_words) continue;
+            if (j - first > rulepack.max_passage_words) {
+                too_long += 1;
+                continue;
+            }
+            buf.clearRetainingCapacity();
+            offsets.clearRetainingCapacity();
+            for (src.words[first..j], 0..) |w, wi| {
+                if (wi > 0) try buf.append(gpa, ' ');
+                try offsets.append(gpa, @intCast(buf.items.len));
+                const start = buf.items.len;
+                try buf.appendSlice(gpa, src.mask[w.start..w.end]);
+                if (!p.case_sensitive) for (buf.items[start..]) |*c| {
+                    c.* = std.ascii.toLower(c.*);
+                };
+            }
+            const gop = try by_key.getOrPut(gpa, buf.items);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try gpa.dupe(u8, buf.items);
+                gop.value_ptr.* = @intCast(texts.items.len);
+                var t: NearText = .{ .key = gop.key_ptr.*, .offsets = try gpa.dupe(u32, offsets.items), .shingles = &.{}, .rep_source = @intCast(si), .rep_word = @intCast(first) };
+                const hashes = try gpa.alloc(u64, t.offsets.len + 1 - k);
+                for (hashes, 0..) |*h, hi| h.* = shingleHash(t.shingle(hi, k));
+                std.mem.sort(u64, hashes, {}, std.sort.asc(u64));
+                var u: usize = 0;
+                for (hashes) |h| {
+                    if (u > 0 and hashes[u - 1] == h) continue;
+                    hashes[u] = h;
+                    u += 1;
+                }
+                t.shingles = hashes[0..u];
+                try texts.append(gpa, t);
+            }
+            const t = &texts.items[gop.value_ptr.*];
+            t.count += 1;
+            if (t.sources.items.len == 0 or t.sources.items[t.sources.items.len - 1] != si) try t.sources.append(gpa, @intCast(si));
+            if (t.units.items.len < max_occurrences_per_finding) {
+                const span = insp.blocks[block].span;
+                try t.units.append(gpa, .{ .source = @intCast(si), .block = block, .start = span.start, .end = span.end, .line_start = span.line_start, .line_end = span.line_end, .column = src.lineColumn(span.start).column });
+            }
+        }
+        if (in_scope and src.words_truncated) truncated_sources += 1;
+    }
+
+    // Candidate generation: texts sharing a sketch hash meet in a bucket.
+    var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+    for (texts.items, 0..) |t, ti| {
+        for (t.shingles[0..@min(t.shingles.len, near_sketch_size)]) |h| {
+            const gop = try buckets.getOrPut(gpa, h);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(gpa, @intCast(ti));
+        }
+    }
+    const bucket_keys = try gpa.alloc(u64, buckets.count());
+    var bk = buckets.keyIterator();
+    var nb: usize = 0;
+    while (bk.next()) |key| : (nb += 1) bucket_keys[nb] = key.*;
+    std.mem.sort(u64, bucket_keys, {}, std.sort.asc(u64));
+    var pairs: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    var skipped_buckets: u64 = 0;
+    var dropped_pairs: u64 = 0;
+    for (bucket_keys) |key| {
+        const members = buckets.get(key).?.items;
+        if (members.len < 2) continue;
+        if (members.len > max_bucket_texts) {
+            skipped_buckets += 1;
+            continue;
+        }
+        for (members, 0..) |a, ai| for (members[ai + 1 ..]) |b| {
+            const pk = (@as(u64, a) << 32) | b;
+            if (pairs.getPtr(pk)) |c| {
+                c.* += 1;
+            } else if (pairs.count() == max_candidate_pairs) {
+                dropped_pairs += 1;
+            } else try pairs.put(gpa, pk, 1);
+        };
+    }
+    const Candidate = struct { key: u64, shared: u32 };
+    var candidates: std.ArrayList(Candidate) = .empty;
+    var pit = pairs.iterator();
+    while (pit.next()) |e| {
+        if (e.value_ptr.* >= min_shared_sketch) try candidates.append(gpa, .{ .key = e.key_ptr.*, .shared = e.value_ptr.* });
+    }
+    std.mem.sort(Candidate, candidates.items, {}, struct {
+        fn less(_: void, a: Candidate, b: Candidate) bool {
+            return if (a.shared != b.shared) a.shared > b.shared else a.key < b.key;
+        }
+    }.less);
+    const compared = @min(candidates.items.len, max_compared_pairs);
+
+    // Exact measurement of each compared candidate.
+    const Pair = struct { a: u32, b: u32, shared: u64, similarity: u64, subject: []const u8 };
+    var kept: std.ArrayList(Pair) = .empty;
+    for (candidates.items[0..compared]) |c| {
+        var a: u32 = @intCast(c.key >> 32);
+        var b: u32 = @truncate(c.key);
+        if (std.mem.order(u8, texts.items[b].key, texts.items[a].key) == .lt) std.mem.swap(u32, &a, &b);
+        const ta = &texts.items[a];
+        const tb = &texts.items[b];
+        if (unionCount(ta.sources.items, tb.sources.items) < 2) continue;
+        const shared = sharedCount(ta.shingles, tb.shingles);
+        const similarity = shared * 100 / (ta.shingles.len + tb.shingles.len - shared);
+        if (similarity < p.min_similarity) continue;
+        try kept.append(gpa, .{ .a = a, .b = b, .shared = shared, .similarity = similarity, .subject = try std.mem.concat(gpa, u8, &.{ ta.key, "\n\u{2248}\n", tb.key }) });
+    }
+    std.mem.sort(Pair, kept.items, {}, struct {
+        fn less(_: void, x: Pair, y: Pair) bool {
+            if (x.similarity != y.similarity) return x.similarity > y.similarity;
+            if (x.shared != y.shared) return x.shared > y.shared;
+            return std.mem.order(u8, x.subject, y.subject) == .lt;
+        }
+    }.less);
+
+    const n = @min(kept.items.len, max_findings_per_rule);
+    const findings = try gpa.alloc(Finding, n);
+    for (kept.items[0..n], findings) |pr, *f| {
+        const ta = &texts.items[pr.a];
+        const tb = &texts.items[pr.b];
+        const occs = try std.mem.concat(gpa, Occurrence, &.{ ta.units.items, tb.units.items });
+        std.mem.sort(Occurrence, occs, {}, lessOccurrence);
+        var matches: std.ArrayList(Match) = .empty;
+        try sharedRuns(ctx, &matches, 0, ta, tb, k);
+        try sharedRuns(ctx, &matches, 1, tb, ta, k);
+        const records = unionCount(ta.sources.items, tb.sources.items);
+        f.* = .{
+            .subject_kind = .passage_pair,
+            .subject = pr.subject,
+            .occurrence_count = ta.count + tb.count,
+            .record_count = records,
+            .measurements = try gpa.dupe(Measurement, &.{
+                .{ .name = "occurrences", .value = ta.count + tb.count },
+                .{ .name = "records", .value = records },
+                .{ .name = "words_a", .value = ta.offsets.len },
+                .{ .name = "words_b", .value = tb.offsets.len },
+                .{ .name = "shingles_a", .value = ta.shingles.len },
+                .{ .name = "shingles_b", .value = tb.shingles.len },
+                .{ .name = "shared_shingles", .value = pr.shared },
+                .{ .name = "similarity_percent", .value = pr.similarity },
+                .{ .name = "containment_percent", .value = pr.shared * 100 / @min(ta.shingles.len, tb.shingles.len) },
+            }),
+            .occurrences = occs[0..@min(occs.len, max_occurrences_per_finding)],
+            .matches = matches.items[0..@min(matches.items.len, max_listed_matches)],
+            .match_count = matches.items.len,
+        };
+    }
+    var limits: std.ArrayList(Limit) = .empty;
+    if (too_long > 0) try limits.append(gpa, .{ .bound = "max_passage_words", .count = too_long });
+    if (skipped_buckets > 0) try limits.append(gpa, .{ .bound = "max_bucket_texts", .count = skipped_buckets });
+    if (dropped_pairs > 0) try limits.append(gpa, .{ .bound = "max_candidate_pairs", .count = dropped_pairs });
+    if (candidates.items.len > compared) try limits.append(gpa, .{ .bound = "max_compared_pairs", .count = candidates.items.len - compared });
+    if (truncated_sources > 0) try limits.append(gpa, .{ .bound = "max_words_per_source", .count = truncated_sources });
+    return .{ .findings = findings, .candidates = kept.items.len, .limits = limits.items };
+}
+
+// ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 
@@ -1180,7 +1483,10 @@ test "adversarial fanout, long lines, and malformed sources finish within docume
         \\{"id":"sentences","module":"text.repeated-sentences","module_version":1,"params":{"min_words":3}},
         \\{"id":"semicolons","module":"text.punctuation-inventory","module_version":1,"params":{"characters":[";"]}},
         \\{"id":"same","module":"text.literal-inventory","module_version":1,"params":{"literals":["same"]}},
-        \\{"id":"outlines","module":"structure.section-fingerprints","module_version":1}
+        \\{"id":"outlines","module":"structure.section-fingerprints","module_version":1},
+        \\{"id":"phrases","module":"text.phrase-frequency","module_version":1},
+        \\{"id":"near","module":"text.near-duplicate-passages","module_version":1,"params":{"min_words":4}},
+        \\{"id":"placeholders","module":"text.placeholder-literals","module_version":1}
     );
 
     var counter: run_cost.Counter = .{ .child = a };
@@ -1201,6 +1507,14 @@ test "adversarial fanout, long lines, and malformed sources finish within docume
     try std.testing.expectEqual(inspect.max_blocks_per_source, blocks.blocks.len);
     try std.testing.expect(result.indexes.sources[fanout_sources + 2].inspection.?.issues.contains(.unclosed_fence));
     try std.testing.expect(result.indexes.sources[fanout_sources + 3].inspection.?.issues.contains(.section_limit));
+    // The top trigram is also in the NUL source; it lists 500 occurrences.
+    try std.testing.expectEqualStrings("same line one", result.rules[5].findings[0].subject);
+    try std.testing.expectEqual(@as(u64, fanout_sources * copies + 1), result.rules[5].findings[0].occurrence_count);
+    try std.testing.expectEqual(max_occurrences_per_finding, result.rules[5].findings[0].occurrences.len);
+    // Identical passages are one text, so no pair forms; the long line is
+    // too long to compare and says so.
+    try std.testing.expectEqual(@as(usize, 0), result.rules[6].findings.len);
+    try std.testing.expectEqualStrings("max_passage_words", result.rules[6].limits[0].bound);
 
     // Rule memory is bounded by groups and listed occurrences, never by
     // occurrence fanout: 100,000 occurrences would need about 2.8 MB.
@@ -1314,4 +1628,63 @@ test "placeholder literals find markers, template tokens, and bracket placeholde
         break :blk names.items;
     });
     try std.testing.expectEqual(@as(usize, 0), result.rules[1].findings.len);
+}
+
+test "near-duplicate passages pair similar texts with measured shared spans" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "The ledger lists every intake by hand, one line per visitor, and nothing in the ledger is ever erased or corrected after the night shift closes it.";
+    const edited = "The ledger lists every intake by hand, one line per visitor, and nothing in the ledger is ever erased or amended after the night shift closes it.";
+    const cat = try testCatalog(a, &.{
+        .{ .path = "notes/a.md", .data = base ++ "\n\nUnrelated words that share nothing whatsoever with any other passage here today.\n" },
+        .{ .path = "notes/b.md", .data = edited ++ "\n" },
+        .{ .path = "notes/c.md", .data = "# Copy\n\n" ++ base ++ "\n" },
+        .{ .path = "notes/d.md", .data = edited ++ "\n\n" ++ edited ++ "\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"near","module":"text.near-duplicate-passages","module_version":1},
+        \\{"id":"strict","module":"text.near-duplicate-passages","module_version":1,"params":{"min_similarity":95}}
+    );
+    const result = try run(a, &cat, &pack);
+    const f = result.rules[0].findings;
+    // Exact copies are one text; the pair is the two distinct texts.
+    try std.testing.expectEqual(@as(usize, 1), f.len);
+    try std.testing.expectEqual(SubjectKind.passage_pair, f[0].subject_kind);
+    try std.testing.expect(std.mem.indexOf(u8, f[0].subject, "amended after the night shift closes it\n\u{2248}\nthe ledger lists") != null);
+    try std.testing.expectEqual(@as(u64, 5), f[0].occurrence_count);
+    try std.testing.expectEqual(@as(u64, 4), f[0].record_count);
+    // 27 words, 24 shingles each; the one changed word removes 4 shingles
+    // from each side: 20 shared of 28 in the union.
+    try std.testing.expectEqualStrings("shared_shingles", f[0].measurements[6].name);
+    try std.testing.expectEqual(@as(u64, 20), f[0].measurements[6].value);
+    try std.testing.expectEqual(@as(u64, 20 * 100 / 28), f[0].measurements[7].value);
+    // Each side has two shared runs around the changed word.
+    try std.testing.expectEqual(@as(u64, 4), f[0].match_count);
+    try std.testing.expectEqualStrings("The ledger lists every intake by hand, one line per visitor, and nothing in the ledger is ever erased or", occText(&cat, f[0].matches[0].span));
+    try std.testing.expectEqualStrings("after the night shift closes it", occText(&cat, f[0].matches[1].span));
+    try std.testing.expectEqual(@as(u32, 20), f[0].matches[0].words);
+    try std.testing.expectEqual(@as(usize, 0), result.rules[1].findings.len);
+    try std.testing.expectEqual(@as(usize, 0), result.rules[0].limits.len);
+}
+
+test "near-duplicate candidate generation skips boilerplate buckets and reports it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 100 distinct passages share one twelve-word prefix: every bucket of
+    // the prefix's shingles holds 100 texts, over the cap, so no pair is
+    // compared and the skipped buckets are reported.
+    var sources: std.ArrayList(TestSource) = .empty;
+    for (0..100) |i| try sources.append(a, .{
+        .path = try std.fmt.allocPrint(a, "x/{d:0>3}.md", .{i}),
+        .data = try std.fmt.allocPrint(a, "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu unique{d}a unique{d}b unique{d}c\n", .{ i, i, i }),
+    });
+    const cat = try testCatalog(a, sources.items);
+    const pack = try testPack(a,
+        \\{"id":"near","module":"text.near-duplicate-passages","module_version":1,"params":{"min_similarity":10}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqualStrings("max_bucket_texts", result.rules[0].limits[0].bound);
+    try std.testing.expect(result.rules[0].limits[0].count > 0);
 }
