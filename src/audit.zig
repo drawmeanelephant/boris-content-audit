@@ -299,6 +299,8 @@ pub const Audit = struct {
     records: []Record,
     /// canonical id -> record indexes (malformed records and records without id are not indexed)
     index: std.StringHashMapUnmanaged([]usize) = .{},
+    /// content-root-relative source path -> record index
+    path_index: std.StringHashMapUnmanaged(usize) = .{},
     policy: policy_mod.Policy,
     policy_digest: []const u8,
     source_root_label: []const u8,
@@ -344,9 +346,16 @@ const walk_ctx = struct {
     page_family: identity.PageFamily,
 };
 
-const WalkEntry = struct {
-    name: []const u8,
+/// A content-tree entry discovery refused to read because it is not a regular
+/// file or directory (symlinks, FIFOs, sockets, devices, ...).
+pub const SkippedEntry = struct {
+    path: []const u8,
     kind: std.Io.File.Kind,
+};
+
+pub const Discovery = struct {
+    pages: [][]const u8,
+    skipped: []SkippedEntry,
 };
 
 fn entryKind(ctx: *const walk_ctx, dir: std.Io.Dir, entry: std.Io.Dir.Entry) !std.Io.File.Kind {
@@ -359,61 +368,49 @@ fn entryKind(ctx: *const walk_ctx, dir: std.Io.Dir, entry: std.Io.Dir.Entry) !st
     return st.kind;
 }
 
-fn collectEntries(ctx: *const walk_ctx, dir: std.Io.Dir, rel: []const u8, entries: *std.ArrayList(WalkEntry)) !void {
-    var it = dir.iterate();
-    while (try it.next(ctx.io)) |entry| {
-        const kind = try entryKind(ctx, dir, entry);
-        if (kind == .sym_link) continue; // symlinks skipped, never followed
-        if (kind == .directory) {
-            if (util.isSkippedDirName(entry.name)) continue;
-            // Boris scanner contract: the content-root `includes/` tree is
-            // reserved for include expansion, and every `*.assets` sibling
-            // tree belongs to asset publishing. Neither contains pages.
-            if (rel.len == 0 and util.eql(entry.name, "includes")) continue;
-            if (std.mem.endsWith(u8, entry.name, ".assets")) continue;
-        }
-        try entries.append(ctx.gpa, .{ .name = try ctx.gpa.dupe(u8, entry.name), .kind = kind });
-    }
-    std.mem.sort(WalkEntry, entries.items, {}, struct {
-        fn less(_: void, a: WalkEntry, b: WalkEntry) bool {
-            return std.mem.order(u8, a.name, b.name) == .lt;
-        }
-    }.less);
+fn isReservedEntryName(rel: []const u8, name: []const u8) bool {
+    if (util.isSkippedDirName(name)) return true;
+    // Boris scanner contract: the content-root `includes/` tree is reserved
+    // for include expansion, and every `*.assets` sibling tree belongs to
+    // asset publishing. Neither contains pages.
+    if (rel.len == 0 and util.eql(name, "includes")) return true;
+    return std.mem.endsWith(u8, name, ".assets");
 }
 
-fn walkDir(ctx: *const walk_ctx, dir: std.Io.Dir, rel: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var entries: std.ArrayList(WalkEntry) = .empty;
-    defer entries.deinit(ctx.gpa);
-    try collectEntries(ctx, dir, rel, &entries);
-    for (entries.items) |entry| {
-        const child_rel = if (rel.len == 0) try ctx.gpa.dupe(u8, entry.name) else try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ rel, entry.name });
-        if (ctx.out_rel) |out_rel| {
-            if (util.eql(out_rel, child_rel)) continue;
-        }
-        switch (entry.kind) {
-            .directory => {
-                // `.iterate = true` is required on Linux: without it,
-                // iterating the child later fails with EBADF (macOS tolerates
-                // the missing flag; the CI lane caught this).
-                var child = try dir.openDir(ctx.io, entry.name, .{ .iterate = true });
-                defer child.close(ctx.io);
-                try walkDir(ctx, child, child_rel, out);
-            },
-            .file => {
-                if (identity.pageExtensionLen(entry.name, ctx.page_family) != null) {
-                    try out.append(ctx.gpa, child_rel);
-                }
-            },
-            // The scanner contract admits regular files only. FIFOs, sockets,
-            // devices, whiteouts, and unknown non-file kinds are ignored by
-            // type and are never opened as pages.
-            else => {},
+/// Iterative walk holding at most one directory descriptor beyond the content
+/// root, so nesting depth is bounded by path length rather than the fd limit.
+fn walkTree(ctx: *const walk_ctx, content_dir: std.Io.Dir, pages: *std.ArrayList([]const u8), skipped: *std.ArrayList(SkippedEntry)) !void {
+    var pending: std.ArrayList([]const u8) = .empty;
+    defer pending.deinit(ctx.gpa);
+    try pending.append(ctx.gpa, "");
+    while (pending.pop()) |rel| {
+        // `.iterate = true` is required on Linux: without it, iterating the
+        // child fails with EBADF (macOS tolerates the missing flag; the CI
+        // lane caught this).
+        const dir = if (rel.len == 0) content_dir else try content_dir.openDir(ctx.io, rel, .{ .iterate = true, .follow_symlinks = false });
+        defer if (rel.len != 0) dir.close(ctx.io);
+        var it = dir.iterate();
+        while (try it.next(ctx.io)) |entry| {
+            if (isReservedEntryName(rel, entry.name)) continue;
+            const child_rel = if (rel.len == 0) try ctx.gpa.dupe(u8, entry.name) else try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ rel, entry.name });
+            if (ctx.out_rel) |out_rel| {
+                if (util.eql(out_rel, child_rel)) continue;
+            }
+            switch (try entryKind(ctx, dir, entry)) {
+                .directory => try pending.append(ctx.gpa, child_rel),
+                .file => if (identity.pageExtensionLen(entry.name, ctx.page_family) != null) try pages.append(ctx.gpa, child_rel),
+                // The scanner contract admits regular files only. Symlinks
+                // are never followed, and FIFOs, sockets, devices, and other
+                // non-file kinds are never opened as pages.
+                else => |kind| try skipped.append(ctx.gpa, .{ .path = child_rel, .kind = kind }),
+            }
         }
     }
 }
 
 /// Discover files in the selected page family under the content root. Sorted,
-/// symlinks skipped, generated/cache dirs skipped, and the explicit output dir skipped when it
+/// symlinks and non-regular entries skipped (and returned for reporting),
+/// generated/cache dirs skipped, and the explicit output dir skipped when it
 /// would otherwise fall inside the walked tree (defense in depth; overlap is
 /// refused earlier at the CLI layer).
 pub fn discoverFiles(
@@ -424,11 +421,11 @@ pub fn discoverFiles(
     content_abs: []const u8,
     out_abs: ?[]const u8,
     page_family: identity.PageFamily,
-) DiscoveryError![][]const u8 {
+) DiscoveryError!Discovery {
     if (util.hasSymlinkComponent(io, root_dir, content_root)) return error.ContentRootSymlink;
     // `.iterate = true` is required on Linux for the walk below to list the
     // content root (macOS tolerates the missing flag; the CI lane caught this).
-    var content_dir = root_dir.openDir(io, content_root, .{ .iterate = true }) catch return error.ContentRootMissing;
+    var content_dir = root_dir.openDir(io, content_root, .{ .iterate = true, .follow_symlinks = false }) catch return error.ContentRootMissing;
     defer content_dir.close(io);
 
     // Content-root-relative output path, when the output lives under content.
@@ -442,16 +439,23 @@ pub fn discoverFiles(
     }
 
     const ctx = walk_ctx{ .gpa = gpa, .io = io, .out_rel = out_rel, .page_family = page_family };
-    var out: std.ArrayList([]const u8) = .empty;
-    errdefer out.deinit(gpa);
-    walkDir(&ctx, content_dir, "", &out) catch |err| {
+    var pages: std.ArrayList([]const u8) = .empty;
+    errdefer pages.deinit(gpa);
+    var skipped: std.ArrayList(SkippedEntry) = .empty;
+    errdefer skipped.deinit(gpa);
+    walkTree(&ctx, content_dir, &pages, &skipped) catch |err| {
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.UnreadableContent,
         }
     };
-    util.sortStrings(gpa, out.items);
-    return try out.toOwnedSlice(gpa);
+    util.sortStrings(gpa, pages.items);
+    std.mem.sort(SkippedEntry, skipped.items, {}, struct {
+        fn less(_: void, a: SkippedEntry, b: SkippedEntry) bool {
+            return std.mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.less);
+    return .{ .pages = try pages.toOwnedSlice(gpa), .skipped = try skipped.toOwnedSlice(gpa) };
 }
 
 // ---------------------------------------------------------------------------
@@ -562,8 +566,20 @@ pub fn run(
         }
     }
 
-    const discovered_files = try discoverFiles(io, gpa, root_dir_handle, options.content_root, options.content_root_abs, options.out_abs, options.page_family);
-    var files = discovered_files;
+    const discovery = try discoverFiles(io, gpa, root_dir_handle, options.content_root, options.content_root_abs, options.out_abs, options.page_family);
+    for (discovery.skipped) |entry| {
+        try addException(&audit, gpa, .{
+            .kind = "skipped_entry",
+            .severity = .info,
+            .record_id = entry.path,
+            .origin_path = entry.path,
+            .detail = if (entry.kind == .sym_link)
+                "symlink skipped; discovery never follows symlinks"
+            else
+                try std.fmt.allocPrint(gpa, "non-regular file ({s}) skipped; discovery reads regular files only", .{@tagName(entry.kind)}),
+        });
+    }
+    var files = discovery.pages;
     if (files.len > max_discovered_files) {
         try addException(&audit, gpa, .{
             .kind = "limit_exceeded",
@@ -735,6 +751,8 @@ fn finalize(audit: *Audit, gpa: std.mem.Allocator) !void {
 
     audit.index = try buildIndex(gpa, audit.records);
     errdefer audit.index.deinit(gpa);
+    try audit.path_index.ensureTotalCapacity(gpa, std.math.cast(u32, audit.records.len) orelse return error.OutOfMemory);
+    for (audit.records, 0..) |rec, i| audit.path_index.putAssumeCapacity(rec.source_path, i);
 
     // Duplicate canonical ids are structural failures. The diagnostic belongs
     // to the complete physical participant set, not just the first index hit:
@@ -1819,9 +1837,7 @@ pub fn exceptionInScope(audit: *const Audit, e: *const Exception, filter: []cons
         return physicalInScope(collection, filter);
     }
     if (e.origin_path) |path| {
-        for (audit.records) |*rec| {
-            if (util.eql(rec.source_path, path)) return recordInScope(audit, rec, filter);
-        }
+        if (audit.path_index.get(path)) |i| return recordInScope(audit, &audit.records[i], filter);
         return physicalInScope(collectionOfPath(path), filter);
     }
     return recordIdInScope(audit, e.record_id, filter);
@@ -2343,4 +2359,59 @@ test "legacy coverage summary parse uses ordered policy type names" {
     try std.testing.expectEqual(CoverageClass.missing, parsed[0].state);
     try std.testing.expectEqual(CoverageClass.present_substantive, parsed[1].state);
     try std.testing.expect((try parseCoverageSummaryForTypes(a, "haiku,experimental:unknown", &types)) == null);
+}
+
+test "discovery reports symlinks as info exceptions without following them" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "content/posts");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "content/posts/real.md", .data = "# Real\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.md", .data = "# Secret\n" });
+    try tmp.dir.symLink(io, "real.md", "content/posts/swapped.md", .{});
+    try tmp.dir.symLink(io, "../../outside", "content/posts/linked", .{ .is_directory = true });
+
+    const audit = try run(io, a, tmp.dir, .{ .root_dir = ".", .content_root = "content", .out_dir = "out" });
+    try std.testing.expectEqual(@as(usize, 1), audit.records.len);
+    try std.testing.expectEqualStrings("posts/real.md", audit.records[0].source_path);
+    try std.testing.expectEqual(@as(usize, 2), audit.exceptions.len);
+    const expected = [_][]const u8{ "posts/linked", "posts/swapped.md" };
+    for (audit.exceptions, expected) |e, path| {
+        try std.testing.expectEqualStrings("skipped_entry", e.kind);
+        try std.testing.expectEqual(Severity.info, e.severity);
+        try std.testing.expectEqualStrings(path, e.record_id);
+        try std.testing.expectEqualStrings("symlink skipped; discovery never follows symlinks", e.detail);
+        try std.testing.expect(exceptionInScope(&audit, &e, &.{"posts"}));
+        try std.testing.expect(!exceptionInScope(&audit, &e, &.{"other"}));
+    }
+}
+
+test "discovery depth is not bounded by the open file limit" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const depth = 160;
+    var path: std.ArrayList(u8) = .empty;
+    try path.appendSlice(a, "content");
+    for (0..depth) |_| try path.appendSlice(a, "/d");
+    try tmp.dir.createDirPath(io, path.items);
+    try path.appendSlice(a, "/deep.md");
+    try tmp.dir.writeFile(io, .{ .sub_path = path.items, .data = "# Deep\n" });
+
+    const saved = try std.posix.getrlimit(.NOFILE);
+    try std.posix.setrlimit(.NOFILE, .{ .cur = @min(saved.cur, 64), .max = saved.max });
+    defer std.posix.setrlimit(.NOFILE, saved) catch {};
+    const discovery = try discoverFiles(io, a, tmp.dir, "content", "", null, .markdown);
+    try std.testing.expectEqual(@as(usize, 1), discovery.pages.len);
+    try std.testing.expectEqualStrings(path.items["content/".len..], discovery.pages[0]);
 }
