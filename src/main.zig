@@ -123,7 +123,7 @@ fn writeStdoutLine(io: std.Io, line: []const u8) !void {
     try stdout_writer.interface.flush();
 }
 
-fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
+pub fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     const options = cli.parseOptions(gpa, args) catch |err| {
         diag("boris-content-audit: usage error: {s}\n\n", .{@errorName(err)});
         diag("{s}", .{cli.help_text});
@@ -257,7 +257,7 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         };
     }
 
-    var root_dir = std.Io.Dir.cwd().openDir(io, root_abs, .{}) catch {
+    var root_dir = util.openDirNoFollow(io, std.Io.Dir.cwd(), root_abs, .{}) catch {
         diag("boris-content-audit: cannot open --root '{s}'\n", .{options.root_dir});
         return @backingInt(ExitCode.io_error);
     };
@@ -309,24 +309,37 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         };
     }
 
-    // Stage + emit.
-    const stage_path = std.fmt.allocPrint(gpa, "{s}{s}", .{ out_abs, util.stage_suffix }) catch {
+    // Stage + emit. The output parent is pinned by a descriptor opened without
+    // following any symlink component, and every later stage/backup/final
+    // operation is a single-name operation relative to it.
+    const final_path = out_abs;
+    const out_parent_path = std.fs.path.dirname(out_abs) orelse "/";
+    const final_name = std.fs.path.basename(out_abs);
+    const stage_name = std.fmt.allocPrint(gpa, "{s}{s}", .{ final_name, util.stage_suffix }) catch {
         diag("boris-content-audit: out of memory building stage path\n", .{});
         return @backingInt(ExitCode.io_error);
     };
-    const backup_path = std.fmt.allocPrint(gpa, "{s}{s}", .{ out_abs, util.backup_suffix }) catch {
+    const backup_name = std.fmt.allocPrint(gpa, "{s}{s}", .{ final_name, util.backup_suffix }) catch {
         diag("boris-content-audit: out of memory building backup path\n", .{});
         return @backingInt(ExitCode.io_error);
     };
-    const final_path = out_abs;
+    std.Io.Dir.cwd().createDirPath(io, out_parent_path) catch |err| {
+        diag("boris-content-audit: cannot create output parent: {s}\n", .{@errorName(err)});
+        return @backingInt(ExitCode.io_error);
+    };
+    var out_parent = util.openDirNoFollow(io, std.Io.Dir.cwd(), out_parent_path, .{}) catch |err| {
+        diag("boris-content-audit: refused: cannot open output parent without following symlinks: {s}\n", .{@errorName(err)});
+        return @backingInt(ExitCode.io_error);
+    };
+    defer out_parent.close(io);
 
-    output.prepareOwnedStage(io, final_path, stage_path) catch |err| {
+    output.prepareOwnedStage(io, out_parent, final_name, stage_name) catch |err| {
         diag("boris-content-audit: output ownership refusal: {s}\n", .{@errorName(err)});
         return @backingInt(ExitCode.io_error);
     };
-    var stage_dir = std.Io.Dir.cwd().openDir(io, stage_path, .{}) catch |err| {
+    var stage_dir = out_parent.openDir(io, stage_name, .{ .follow_symlinks = false }) catch |err| {
         diag("boris-content-audit: cannot open stage dir: {s}\n", .{@errorName(err)});
-        output.cleanupPath(io, stage_path);
+        output.cleanupPath(io, out_parent, stage_name);
         return @backingInt(ExitCode.io_error);
     };
     defer stage_dir.close(io);
@@ -334,27 +347,27 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
     // Ownership marker first (exact content validated on later runs).
     output.writeBytes(io, stage_dir, util.output_owner_marker, util.output_owner_marker_content) catch |err| {
         diag("boris-content-audit: marker write failed: {s}\n", .{@errorName(err)});
-        output.cleanupPath(io, stage_path);
+        output.cleanupPath(io, out_parent, stage_name);
         return @backingInt(ExitCode.io_error);
     };
 
     // Reproduction command.
     const repro = buildRepro(gpa, &options) catch |err| {
         diag("boris-content-audit: repro build failed: {s}\n", .{@errorName(err)});
-        output.cleanupPath(io, stage_path);
+        output.cleanupPath(io, out_parent, stage_name);
         return @backingInt(ExitCode.io_error);
     };
 
     if (options.format.includeJson()) {
         const json = report_json.emit(gpa, &audit, &.{ .collections = options.collections }) catch |err| {
             diag("boris-content-audit: json emit failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(json);
         output.writeBytes(io, stage_dir, "report.json", json) catch |err| {
             diag("boris-content-audit: report.json write failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
 
@@ -362,49 +375,49 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         // byte-stable v1 compatibility contract for existing consumers.
         const json_v2 = report_json.emit(gpa, &audit, &.{ .collections = options.collections, .schema = .v2 }) catch |err| {
             diag("boris-content-audit: json v2 emit failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(json_v2);
         output.writeBytes(io, stage_dir, "report.v2.json", json_v2) catch |err| {
             diag("boris-content-audit: report.v2.json write failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
     }
     if (options.format.includeMarkdown()) {
         const md = report_md.emit(gpa, &audit, &.{ .collections = options.collections, .reproduction = repro }) catch |err| {
             diag("boris-content-audit: md emit failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
         defer gpa.free(md);
         output.writeBytes(io, stage_dir, "REPORT.md", md) catch |err| {
             diag("boris-content-audit: REPORT.md write failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
     }
     if (options.format.includeHtml()) {
         stage_dir.createDirPath(io, "site") catch |err| {
             diag("boris-content-audit: site dir create failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
         var site_dir = stage_dir.openDir(io, "site", .{}) catch |err| {
             diag("boris-content-audit: site dir open failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
         defer site_dir.close(io);
         report_html.emitAll(gpa, &audit, &.{ .collections = options.collections }, site_dir, io) catch |err| {
             diag("boris-content-audit: html emit failed: {s}\n", .{@errorName(err)});
-            output.cleanupPath(io, stage_path);
+            output.cleanupPath(io, out_parent, stage_name);
             return @backingInt(ExitCode.io_error);
         };
     }
 
-    output.publishOwnedStage(io, final_path, stage_path, backup_path) catch |err| {
+    output.publishOwnedStage(io, out_parent, final_name, stage_name, backup_name) catch |err| {
         if (err == error.BackupRestoreFailed) {
             diag("boris-content-audit: publish failed: {s} — the previous report was not restored; it remains recoverable at {s}{s} (do not delete it by hand)\n", .{ @errorName(err), out_dir, util.backup_suffix });
         } else if (err == error.RefuseUnownedBackup) {
@@ -412,7 +425,7 @@ fn runTool(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) u8 {
         } else {
             diag("boris-content-audit: publish failed: {s}\n", .{@errorName(err)});
         }
-        output.cleanupPath(io, stage_path);
+        output.cleanupPath(io, out_parent, stage_name);
         return @backingInt(ExitCode.io_error);
     };
 
@@ -576,6 +589,10 @@ fn countFindings(audit: *const audit_mod.Audit, collections: []const []const u8)
 // ---------------------------------------------------------------------------
 // Integration tests
 // ---------------------------------------------------------------------------
+
+test {
+    _ = @import("compat.zig");
+}
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, suffix });
@@ -4801,6 +4818,96 @@ test "symlinked auxiliary inputs are contract errors" {
     try std.Io.Dir.cwd().symLink(io, "policy.json", policy_link, .{});
     const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
     try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, policy_link, out_dir, null, &.{}));
+
+    const real_dir = try std.fmt.allocPrint(a, "{s}/real", .{root});
+    _ = try writePolicyJson(io, a, try makeDir(io, real_dir), bare_policy);
+    try std.Io.Dir.cwd().symLink(io, "real", try std.fmt.allocPrint(a, "{s}/cfg", .{root}), .{ .is_directory = true });
+    const via_ancestor = try std.fmt.allocPrint(a, "{s}/cfg/policy.json", .{root});
+    try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, via_ancestor, out_dir, null, &.{}));
+    try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, try std.fmt.allocPrint(a, "{s}/policy.json", .{root}), out_dir, via_ancestor, &.{}));
+}
+
+fn makeDir(io: std.Io, path: []const u8) ![]const u8 {
+    try std.Io.Dir.cwd().createDirPath(io, path);
+    return path;
+}
+
+test "device fifo directory and oversized auxiliary inputs are contract errors" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "aux-kind-root");
+    try makeTree(io, a, try std.fmt.allocPrint(a, "{s}/content", .{root}), &.{});
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+
+    var inputs: std.ArrayList([]const u8) = .empty;
+    try inputs.append(a, try makeDir(io, try std.fmt.allocPrint(a, "{s}/a-directory", .{root})));
+    const oversized = try std.fmt.allocPrint(a, "{s}/oversized.json", .{root});
+    const big = try a.alloc(u8, util.max_policy_bytes + 1);
+    @memset(big, ' ');
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = oversized, .data = big });
+    try inputs.append(a, oversized);
+    if (@import("builtin").os.tag != .windows and std.process.can_spawn) {
+        try inputs.append(a, "/dev/zero");
+        const fifo = try std.fmt.allocPrint(a, "{s}/policy.fifo", .{root});
+        const result = try std.process.run(a, io, .{ .argv = &.{ "mkfifo", fifo } });
+        if (result.term == .exited and result.term.exited == 0) try inputs.append(a, fifo);
+    }
+    for (inputs.items) |input| {
+        try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, input, out_dir, null, &.{}));
+        try std.testing.expectEqual(@as(u8, 4), try runAudit(io, a, root, policy_path, out_dir, input, &.{}));
+    }
+}
+
+test "exception accumulation is capped and linear in memory" {
+    const io = std.testing.io;
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var arena = std.heap.ArenaAllocator.init(counting.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer {
+        tmp.dir.close(io);
+        tmp.parent_dir.deleteTree(io, &tmp.sub_path) catch {};
+        tmp.parent_dir.close(io);
+    }
+    const root = try tmpPath(a, tmp, "exception-cap-root");
+    const content = try std.fmt.allocPrint(a, "{s}/content", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/lorelog", .{content}));
+    // Every unknown key is one legacy_field exception: 400 * 31 attempts
+    // exceed the cap, which a quadratic accumulator would turn into gigabytes.
+    var page: std.ArrayList(u8) = .empty;
+    for (0..400) |i| {
+        page.clearRetainingCapacity();
+        try page.print(a, "---\nid: lorelog/L{d}\n", .{i});
+        for (0..frontmatter_mod.max_frontmatter_fields - 1) |k| try page.print(a, "k{d}: v\n", .{k});
+        try page.appendSlice(a, "---\n");
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/lorelog/l{d}.md", .{ content, i }), .data = page.items });
+    }
+    const policy_path = try writePolicyJson(io, a, root, bare_policy);
+    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, a, root, policy_path, out_dir, null, &.{ "--format=json", "--fail-on=structural" }));
+
+    const report = try output.readFileAlloc(io, std.Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}/report.json", .{out_dir}), a);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, report, .{});
+    const exceptions = parsed.object.get("exceptions").?.array.items;
+    try std.testing.expectEqual(audit_mod.max_exceptions, exceptions.len);
+    var limit_rows: usize = 0;
+    for (exceptions) |e| {
+        if (util.eql(e.object.get("kind").?.string, "limit_exceeded")) limit_rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), limit_rows);
+    try std.testing.expect(counting.allocated_bytes < 256 * 1024 * 1024);
 }
 
 test "deeply nested previous reports are contract errors not crashes" {

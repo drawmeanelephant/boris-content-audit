@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "eligible_collections": {
+    "lorelog": [
+      "haiku",
+      "limerick",
+      "aphorism"
+    ]
+  },
+  "poetry_collections": {
+    "haikus": "haiku",
+    "limericks": "limerick",
+    "aphorisms": "aphorism"
+  },
+  "excluded_statuses": [
+    "draft"
+  ],
+  "excluded_ids": [
+    "lorelog/EXCL"
+  ],
+  "placeholder": {
+    "exact_lines": [
+      "Awaiting context"
+    ],
+    "title_prefixes": [
+      "Stub:"
+    ],
+    "case_sensitive": false
+  },
+  "density_bands": {
+    "haiku": [
+      1
+    ],
+    "limerick": [
+      1
+    ],
+    "aphorism": [
+      1
+    ]
+  },
+  "exact_mappings": {
+    "haikus/HAI-100": "lorelog/LLG-100",
+    "haikus/HAI-101": "lorelog/LLG-101",
+    "haikus/HAI-102": "lorelog/LLG-102",
+    "haikus/HAI-MAL": "lorelog/LLG-103",
+    "limericks/LIM-100": "lorelog/LLG-100",
+    "aphorisms/APH-100": "lorelog/LLG-100"
+  }
+}

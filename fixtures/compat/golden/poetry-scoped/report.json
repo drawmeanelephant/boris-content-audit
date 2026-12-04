@@ -1,0 +1,72 @@
+{
+  "format_id": "boris-content-audit",
+  "schema_version": 1,
+  "tool_version": "0.2.0",
+  "mode": "poetry",
+  "source_root_label": "content",
+  "source_revision": null,
+  "policy_digest": "1acd44254a59126f50650068eed0d4ea4f25cf7e65d2239aa3540a19b5eb13da",
+  "collection_filter": ["lorelog"],
+  "scope": {"type": "source_collection_and_mapped_poetry", "collections": ["lorelog"], "totals": "scoped", "note": "every total, verse total, coverage row, density figure, alignment count, exception, delta change, and per-record row in this report is restricted to records physically located in the selected collections and to poetry records mapped to source records in those collections; policy exact-mapping findings are included when their mapping key or resolved source target belongs to the selected scope"},
+  "totals": {
+    "records_discovered": 14,
+    "source_records": 7,
+    "poetry_records": 6,
+    "other_records": 1,
+    "excluded_records": 2,
+    "mapped_poetry": 6,
+    "orphan_poetry": 0,
+    "ambiguous_poetry": 0,
+    "malformed_records": 1,
+    "dead_references": 0
+  },
+  "verse_totals": [
+    {"type": "aphorism", "records": 1, "verse_units": 2, "placeholder_units": 0, "substantive_units": 2, "malformed_units": 0},
+    {"type": "haiku", "records": 4, "verse_units": 4, "placeholder_units": 1, "substantive_units": 3, "malformed_units": 1},
+    {"type": "limerick", "records": 1, "verse_units": 1, "placeholder_units": 0, "substantive_units": 1, "malformed_units": 0}
+  ],
+  "coverage_overall": {"collection": "*", "type": "*", "expected": 15, "present_empty": 1, "present_placeholder": 1, "present_substantive": 3, "missing": 9, "ambiguous_mapping": 0, "malformed": 1, "structural": 5, "substantive": 3, "placeholder_only": 1, "missing_coverage": 9},
+  "coverage_by_collection": [
+    {"collection": "lorelog", "type": "aphorism", "expected": 5, "present_empty": 0, "present_placeholder": 0, "present_substantive": 1, "missing": 4, "ambiguous_mapping": 0, "malformed": 0, "structural": 1, "substantive": 1, "placeholder_only": 0, "missing_coverage": 4},
+    {"collection": "lorelog", "type": "haiku", "expected": 5, "present_empty": 1, "present_placeholder": 1, "present_substantive": 1, "missing": 1, "ambiguous_mapping": 0, "malformed": 1, "structural": 3, "substantive": 1, "placeholder_only": 1, "missing_coverage": 1},
+    {"collection": "lorelog", "type": "limerick", "expected": 5, "present_empty": 0, "present_placeholder": 0, "present_substantive": 1, "missing": 4, "ambiguous_mapping": 0, "malformed": 0, "structural": 1, "substantive": 1, "placeholder_only": 0, "missing_coverage": 4}
+  ],
+  "coverage_by_type": [
+    {"collection": "*", "type": "aphorism", "expected": 5, "present_empty": 0, "present_placeholder": 0, "present_substantive": 1, "missing": 4, "ambiguous_mapping": 0, "malformed": 0, "structural": 1, "substantive": 1, "placeholder_only": 0, "missing_coverage": 4},
+    {"collection": "*", "type": "haiku", "expected": 5, "present_empty": 1, "present_placeholder": 1, "present_substantive": 1, "missing": 1, "ambiguous_mapping": 0, "malformed": 1, "structural": 3, "substantive": 1, "placeholder_only": 1, "missing_coverage": 1},
+    {"collection": "*", "type": "limerick", "expected": 5, "present_empty": 0, "present_placeholder": 0, "present_substantive": 1, "missing": 4, "ambiguous_mapping": 0, "malformed": 0, "structural": 1, "substantive": 1, "placeholder_only": 0, "missing_coverage": 4}
+  ],
+  "density": [
+    {"type": "aphorism", "distribution": [{"unit_count": 2, "record_count": 1}], "in_band_records": 0, "out_of_band_records": 1, "lowest_count": 2, "lowest": ["aphorisms/APH-100"], "highest_count": 2, "highest": ["aphorisms/APH-100"]},
+    {"type": "haiku", "distribution": [{"unit_count": 0, "record_count": 2}, {"unit_count": 1, "record_count": 1}, {"unit_count": 3, "record_count": 1}], "in_band_records": 1, "out_of_band_records": 3, "lowest_count": 0, "lowest": ["haikus/HAI-102", "haikus/HAI-MAL"], "highest_count": 3, "highest": ["haikus/HAI-100"]},
+    {"type": "limerick", "distribution": [{"unit_count": 1, "record_count": 1}], "in_band_records": 1, "out_of_band_records": 0, "lowest_count": 1, "lowest": ["limericks/LIM-100"], "highest_count": 1, "highest": ["limericks/LIM-100"]}
+  ],
+  "alignment": {"counts": {"mapped": 6, "orphan": 0, "ambiguous": 0, "duplicate_mapping": 0, "mapping_disagreement": 0, "missing_target": 0, "malformed_record": 0, "dead_reference": 0}, "records": [
+      {"id": "aphorisms/APH-100", "status": "mapped", "owner": "lorelog/LLG-100"},
+      {"id": "haikus/HAI-100", "status": "mapped", "owner": "lorelog/LLG-100"},
+      {"id": "haikus/HAI-101", "status": "mapped", "owner": "lorelog/LLG-101"},
+      {"id": "haikus/HAI-102", "status": "mapped", "owner": "lorelog/LLG-102"},
+      {"id": "haikus/HAI-MAL", "status": "mapped", "owner": "lorelog/LLG-103"},
+      {"id": "limericks/LIM-100", "status": "mapped", "owner": "lorelog/LLG-100"}
+    ]},
+  "exceptions": [
+    {"kind": "malformed_record", "severity": "structural", "record_id": "lorelog/unclosed.md", "detail": "malformed record: unclosed_frontmatter"}
+  ],
+  "records": [
+    {"id": null, "kind": "other", "collection": "lorelog", "source_path": "lorelog/unclosed.md", "status": null, "poetry_type": null, "alignment": null, "owner": null, "evidence": [], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": null},
+    {"id": "aphorisms/APH-100", "kind": "poetry", "collection": "aphorisms", "source_path": "aphorisms/aph-100.md", "status": null, "poetry_type": "aphorism", "alignment": "mapped", "owner": "lorelog/LLG-100", "evidence": ["policy"], "verse_units": 2, "placeholder_units": 0, "substantive_units": 2, "malformed_units": 0, "density_in_band": false, "coverage": null},
+    {"id": "haikus/HAI-100", "kind": "poetry", "collection": "haikus", "source_path": "haikus/hai-100.md", "status": null, "poetry_type": "haiku", "alignment": "mapped", "owner": "lorelog/LLG-100", "evidence": ["policy"], "verse_units": 3, "placeholder_units": 0, "substantive_units": 3, "malformed_units": 0, "density_in_band": false, "coverage": null},
+    {"id": "haikus/HAI-101", "kind": "poetry", "collection": "haikus", "source_path": "haikus/hai-101.md", "status": null, "poetry_type": "haiku", "alignment": "mapped", "owner": "lorelog/LLG-101", "evidence": ["policy"], "verse_units": 1, "placeholder_units": 1, "substantive_units": 0, "malformed_units": 0, "density_in_band": true, "coverage": null},
+    {"id": "haikus/HAI-102", "kind": "poetry", "collection": "haikus", "source_path": "haikus/hai-102.md", "status": null, "poetry_type": "haiku", "alignment": "mapped", "owner": "lorelog/LLG-102", "evidence": ["policy"], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": null},
+    {"id": "haikus/HAI-MAL", "kind": "poetry", "collection": "haikus", "source_path": "haikus/hai-mal.md", "status": null, "poetry_type": "haiku", "alignment": "mapped", "owner": "lorelog/LLG-103", "evidence": ["policy"], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 1, "density_in_band": false, "coverage": null},
+    {"id": "limericks/LIM-100", "kind": "poetry", "collection": "limericks", "source_path": "limericks/lim-100.md", "status": null, "poetry_type": "limerick", "alignment": "mapped", "owner": "lorelog/LLG-100", "evidence": ["policy"], "verse_units": 1, "placeholder_units": 0, "substantive_units": 1, "malformed_units": 0, "density_in_band": true, "coverage": null},
+    {"id": "lorelog/EXCL", "kind": "source", "collection": "lorelog", "source_path": "lorelog/excl.md", "status": "published", "poetry_type": null, "alignment": null, "owner": null, "evidence": [], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": ""},
+    {"id": "lorelog/LLG-100", "kind": "source", "collection": "lorelog", "source_path": "lorelog/llg-100.md", "status": "published", "poetry_type": null, "alignment": null, "owner": null, "evidence": [], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": "haiku:present_substantive,limerick:present_substantive,aphorism:present_substantive"},
+    {"id": "lorelog/LLG-101", "kind": "source", "collection": "lorelog", "source_path": "lorelog/llg-101.md", "status": "published", "poetry_type": null, "alignment": null, "owner": null, "evidence": [], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": "haiku:present_placeholder,limerick:missing,aphorism:missing"},
+    {"id": "lorelog/LLG-102", "kind": "source", "collection": "lorelog", "source_path": "lorelog/llg-102.md", "status": "published", "poetry_type": null, "alignment": null, "owner": null, "evidence": [], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": "haiku:present_empty,limerick:missing,aphorism:missing"},
+    {"id": "lorelog/LLG-103", "kind": "source", "collection": "lorelog", "source_path": "lorelog/llg-103.md", "status": "published", "poetry_type": null, "alignment": null, "owner": null, "evidence": [], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": "haiku:malformed,limerick:missing,aphorism:missing"},
+    {"id": "lorelog/LLG-104", "kind": "source", "collection": "lorelog", "source_path": "lorelog/llg-104.md", "status": "draft", "poetry_type": null, "alignment": null, "owner": null, "evidence": [], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": ""},
+    {"id": "lorelog/noid", "kind": "source", "collection": "lorelog", "source_path": "lorelog/noid.md", "status": "published", "poetry_type": null, "alignment": null, "owner": null, "evidence": [], "verse_units": 0, "placeholder_units": 0, "substantive_units": 0, "malformed_units": 0, "density_in_band": false, "coverage": "haiku:missing,limerick:missing,aphorism:missing"}
+  ],
+  "delta": null
+}

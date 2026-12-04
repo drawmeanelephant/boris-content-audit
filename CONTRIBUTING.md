@@ -37,6 +37,9 @@ first contribution.
 
 - **Focused.** One change per PR beats one big PR every time.
 - **Tested.** `zig build test` passes before you push. If you cannot run it, say so.
+  It includes the compatibility suite; an intentional report or contract
+  change regenerates its goldens with `zig build test -Dupdate-compat` and
+  explains the golden diff (see `docs/compatibility-baselines.md`).
 - **Formatted.** CI fails unless `zig fmt --check build.zig src` passes. Run
   `zig fmt build.zig src` before you push.
 - **Honest.** Say what changed, why, and how you verified. "I didn't

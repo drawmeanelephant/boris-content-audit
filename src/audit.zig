@@ -389,7 +389,7 @@ fn walkTree(ctx: *const walk_ctx, content_dir: std.Io.Dir, pages: *std.ArrayList
         // `.iterate = true` is required on Linux: without it, iterating the
         // child fails with EBADF (macOS tolerates the missing flag; the CI
         // lane caught this).
-        const dir = if (rel.len == 0) content_dir else try content_dir.openDir(ctx.io, rel, .{ .iterate = true, .follow_symlinks = false });
+        const dir = if (rel.len == 0) content_dir else try util.openDirNoFollow(ctx.io, content_dir, rel, .{ .iterate = true });
         defer if (rel.len != 0) dir.close(ctx.io);
         var it = dir.iterate();
         while (try it.next(ctx.io)) |entry| {
@@ -427,7 +427,7 @@ pub fn discoverFiles(
     if (util.hasSymlinkComponent(io, root_dir, content_root)) return error.ContentRootSymlink;
     // `.iterate = true` is required on Linux for the walk below to list the
     // content root (macOS tolerates the missing flag; the CI lane caught this).
-    var content_dir = root_dir.openDir(io, content_root, .{ .iterate = true, .follow_symlinks = false }) catch return error.ContentRootMissing;
+    var content_dir = util.openDirNoFollow(io, root_dir, content_root, .{ .iterate = true }) catch return error.ContentRootMissing;
     defer content_dir.close(io);
 
     // Content-root-relative output path, when the output lives under content.
@@ -480,16 +480,18 @@ pub const RunOptions = struct {
     quiet: bool = false,
 };
 
+const PageBytes = struct { bytes: []u8, oversized: bool };
+
 /// Read a source file with a bounded `max_source_bytes + 1` allocation: an
 /// arbitrarily large file is never loaded into memory before it is classified
 /// as oversized. Mirrors the product reader (src/source_io.zig).
 fn readFileBounded(
     io: std.Io,
     dir: std.Io.Dir,
-    path: []const u8,
+    name: []const u8,
     allocator: std.mem.Allocator,
-) !struct { bytes: []u8, oversized: bool } {
-    var file = try dir.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+) !PageBytes {
+    var file = try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(io);
     const stat = try file.stat(io);
     const size = std.math.cast(usize, stat.size) orelse return error.SourceTooLarge;
@@ -503,6 +505,33 @@ fn readFileBounded(
     try reader.interface.readSliceAll(prefix);
     return .{ .bytes = prefix, .oversized = true };
 }
+
+/// Reads discovered pages beneath the content root. Each page directory is
+/// opened component by component without following symlinks, so a directory
+/// swapped for a symlink after discovery cannot redirect a read; the sorted
+/// page order lets one directory descriptor serve all of its pages.
+const PageReader = struct {
+    root: std.Io.Dir,
+    content_root: []const u8,
+    parent: ?std.Io.Dir = null,
+    parent_rel: []const u8 = "",
+
+    fn read(self: *PageReader, io: std.Io, gpa: std.mem.Allocator, rel: []const u8) !PageBytes {
+        const dir_rel = std.fs.path.dirname(rel) orelse "";
+        if (self.parent == null or !util.eql(self.parent_rel, dir_rel)) {
+            self.close(io);
+            const dir_path = if (dir_rel.len == 0) self.content_root else try std.fmt.allocPrint(gpa, "{s}/{s}", .{ self.content_root, dir_rel });
+            self.parent = try util.openDirNoFollow(io, self.root, dir_path, .{});
+            self.parent_rel = dir_rel;
+        }
+        return readFileBounded(io, self.parent.?, std.fs.path.basename(rel), gpa);
+    }
+
+    fn close(self: *PageReader, io: std.Io) void {
+        if (self.parent) |dir| dir.close(io);
+        self.parent = null;
+    }
+};
 
 fn collectionOfPath(rel: []const u8) []const u8 {
     if (std.mem.indexOfScalar(u8, rel, '/')) |slash| return rel[0..slash];
@@ -594,9 +623,10 @@ pub fn run(
     var records: std.ArrayList(Record) = .empty;
     errdefer records.deinit(gpa);
 
+    var pages: PageReader = .{ .root = root_dir_handle, .content_root = options.content_root };
+    defer pages.close(io);
     for (files) |rel| {
-        const file_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ options.content_root, rel });
-        const read = readFileBounded(io, root_dir_handle, file_path, gpa) catch |e| {
+        const read = pages.read(io, gpa, rel) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             try addException(&audit, gpa, .{
                 .kind = "unreadable_file",

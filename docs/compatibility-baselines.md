@@ -1,0 +1,59 @@
+# Compatibility baselines
+
+The compatibility suite pins the observable contract that later refactors
+must not change by accident: report bytes, exit classes, output ownership,
+discovery of symlinks and non-regular entries, scoped reports, and repeat
+determinism. It runs as part of `zig build test`.
+
+## What is pinned
+
+| Area | Where | How |
+|---|---|---|
+| `report.json`, `report.v2.json`, `REPORT.md` bytes | `fixtures/compat/golden/<case>/` | byte comparison per case |
+| Poetry coverage, mapping, placeholder, empty, orphan, missing target | case `poetry` (`fixtures/compat/cases/poetry/`) | golden bytes, exit 1 |
+| Scoped (`--collection`) report | case `poetry-scoped` | golden bytes, exit 1 |
+| Malformed input (unclosed, BOM, invalid UTF-8, duplicate key and id, bad status, bad id, CRLF, legacy key, bad verse shape, odd path) | case `malformed` | golden bytes, exit 1 |
+| Unicode and path display (NFC and emoji paths, NFD/RTL/zero-width titles, non-policy accented collection, Markdown/HTML metacharacters) | case `unicode` | golden bytes, exit 0 |
+| Symlinked pages and directories (inside and escaping the tree) become `skipped_entry` rows and are never read | case `symlinks` (built at test time) | golden bytes, exit 0 |
+| Byte-identical repeat runs, including `site/` | every golden case | two runs compared |
+| Exit classes 0-4 per input class | `compat: exit classes per input class` | exact exit codes |
+| Output ownership: closed artifact set, owned replacement, no stage or backup leftovers, forged marker, foreign backup | `compat: output ownership` | entry lists and survivors |
+
+The schema-v1 delta bytes stay pinned separately by `fixtures/v1-byte-compat/`
+(see its `PROVENANCE.md`).
+
+## Accidental drift and intentional evolution
+
+A drift failure names the case and artifact, prints the golden and actual
+SHA-256, prints the first difference, and writes the actual bytes to
+`.zig-cache/compat-actual/<case>/`. Compare them with:
+
+    diff -r fixtures/compat/golden/<case> .zig-cache/compat-actual/<case>
+
+Treat any unexplained difference as a regression.
+
+An intentional contract change, such as a new report field or a version
+bump, is recorded explicitly:
+
+    zig build test -Dupdate-compat
+    git diff fixtures/compat/golden
+
+Commit the regenerated goldens in the same PR as the change. The PR must
+explain each golden hunk. A change in an exit class or in ownership
+behaviour requires an edit to `src/compat.zig`, which is also reviewed.
+
+## Filed consumer baseline
+
+`fixtures/compat/filed-baseline.txt` is the poetry-report baseline for the
+Filed corpus. It is labelled by tool build, Filed commit, and policy digest,
+and records the totals and the SHA-256 of every JSON and Markdown artifact
+for the full run and the run scoped to the policy's eligible collections. The
+suite does not run it because the corpus is external. To recapture or verify
+it with a checkout of `drawmeanelephant/filed.fyi`:
+
+    zig build -Doptimize=ReleaseSafe
+    scripts/capture-filed-baseline.sh zig-out/bin/boris-content-audit ../filed.fyi /private/tmp/filed-baseline > /private/tmp/filed-baseline.txt
+    diff fixtures/compat/filed-baseline.txt /private/tmp/filed-baseline.txt
+
+The script only reads the Filed checkout. A difference is expected only when
+the tool build line, Filed commit, or policy digest also differs.

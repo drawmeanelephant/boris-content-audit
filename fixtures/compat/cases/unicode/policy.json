@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "eligible_collections": {
+    "lorelog": [
+      "haiku",
+      "limerick",
+      "aphorism"
+    ]
+  },
+  "poetry_collections": {
+    "haikus": "haiku",
+    "limericks": "limerick",
+    "aphorisms": "aphorism"
+  },
+  "excluded_statuses": [
+    "draft"
+  ],
+  "placeholder": {
+    "exact_lines": [
+      "Awaiting context"
+    ],
+    "title_prefixes": [
+      "Stub:"
+    ],
+    "case_sensitive": false
+  },
+  "density_bands": {
+    "haiku": [
+      1
+    ],
+    "limerick": [
+      1
+    ],
+    "aphorism": [
+      1
+    ]
+  },
+  "exact_mappings": {}
+}
