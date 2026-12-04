@@ -138,7 +138,11 @@ Findings are ordered like repetition findings.
 ## `findings.v1.json`
 
 The output directory holds exactly the ownership marker and
-`findings.v1.json`. The document depends only on the rule pack, the audited
+`findings.v1.json`, plus `baseline.v1.json` when `--previous-findings` is
+given (see [baselines.md](baselines.md)) and `run-cost.v1.json` when
+`--run-cost` is given (see [Run cost](#run-cost)), and
+`scan-conformance.v1.json` when `--scan-model` is given (see
+[scan-conformance.md](scan-conformance.md)). The document depends only on the rule pack, the audited
 paths and bytes, the explicit `--content-root` and `--revision` values, and
 the tool release. It contains no timestamps, host paths, or environment
 values, so repeat runs over unchanged input are byte-identical. Keys appear in
@@ -184,7 +188,8 @@ the order shown below. Every number is an integer.
        "block": "paragraph", "section": ["Blamey McTypoface Aphorisms"],
        "byte_start": 212, "byte_end": 270, "line_start": 10, "line_end": 10, "column": 87}
     ],
-    "exception": {"id": "ritual-ending-reviewed", "reason": "Deliberate house refrain."}
+    "exception": {"id": "ritual-ending-reviewed", "reason": "Deliberate house refrain."},
+    "evidence_digest": "sha256:…"
   } ],
   "exceptions": [
     {"id": "ritual-ending-reviewed", "rule_id": "aphorism-generic-endings", "finding_id": "sha256:…", "matched": true}
@@ -208,6 +213,11 @@ the order shown below. Every number is an integer.
         {"role": "embedded", "path": "mascots/004.boily-mcplaterton.md", "…": "…"}
       ]
     } ]
+  },
+  "provenance": {
+    "catalog_digest": "sha256:…", "content_digest": "sha256:…", "rule_pack_digest": "sha256:…",
+    "engine": { "release_id": "boris-content-audit/0.2.0", "findings_revision": 5, "inspection_semantics": 1,
+                "modules": [ {"module": "text.exact-duplicate-passages", "version": 1}, "…" ] }
   }
 }
 ```
@@ -229,7 +239,8 @@ Every occurrence ends with its memberships:
 | `inputs.inspection_issues` | Inspected sources with an inspection issue (`unclosed_fence`, `unclosed_comment`, `block_limit`, `section_limit`). |
 | `indexes` | The indexes the planner built, in build order. |
 | `rules[].candidate_count` | Findings that met the rule's thresholds before the per-rule cap. `findings_truncated` is true when the cap removed some. |
-| `finding_id` | SHA-256 over `rule_instance_digest`, the subject kind, and the subject text. It is stable when the rule is renamed or its severity or blocking intent changes, and when unrelated sources change. |
+| `finding_id` | SHA-256 over `rule_instance_digest`, the subject kind, and the subject text. It is stable when the rule is renamed or its severity or blocking intent changes, and when unrelated sources change. Source locations are evidence, not identity: moving a passage, or adding lines above it, keeps its finding id. |
+| `evidence_digest` | SHA-256 over the finding's evidence without byte, line, and column positions: the measurements, the distribution, the population status and listed divergences, `occurrence_count`, and each listed occurrence's path, record id, collection, block kind, section path, and memberships. Two runs with equal finding ids and equal evidence digests observed the same thing in the same records and sections. Line churn does not change it. Moving an occurrence to another section or record does. The serialization is internal; compare digests for equality only. |
 | `blocking_intent` | The rule's `blocking` flag. It is data for consumers. The engine exit status ignores it. |
 | `subject` | `passage`, `sentence`, `literal`, `character`, `population`, or `outline`, with the normalized text that the finding groups or counts. |
 | `measurements` | Module-specific integers in a fixed order (see [Modules](#modules)). |
@@ -244,6 +255,10 @@ Every occurrence ends with its memberships:
 | `occurrences[].memberships` | The populations whose member covers the occurrence's block, in population id order, with the member `role` (`standalone` or `embedded`). Empty when no evidence groups the record. |
 | `populations.declarations` | Per declaration: candidate standalone records, populations by status, resolved populations by copy, and mapping keys that name no standalone record. |
 | `populations.list` | Every population, sorted by id, with its evidence (`declared_by` is the declaring record's path, or `null` for a pack mapping) and its members. A member's span runs from its first to its last member block. `measurements` is `null` when the population is not resolved. |
+| `provenance.catalog_digest` | SHA-256 over the discovery count, the truncation flags, each catalog entry's path, status, malformed reason, record id, and collection, and each refused entry. It changes when sources appear, disappear, or change identity, and not when only their bytes change. |
+| `provenance.content_digest` | SHA-256 over each read entry's path and content SHA-256, in path order. |
+| `provenance.rule_pack_digest` | The canonical pack digest (equal to `rule_pack.digest`). |
+| `provenance.engine` | `release_id`, `findings_revision` (the row of the revision table below that this document implements), `inspection_semantics` (the shared inspection version that [instance digests](rule-pack-v1.md#canonical-form-and-digests) cover), and every native module with its version. |
 
 ### Contract evolution
 
@@ -259,9 +274,38 @@ requires a new file name and schema version (`findings.v2.json`).
 | 2 | `rules[].excluded_sources`, `rules[].stale_exclusions`, `summary.excepted_findings`, `summary.unmatched_exceptions`, `findings[].exception`, top-level `exceptions`. |
 | 3 | `occurrences[].memberships`, top-level `populations`, the `bounds` keys `max_listed_populations`, `max_listed_divergences`, and `max_alignment_cells`, and the `population.companion-copies` finding keys `population`, `divergence_count`, `divergences_listed`, and `divergences` (after `measurements`, where inventory findings have `distribution`). |
 | 4 | The `structure.section-fingerprints` module and the `outline` subject kind. No existing key changed. |
+| 5 | `findings[].evidence_digest` (after `exception`) and top-level `provenance` (after `populations`). Finding ids and instance digests did not change. |
 
 Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
 control bytes are escaped, and invalid bytes in paths use surrogate escapes.
+
+## Run cost
+
+`--run-cost` also writes `run-cost.v1.json`. It is **noncanonical**: its
+durations differ on every run, so it is never byte-stable and no other
+document depends on it. Without the flag the run reads no clock.
+
+```json
+{
+  "format": "boris-content-audit-run-cost",
+  "schema_version": 1,
+  "canonical": false,
+  "tool": {"release_id": "boris-content-audit/0.2.0", "version": "0.2.0"},
+  "volume": {"sources": 12, "inspected": 11, "source_bytes": 5120, "rules": 4, "findings": 10, "previous_findings": 11},
+  "total": {"wall_ns": 2100000, "cpu_ns": 1900000},
+  "phases": [
+    {"kind": "input", "name": "rule_pack", "wall_ns": 41000, "cpu_ns": 40000},
+    {"kind": "index", "name": "blocks", "wall_ns": 310000, "cpu_ns": 300000},
+    {"kind": "rule", "name": "cross-record-verse", "wall_ns": 52000, "cpu_ns": 50000}
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `volume` | Catalog entries, inspected sources, source bytes read, rules, current findings, and previous findings (`null` without `--previous-findings`). |
+| `total` | From the start of generic mode to the manifest, on the monotonic (`wall_ns`) and process CPU (`cpu_ns`) clocks. Publishing the output is not included. |
+| `phases` | In execution order: `input` (`rule_pack`, `previous_findings`), `catalog` (`load`), `index` (one per built index), `rule` (one per rule id), and `emit` (`findings.v1.json`, which includes identity and evidence digests, and `baseline.v1.json`). |
 
 ## Bounds
 

@@ -45,7 +45,8 @@ or `2e0`).
 `format` and `schema_version` are checked before unknown keys, so a future
 schema is reported as `unsupported_schema_version`, not as unknown keys.
 This build also reads [schema version 2](rule-pack-v2.md), which adds scoped
-exclusions and reviewed exceptions.
+exclusions and reviewed exceptions, and [schema version 3](rule-pack-v3.md),
+which adds continuity declarations.
 
 ### Rule
 
@@ -143,7 +144,7 @@ exits 4 for a missing, unreadable, or rejected rule pack.
 | `out_of_range` | An integer or list length is outside its range. |
 | `too_many` | A list, or the document (over 1 MiB), exceeds its bound. |
 | `unsupported_format` | `format` is not `boris-content-audit-rule-pack`. |
-| `unsupported_schema_version` | `schema_version` is not an integer this build reads (`1` or `2`). |
+| `unsupported_schema_version` | `schema_version` is not an integer this build reads (`1`, `2`, or `3`). |
 | `unknown_module` | No native module has that name. |
 | `unsupported_module_version` | The pack pins a module version this build does not implement. |
 | `duplicate_entry` | A list repeats an entry. |
@@ -170,3 +171,18 @@ Each rule has an **instance digest**: the SHA-256 of
 covers behavior only. Renaming a rule or changing its `description`,
 `severity`, or `blocking` keeps the instance digest, so findings stay
 comparable across metadata edits.
+
+The digest covers everything that can change what a rule measures:
+
+| Input | How the digest covers it |
+| --- | --- |
+| Module id and version | `module` and `module_version`. A module's normalization (for example passage whitespace rules or sentence segmentation) is part of its version: a change that can alter findings for unchanged input bumps `module_version`. |
+| Parameters | `params`, canonicalized with every default written out. Normalization switches such as `ignore_emphasis` and `case_sensitive` are parameters. |
+| Effective scope | `scope` with defaults resolved, sorted collections, block kinds in vocabulary order, and (schema 2) exclusions. A population declaration a rule reads is embedded in its params. |
+| Shared inspection semantics | Block classification, section paths, and the content mask have their own version (`inspection_semantics` in the findings provenance, currently 1). Version 1 is omitted from the canonical object, so existing digests are unchanged. A later version adds `"inspection_semantics":N`, which changes every instance digest at once. |
+
+The rule `id` is deliberately outside the digest, and a rule has no
+separate version: its behavior is fully described by the module version,
+parameters, and scope. A deliberate migration from one instance to another is
+declared, never inferred (see the baseline comparison in
+[generic-audit.md](generic-audit.md)).
