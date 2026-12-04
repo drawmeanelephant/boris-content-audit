@@ -20,6 +20,8 @@ when they read an index.
 | `passages` | `blocks` | Every block of two or more lines, with normalized exact text. |
 | `sentences` | `content_mask` | Sentences segmented from the mask. |
 | `populations` | `blocks` | Declared [populations](populations.md), resolved and aligned. Built when the pack declares populations. |
+| `words` | `content_mask` | Word tokens per source, with sentence breaks, and a line-start table. |
+| `inlines` | `blocks` | Inline constructs per source (links, images, autolinks, wiki links, reference links and definitions, code spans, inline HTML and comments), with their targets. |
 
 | Module | Reads |
 | --- | --- |
@@ -29,6 +31,11 @@ when they read an index.
 | `text.punctuation-inventory` | `content_mask` |
 | `population.companion-copies` | `populations` |
 | `structure.section-fingerprints` | `blocks` |
+| `text.phrase-frequency` | `words` |
+| `text.near-duplicate-passages` | `words` |
+| `text.link-inventory` | `inlines` |
+| `structure.formatting-composition` | `content_mask`, `inlines` |
+| `text.placeholder-literals` | `content_mask` |
 
 For example, a pack that has only inventory rules never segments sentences.
 
@@ -135,6 +142,171 @@ structure shape such as `#\n##\n##`.
 Measurements: `occurrences`, `records`, `collections`, `headings`, `bytes`.
 Findings are ordered like repetition findings.
 
+### Words
+
+The `words` index splits the content mask of every block into words. A word
+is a maximal run of word characters (as defined for `text.literal-inventory`
+below), and a single `'` or U+2019 between two word characters stays inside
+the word, so `don’t` is one word and `well-known` is two. A word has a
+sentence break before it when it opens its block or when a `.`, `!`, `?`, or
+`…` lies between it and the previous word. The index stores at most 250,000
+words per source; a source over the bound is reported by every rule that
+reads it (see `limits_reached`).
+
+### `text.phrase-frequency` v1
+
+A phrase is `n` consecutive words of one in-scope block with no sentence
+break between them. Line breaks inside a block do not break a phrase. The
+key is the words joined by one space, ASCII case-folded unless
+`case_sensitive` is true. Phrases over 256 bytes are not counted. A finding
+is a key with at least `min_occurrences` occurrences in at least
+`min_records` records. Each occurrence spans the original bytes from the
+first word's start to the last word's end.
+
+Measurements: `occurrences`, `records`, `collections`, `words` (`n`),
+`bytes` (of the key), `inspected_bytes`, and `per_million_bytes`. The
+finding has the same per-collection `distribution` as the inventories.
+Findings are ordered like repetition findings.
+
+The module counts at most 1,000,000 distinct phrases per rule. After that,
+unseen phrases are not counted, and the rule reports the bound
+`max_distinct_phrases` with the number of occurrences it could not count.
+The occurrence lists come from a second scan for the kept phrases only, so
+memory grows with distinct phrases, never with occurrences.
+
+### `text.placeholder-literals` v1
+
+The module finds placeholder text in the content mask of in-scope blocks
+and groups the matches by their exact text. The classes are closed shapes,
+not patterns a pack can write:
+
+| Class | Matches |
+| --- | --- |
+| `todo_markers` | The whole words `TODO`, `TBD`, `TBA`, `FIXME`, `XXX`, and `TK`, case-sensitive. `Todo` and `TODOS` do not match. |
+| `lorem_ipsum` | `lorem ipsum`, ASCII case-insensitive, at word boundaries. |
+| `template_tokens` | `{{ … }}` or `{% … %}` on one line, at most 128 bytes. |
+| `bracket_placeholders` | `[ … ]` on one line, at most 128 bytes, with no nested `[`, whose content has at least two ASCII capitals and no ASCII lowercase letter (`[TK]`, `[INSERT NAME]`), or is `citation needed` in any ASCII case. Link text is masked, so links never match. |
+
+Each of `literals` matches exactly, and an edge that is a word character
+must not continue a word in the text. A finding is a matched text in at
+least `min_records` records. Measurements: `occurrences`, `records`,
+`collections`, `bytes`. Findings are ordered like repetition findings.
+
+### `text.near-duplicate-passages` v1
+
+A passage is one in-scope block with at least `min_words` words. Its text
+is its words joined by one space, ASCII case-folded unless `case_sensitive`
+is true, so blocks that differ only in punctuation, markup, case, or line
+breaks have the same text. Blocks with the same text are one text with
+several occurrences: exact repetition is what `text.exact-duplicate-passages`
+measures, so a text is never paired with itself.
+
+A text's shingles are its runs of `shingle_words` consecutive words, hashed
+with 64-bit Wyhash (seed 0). Similarity is the Jaccard index of two texts'
+shingle sets: shared shingles × 100 / shingles in either, floored. A finding
+is a pair of texts with at least `min_similarity` that occur in at least two
+records.
+
+Candidate generation is bounded and never compares all pairs:
+
+1. Each text's sketch is its 32 smallest shingle hashes.
+2. Texts that share a sketch hash meet in that hash's bucket. A bucket with
+   more than 64 texts is skipped (`max_bucket_texts`): a shingle that common
+   is boilerplate.
+3. Pairs in the same bucket count their shared sketch hashes. At most
+   1,000,000 distinct pairs are tracked (`max_candidate_pairs`).
+4. Pairs that share at least two sketch hashes are candidates. At most
+   200,000 are measured (`max_compared_pairs`), most shared hashes first,
+   then by text id.
+5. Every measured pair's similarity is computed exactly over the full
+   shingle sets.
+
+Passages with more than 2,000 words are not compared (`max_passage_words`).
+Every bound that removes work is reported in `limits_reached`.
+
+The subject kind is `passage_pair`, and its text is the two texts in byte
+order, separated by a line that holds only `≈` (U+2248). The occurrences are
+every block of both texts, in path order. Measurements: `occurrences`,
+`records`, `words_a`, `words_b`, `shingles_a`, `shingles_b`,
+`shared_shingles`, `similarity_percent`, and `containment_percent` (shared
+shingles × 100 / the smaller set). After `measurements`, the finding lists
+its evidence:
+
+```json
+"match_count": 4, "matches_listed": 4,
+"matches": [
+  {"side": "a", "words": 20, "path": "notes/n-002.md", "…": "…", "byte_start": 62, "byte_end": 166, "line_start": 8, "line_end": 9, "column": 1}
+]
+```
+
+A match is a maximal run of words in the first block of one side (`a` or
+`b`, the subject order) that is covered by shingles the other side also has.
+So the unmatched bytes between matches are exactly what differs. At most
+128 matches are listed; `match_count` is exact.
+
+Findings are ordered by similarity (descending), shared shingles
+(descending), then subject bytes.
+
+### Inline constructs
+
+The `inlines` index runs the same inline scan as the content mask, so it
+records exactly the constructs that the mask hides or unwraps, in blocks
+other than code, comment, and HTML blocks:
+
+| Kind | Form | Target |
+| --- | --- | --- |
+| `link` | `[text](target)` | `target` |
+| `image` | `![alt](target)` | `target` |
+| `reference_link` | `[text][label]`, `[text][]` | `label`, or `text` for `[text][]` |
+| `reference_definition` | A paragraph line `[label]: target` with up to three leading spaces | `target` |
+| `wiki_link` | `[[target]]`, `[[target\|label]]` | `target` |
+| `autolink` | `<scheme:…>` (a 2–32 byte scheme) or `<local@host>`, without spaces | the text between `<` and `>` |
+| `code_span`, `html`, `comment` | Inline code, inline tags, inline `<!-- -->` | none |
+
+Link targets contain no whitespace, so `[text](target "title")` is not a
+link: the mask leaves it as prose too.
+
+### `text.link-inventory` v1
+
+The module groups the in-scope links of the selected `kinds` by their
+target exactly as written. It never resolves, normalizes, or fetches a
+target: `../r.md` and `r.md` are different targets, and no network is used.
+A finding is a target with at least `min_occurrences` occurrences. Each
+occurrence spans the whole construct. Measurements: `occurrences`,
+`records`, `collections`, `bytes`, then one count per selected kind, in the
+kind order above. Findings are ordered like repetition findings. The
+subject kind is `link_target`.
+
+Resolving relative targets against the catalog (broken internal links) is
+deferred: it needs a site's URL and permalink rules, which belong in a rule
+pack schema that does not exist yet.
+
+### `structure.formatting-composition` v1
+
+The module counts formatting in in-scope blocks: one `block.*` feature per
+block kind (each in-scope block counts once), and these inline features:
+
+| Feature | Counted from |
+| --- | --- |
+| `inline.code_span`, `inline.link`, `inline.image`, `inline.autolink`, `inline.wiki_link`, `inline.reference_link`, `inline.html` | the `inlines` index |
+| `inline.emphasis`, `inline.strong`, `inline.strikethrough` | delimiter runs of `*`, `_`, and `~~` in the content mask |
+| `inline.hard_break` | a line that is not its block's last and ends with two or more spaces or a backslash, in paragraphs, block quotes, and list items |
+
+Emphasis uses a bounded delimiter stack (64 open runs per block), not
+CommonMark's full algorithm: a run that can open is pushed, and a run that
+can close pairs with the nearest open run of the same character. A run can
+open when the next character is not whitespace and close when the previous
+one is not; `_` also needs a non-alphanumeric character on the outer side,
+so `snake_case_word` is not emphasis. One delimiter is emphasis, two strong,
+three both. Inline features are not counted in code, comment, or HTML
+blocks.
+
+The module emits one finding per selected feature, including features with
+zero occurrences, in the order of the `features` vocabulary. The subject
+kind is `feature`. Findings have the inventory measurements and
+per-collection `distribution`, so composition compares across collections.
+Emphasis occurrences are listed in offset order.
+
 ## `findings.v1.json`
 
 The output directory holds exactly the ownership marker and
@@ -171,7 +343,8 @@ the order shown below. Every number is an integer.
   "rules": [ { "id": "…", "module": "…", "module_version": 1, "instance_digest": "sha256:…",
                "severity": "warning", "blocking_intent": true,
                "finding_count": 2, "candidate_count": 2, "findings_truncated": false,
-               "excluded_sources": 0, "stale_exclusions": [] } ],
+               "excluded_sources": 0, "stale_exclusions": [],
+               "limits_reached": [{"bound": "max_occurrences_per_finding", "count": 1}] } ],
   "summary": { "findings": 11, "blocking_intent_findings": 2, "truncated_rules": 0,
                "excepted_findings": 1, "unmatched_exceptions": 0 },
   "findings": [ {
@@ -242,13 +415,14 @@ Every occurrence ends with its memberships:
 | `finding_id` | SHA-256 over `rule_instance_digest`, the subject kind, and the subject text. It is stable when the rule is renamed or its severity or blocking intent changes, and when unrelated sources change. Source locations are evidence, not identity: moving a passage, or adding lines above it, keeps its finding id. |
 | `evidence_digest` | SHA-256 over the finding's evidence without byte, line, and column positions: the measurements, the distribution, the population status and listed divergences, `occurrence_count`, and each listed occurrence's path, record id, collection, block kind, section path, and memberships. Two runs with equal finding ids and equal evidence digests observed the same thing in the same records and sections. Line churn does not change it. Moving an occurrence to another section or record does. The serialization is internal; compare digests for equality only. |
 | `blocking_intent` | The rule's `blocking` flag. It is data for consumers. The engine exit status ignores it. |
-| `subject` | `passage`, `sentence`, `literal`, `character`, `population`, or `outline`, with the normalized text that the finding groups or counts. |
+| `subject` | `passage`, `sentence`, `literal`, `character`, `population`, `outline`, `phrase`, `placeholder`, `passage_pair`, `link_target`, or `feature`, with the normalized text that the finding groups or counts. |
 | `measurements` | Module-specific integers in a fixed order (see [Modules](#modules)). |
 | `distribution` | Inventory modules only: one row per in-scope collection, sorted by name. Each row has `collection`, `occurrences`, `records`, `inspected_bytes`, and `per_million_bytes`. |
 | `occurrences[]` | Exact locations in the original file: content-root-relative `path`, `record_id` (explicit or path-derived id, or `null`), `collection`, the block kind, the heading `section` path, the byte span `[byte_start, byte_end)`, the 1-based inclusive line range, and the 1-based byte `column` of `byte_start`. |
 | `occurrences_listed` | The number of listed occurrences. It is less than `occurrence_count` only when the 500-location cap applies. |
 | `rules[].excluded_sources` | Catalog entries that the rule's [scoped exclusions](rule-pack-v2.md#scoped-exclusions) removed from that rule. |
 | `rules[].stale_exclusions` | Exclusion entries that matched no catalog entry: paths first, then record ids, each sorted. |
+| `rules[].limits_reached` | Every bound that removed evidence from the rule, with a count in the bound's unit: `max_findings_per_rule` (findings dropped), `max_occurrences_per_finding` (findings whose occurrence list was cut), then module bounds such as `max_distinct_phrases` (occurrences not counted) and `max_words_per_source` (in-scope sources whose words were cut). Empty when the result is complete. |
 | `exception` | The [reviewed exception](rule-pack-v2.md#reviewed-exceptions) for this finding, or `null`. The finding and its measurements are unchanged. |
 | `summary.excepted_findings` | Findings that have an exception. They are still counted in `findings` and `blocking_intent_findings`. |
 | `exceptions` | Every exception in the pack, sorted by id, with `matched` false when no emitted finding has that rule and finding id. |
@@ -275,6 +449,9 @@ requires a new file name and schema version (`findings.v2.json`).
 | 3 | `occurrences[].memberships`, top-level `populations`, the `bounds` keys `max_listed_populations`, `max_listed_divergences`, and `max_alignment_cells`, and the `population.companion-copies` finding keys `population`, `divergence_count`, `divergences_listed`, and `divergences` (after `measurements`, where inventory findings have `distribution`). |
 | 4 | The `structure.section-fingerprints` module and the `outline` subject kind. No existing key changed. |
 | 5 | `findings[].evidence_digest` (after `exception`) and top-level `provenance` (after `populations`). Finding ids and instance digests did not change. |
+| 6 | `rules[].limits_reached`, the `words` index, the `text.phrase-frequency` and `text.placeholder-literals` modules, the `phrase` and `placeholder` subject kinds, and the `bounds` keys `max_words_per_source`, `max_distinct_phrases`, `max_phrase_bytes`, and `max_placeholder_bytes`. Existing finding ids, instance digests, and evidence digests did not change. |
+| 7 | The `text.near-duplicate-passages` module, the `passage_pair` subject kind, its finding keys `match_count`, `matches_listed`, and `matches` (after `measurements`), and the `bounds` keys `max_passage_words`, `near_sketch_size`, `max_bucket_texts`, `max_candidate_pairs`, `max_compared_pairs`, and `max_listed_matches`. The evidence digest covers matches only for findings that have them. |
+| 8 | The `inlines` index, the `text.link-inventory` and `structure.formatting-composition` modules, and the `link_target` and `feature` subject kinds. |
 
 Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
 control bytes are escaped, and invalid bytes in paths use surrogate escapes.
@@ -292,11 +469,18 @@ document depends on it. Without the flag the run reads no clock.
   "canonical": false,
   "tool": {"release_id": "boris-content-audit/0.2.0", "version": "0.2.0"},
   "volume": {"sources": 12, "inspected": 11, "source_bytes": 5120, "rules": 4, "findings": 10, "previous_findings": 11},
-  "total": {"wall_ns": 2100000, "cpu_ns": 1900000},
+  "total": {"wall_ns": 2100000, "cpu_ns": 1900000, "alloc_bytes": 7340032, "peak_rss_bytes": 19922944},
   "phases": [
-    {"kind": "input", "name": "rule_pack", "wall_ns": 41000, "cpu_ns": 40000},
-    {"kind": "index", "name": "blocks", "wall_ns": 310000, "cpu_ns": 300000},
-    {"kind": "rule", "name": "cross-record-verse", "wall_ns": 52000, "cpu_ns": 50000}
+    {"kind": "input", "name": "rule_pack", "wall_ns": 41000, "cpu_ns": 40000, "alloc_bytes": 8192, "peak_rss_bytes": 1638400},
+    {"kind": "index", "name": "blocks", "wall_ns": 310000, "cpu_ns": 300000, "alloc_bytes": 524288, "peak_rss_bytes": 4718592},
+    {"kind": "rule", "name": "cross-record-verse", "wall_ns": 52000, "cpu_ns": 50000, "alloc_bytes": 65536, "peak_rss_bytes": 5242880}
+  ],
+  "modules": [
+    {"module": "text.exact-duplicate-passages", "rules": 1, "wall_ns": 52000, "cpu_ns": 50000, "alloc_bytes": 65536}
+  ],
+  "indexes": [
+    {"index": "blocks", "builds": 1, "consumers": 4},
+    {"index": "passages", "builds": 1, "consumers": 1}
   ]
 }
 ```
@@ -304,19 +488,49 @@ document depends on it. Without the flag the run reads no clock.
 | Field | Meaning |
 | --- | --- |
 | `volume` | Catalog entries, inspected sources, source bytes read, rules, current findings, and previous findings (`null` without `--previous-findings`). |
-| `total` | From the start of generic mode to the manifest, on the monotonic (`wall_ns`) and process CPU (`cpu_ns`) clocks. Publishing the output is not included. |
-| `phases` | In execution order: `input` (`rule_pack`, `previous_findings`), `catalog` (`load`), `index` (one per built index), `rule` (one per rule id), and `emit` (`findings.v1.json`, which includes identity and evidence digests, and `baseline.v1.json`). |
+| `total` | From the start of generic mode to the manifest, on the monotonic (`wall_ns`) and process CPU (`cpu_ns`) clocks, the bytes requested from the run allocator (`alloc_bytes`), and the process's peak resident set (`peak_rss_bytes`, `null` where the platform does not report it). Publishing the output is not included. |
+| `phases` | In execution order: `input` (`rule_pack`, `previous_findings`), `catalog` (`load`), `index` (one per built index), `rule` (one per rule id), and `emit` (`findings.v1.json`, which includes identity and evidence digests, and `baseline.v1.json`). Each phase has its durations, the bytes it requested from the run allocator, and the peak resident set when it ended. The run allocator is an arena, so `alloc_bytes` is also what the phase retained. |
+| `modules` | Rule phases summed per module, in first-rule order: the rules that ran it, and their durations and allocated bytes. |
+| `indexes` | Every built index in build order: `builds` (corpus-wide constructions, always 1) and `consumers` (rules that read it directly or through an index built from it). Rules that share an index share one construction. |
+
+`modules` and `indexes`, and the `alloc_bytes` and `peak_rss_bytes` keys,
+were added without a schema change; readers ignore keys they do not know.
+Byte counting wraps the run allocator only when `--run-cost` is given.
 
 ## Bounds
 
 | Bound | Value | Behavior when reached |
 | --- | --- | --- |
-| Occurrence locations per finding | 500 | The first 500 in path/offset order are listed. Counts stay exact. |
+| Occurrence locations per finding | 500 | The first 500 in path/offset order are listed. Counts stay exact. Modules keep only the listed occurrences in memory, so a subject repeated 100,000 times costs as much as one repeated 500 times. |
 | Findings per rule | 5,000 | The first 5,000 in module order are kept. The rule reports its candidate count. |
 | Sentence length | 1,024 bytes | Longer sentences are not indexed. |
 | Populations listed | 50,000 | The first 50,000 in id order are listed. `population_count` stays exact. |
 | Divergences per population finding | 500 | The first 500 in alignment order are listed. `divergence_count` stays exact. |
 | Alignment table | 4,000,000 cells | The population's copy is `comparison_limit`. |
+| Words per source | 250,000 | Later words are not indexed. Rules that read words report `max_words_per_source`. |
+| Distinct phrases per rule | 1,000,000 | Unseen phrases are not counted. The rule reports `max_distinct_phrases`. |
+| Phrase key | 256 bytes | Longer phrases are not counted. |
+| Template token or bracket placeholder | 128 bytes | Longer spans do not match. |
+| Near-duplicate passage | 2,000 words | Longer passages are not compared (`max_passage_words`). |
+| Near-duplicate bucket | 64 texts | The bucket is skipped (`max_bucket_texts`). |
+| Near-duplicate candidate pairs | 1,000,000 tracked, 200,000 measured | Further pairs are not tracked (`max_candidate_pairs`) or not measured (`max_compared_pairs`). |
+| Matches per near-duplicate finding | 128 | The first 128 are listed. `match_count` stays exact. |
 
 Source, block, and section bounds are in
 [source-inspection.md](source-inspection.md).
+
+### Adversarial input
+
+The test `adversarial fanout, long lines, and malformed sources finish
+within documented bounds` (in `src/modules.zig`) runs every text and structure module over 20
+sources that each repeat one passage 5,000 times, a single 1 MiB line with
+170,000 matches, and sources that exceed the block and section bounds,
+leave a fence open, hold NUL bytes, nest 100,000 quote markers, or open
+70,000 unmatched inline constructs. It requires every listed occurrence cap
+to hold, every bound to be reported as an inspection issue, each rule to
+allocate less than 1 MiB, and the run to finish in under 60 seconds in a
+debug build.
+
+Every index and module is linear in the bytes it reads, plus sorting its
+findings. No module compares every pair of records: near-duplicate
+candidates come from capped sketch buckets.

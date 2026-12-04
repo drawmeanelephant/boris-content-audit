@@ -43,6 +43,9 @@ pub const max_relation_kinds: usize = 32;
 pub const max_mappings: usize = 100_000;
 pub const max_record_id_bytes: usize = 255;
 pub const max_continuity: usize = max_rules;
+pub const max_phrase_words: u32 = 8;
+/// Passages with more words are not compared for near duplication.
+pub const max_passage_words: u32 = 2_000;
 
 /// Native module registry. A module's version changes whenever the findings
 /// it emits for unchanged input and parameters could change.
@@ -53,6 +56,11 @@ pub const ModuleId = enum {
     punctuation_inventory,
     companion_copies,
     section_fingerprints,
+    phrase_frequency,
+    placeholder_literals,
+    near_duplicate_passages,
+    link_inventory,
+    formatting_composition,
 
     pub fn name(self: ModuleId) []const u8 {
         return switch (self) {
@@ -62,12 +70,17 @@ pub const ModuleId = enum {
             .punctuation_inventory => "text.punctuation-inventory",
             .companion_copies => "population.companion-copies",
             .section_fingerprints => "structure.section-fingerprints",
+            .phrase_frequency => "text.phrase-frequency",
+            .placeholder_literals => "text.placeholder-literals",
+            .near_duplicate_passages => "text.near-duplicate-passages",
+            .link_inventory => "text.link-inventory",
+            .formatting_composition => "structure.formatting-composition",
         };
     }
 
     pub fn version(self: ModuleId) u32 {
         return switch (self) {
-            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints => 1,
+            .exact_duplicate_passages, .repeated_sentences, .literal_inventory, .punctuation_inventory, .companion_copies, .section_fingerprints, .phrase_frequency, .placeholder_literals, .near_duplicate_passages, .link_inventory, .formatting_composition => 1,
         };
     }
 
@@ -173,6 +186,99 @@ pub const SectionFingerprints = struct {
     titles: bool = true,
 };
 
+pub const PhraseFrequency = struct {
+    /// Words per phrase.
+    n: u32 = 3,
+    min_occurrences: u32 = 3,
+    min_records: u32 = 2,
+    case_sensitive: bool = false,
+};
+
+/// Built-in placeholder shapes. See docs/generic-audit.md.
+pub const PlaceholderClass = enum {
+    todo_markers,
+    lorem_ipsum,
+    template_tokens,
+    bracket_placeholders,
+
+    pub fn parse(s: []const u8) ?PlaceholderClass {
+        return std.meta.stringToEnum(PlaceholderClass, s);
+    }
+};
+
+pub const PlaceholderClasses = std.EnumSet(PlaceholderClass);
+
+pub const PlaceholderLiterals = struct {
+    classes: PlaceholderClasses = .full,
+    /// Extra case-sensitive literals, sorted by byte order, unique.
+    literals: []const []const u8 = &.{},
+    min_records: u32 = 1,
+};
+
+pub const NearDuplicatePassages = struct {
+    /// Passages (in-scope blocks) with fewer words are not compared.
+    min_words: u32 = 12,
+    /// Words per shingle.
+    shingle_words: u32 = 4,
+    /// Minimum shingle-set Jaccard similarity, in percent.
+    min_similarity: u32 = 70,
+    case_sensitive: bool = false,
+};
+
+/// Link kinds the link inventory can select, in canonical order.
+pub const LinkKind = enum {
+    link,
+    image,
+    autolink,
+    wiki_link,
+    reference_link,
+    reference_definition,
+
+    pub fn parse(s: []const u8) ?LinkKind {
+        return std.meta.stringToEnum(LinkKind, s);
+    }
+};
+
+pub const LinkKinds = std.EnumSet(LinkKind);
+
+pub const LinkInventory = struct {
+    kinds: LinkKinds = .full,
+    min_occurrences: u32 = 1,
+};
+
+/// Formatting features, in canonical (and output) order.
+pub const Feature = enum {
+    @"block.paragraph",
+    @"block.heading",
+    @"block.blockquote",
+    @"block.list_item",
+    @"block.table",
+    @"block.code",
+    @"block.html",
+    @"block.comment",
+    @"inline.emphasis",
+    @"inline.strong",
+    @"inline.strikethrough",
+    @"inline.code_span",
+    @"inline.link",
+    @"inline.image",
+    @"inline.autolink",
+    @"inline.wiki_link",
+    @"inline.reference_link",
+    @"inline.html",
+    @"inline.hard_break",
+
+    pub fn parse(s: []const u8) ?Feature {
+        return std.meta.stringToEnum(Feature, s);
+    }
+};
+
+pub const Features = std.EnumSet(Feature);
+
+pub const FormattingComposition = struct {
+    features: Features = .full,
+};
+
 pub const Params = union(ModuleId) {
     exact_duplicate_passages: ExactDuplicatePassages,
     repeated_sentences: RepeatedSentences,
@@ -180,6 +286,11 @@ pub const Params = union(ModuleId) {
     punctuation_inventory: PunctuationInventory,
     companion_copies: CompanionCopies,
     section_fingerprints: SectionFingerprints,
+    phrase_frequency: PhraseFrequency,
+    placeholder_literals: PlaceholderLiterals,
+    near_duplicate_passages: NearDuplicatePassages,
+    link_inventory: LinkInventory,
+    formatting_composition: FormattingComposition,
 };
 
 /// One configured standalone-to-host mapping: explicit companion evidence.
@@ -667,7 +778,100 @@ fn parseParams(ctx: *Ctx, module: ModuleId, v: ?std.json.Value, path: []const u8
                 .titles = try o.optBool("titles", true),
             } };
         },
+        .phrase_frequency => {
+            try o.closed(&.{ "n", "min_occurrences", "min_records", "case_sensitive" });
+            return .{ .phrase_frequency = .{
+                .n = try o.optIntIn("n", 3, 2, max_phrase_words),
+                .min_occurrences = try o.optIntIn("min_occurrences", 3, 2, 1_000_000),
+                .min_records = try o.optIntIn("min_records", 2, 1, 100_000),
+                .case_sensitive = try o.optBool("case_sensitive", false),
+            } };
+        },
+        .near_duplicate_passages => {
+            try o.closed(&.{ "min_words", "shingle_words", "min_similarity", "case_sensitive" });
+            const shingle_words = try o.optIntIn("shingle_words", 4, 2, max_phrase_words);
+            const min_words = try o.optIntIn("min_words", 12, 4, max_passage_words);
+            if (min_words < shingle_words) return ctx.fail(try ctx.child(path, "min_words"), .out_of_range, "expected integer in {d}..{d} (at least shingle_words), found {d}", .{ shingle_words, max_passage_words, min_words });
+            return .{ .near_duplicate_passages = .{
+                .min_words = min_words,
+                .shingle_words = shingle_words,
+                .min_similarity = try o.optIntIn("min_similarity", 70, 1, 100),
+                .case_sensitive = try o.optBool("case_sensitive", false),
+            } };
+        },
+        .link_inventory => {
+            try o.closed(&.{ "kinds", "min_occurrences" });
+            return .{ .link_inventory = .{
+                .kinds = try enumSetField(LinkKind, o, "kinds", "link, image, autolink, wiki_link, reference_link, reference_definition"),
+                .min_occurrences = try o.optIntIn("min_occurrences", 1, 1, 1_000_000),
+            } };
+        },
+        .formatting_composition => {
+            try o.closed(&.{"features"});
+            return .{ .formatting_composition = .{ .features = try enumSetField(Feature, o, "features", "a feature name listed in docs/rule-pack-v1.md") } };
+        },
+        .placeholder_literals => {
+            try o.closed(&.{ "classes", "literals", "min_records" });
+            var classes: PlaceholderClasses = .full;
+            if (o.get("classes")) |cv| {
+                classes = .empty;
+                const items = try o.array("classes", cv, 0, std.meta.tags(PlaceholderClass).len);
+                const cpath = try ctx.child(path, "classes");
+                for (items, 0..) |item, i| {
+                    const ipath = try ctx.index(cpath, i);
+                    if (item != .string) return ctx.fail(ipath, .wrong_type, "expected string, found {s}", .{typeName(item)});
+                    const c = PlaceholderClass.parse(item.string) orelse return ctx.fail(ipath, .invalid_value, "expected one of todo_markers, lorem_ipsum, template_tokens, bracket_placeholders", .{});
+                    if (classes.contains(c)) return ctx.fail(cpath, .duplicate_entry, "entry \"{s}\" appears more than once", .{item.string});
+                    classes.insert(c);
+                }
+            }
+            var literals: [][]const u8 = &.{};
+            if (o.get("literals") != null) {
+                literals = try stringList(o, "literals", 0, max_literals);
+                const lpath = try ctx.child(path, "literals");
+                for (literals, 0..) |lit, i| {
+                    if (lit.len == 0 or lit.len > max_literal_bytes or hasControl(lit) or lit[0] == ' ' or lit[lit.len - 1] == ' ')
+                        return ctx.fail(try ctx.index(lpath, i), .invalid_value, "expected 1..{d} bytes without control characters or edge spaces", .{max_literal_bytes});
+                }
+                try sortUnique(o, "literals", literals, util.eql);
+            }
+            if (classes.count() == 0 and literals.len == 0) return ctx.fail(try ctx.child(path, "classes"), .out_of_range, "expected at least one class or literal", .{});
+            return .{ .placeholder_literals = .{
+                .classes = classes,
+                .literals = literals,
+                .min_records = try o.optIntIn("min_records", 1, 1, 100_000),
+            } };
+        },
     }
+}
+
+/// An optional list of unique enum names; absent means every name, and an
+/// empty list is rejected.
+fn enumSetField(comptime E: type, o: Obj, key: []const u8, comptime expected: []const u8) Error!std.EnumSet(E) {
+    const v = o.get(key) orelse return .full;
+    const items = try o.array(key, v, 1, std.meta.tags(E).len);
+    const path = try o.ctx.child(o.path, key);
+    var set: std.EnumSet(E) = .empty;
+    for (items, 0..) |item, i| {
+        const ipath = try o.ctx.index(path, i);
+        if (item != .string) return o.ctx.fail(ipath, .wrong_type, "expected string, found {s}", .{typeName(item)});
+        const e = E.parse(item.string) orelse return o.ctx.fail(ipath, .invalid_value, "expected " ++ expected, .{});
+        if (set.contains(e)) return o.ctx.fail(path, .duplicate_entry, "entry \"{s}\" appears more than once", .{item.string});
+        set.insert(e);
+    }
+    return set;
+}
+
+fn appendEnumSet(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, comptime E: type, set: std.EnumSet(E)) !void {
+    try buf.append(gpa, '[');
+    var first = true;
+    for (std.meta.tags(E)) |e| {
+        if (!set.contains(e)) continue;
+        if (!first) try buf.append(gpa, ',');
+        first = false;
+        try util.appendJsonString(buf, gpa, @tagName(e));
+    }
+    try buf.append(gpa, ']');
 }
 
 fn validRecordId(s: []const u8) bool {
@@ -1050,6 +1254,31 @@ fn appendParams(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, params: Params,
             try buf.print(gpa, "],\"report\":\"{s}\"}}", .{@tagName(p.report)});
         },
         .section_fingerprints => |p| try buf.print(gpa, "{{\"max_level\":{d},\"min_level\":{d},\"min_records\":{d},\"titles\":{}}}", .{ p.max_level, p.min_level, p.min_records, p.titles }),
+        .phrase_frequency => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"min_occurrences\":{d},\"min_records\":{d},\"n\":{d}}}", .{ p.case_sensitive, p.min_occurrences, p.min_records, p.n }),
+        .near_duplicate_passages => |p| try buf.print(gpa, "{{\"case_sensitive\":{},\"min_similarity\":{d},\"min_words\":{d},\"shingle_words\":{d}}}", .{ p.case_sensitive, p.min_similarity, p.min_words, p.shingle_words }),
+        .link_inventory => |p| {
+            try buf.appendSlice(gpa, "{\"kinds\":");
+            try appendEnumSet(buf, gpa, LinkKind, p.kinds);
+            try buf.print(gpa, ",\"min_occurrences\":{d}}}", .{p.min_occurrences});
+        },
+        .formatting_composition => |p| {
+            try buf.appendSlice(gpa, "{\"features\":");
+            try appendEnumSet(buf, gpa, Feature, p.features);
+            try buf.append(gpa, '}');
+        },
+        .placeholder_literals => |p| {
+            try buf.appendSlice(gpa, "{\"classes\":[");
+            var first = true;
+            for (std.meta.tags(PlaceholderClass)) |c| {
+                if (!p.classes.contains(c)) continue;
+                if (!first) try buf.append(gpa, ',');
+                first = false;
+                try util.appendJsonString(buf, gpa, @tagName(c));
+            }
+            try buf.appendSlice(gpa, "],\"literals\":");
+            try appendStringArray(buf, gpa, p.literals);
+            try buf.print(gpa, ",\"min_records\":{d}}}", .{p.min_records});
+        },
     }
 }
 
@@ -1588,6 +1817,67 @@ test "section fingerprints params are range checked" {
     try expectRejected(try packWith(a,
         \\{"id":"outline","module":"structure.section-fingerprints","module_version":1,"scope":{"blocks":["heading"]}}
     ), "$.rules[0].scope.blocks", .invalid_value);
+}
+
+test "phrase and placeholder params canonicalize and are range checked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+    const pack = try parse(a, try packWith(a,
+        \\{"id":"p","module":"text.phrase-frequency","module_version":1},
+        \\{"id":"q","module":"text.placeholder-literals","module_version":1},
+        \\{"id":"r","module":"text.placeholder-literals","module_version":1,"params":{"classes":["template_tokens","todo_markers"],"literals":["ZZ","AA"]}}
+    ), &diag);
+    try std.testing.expectEqualStrings(
+        \\{"module":"text.phrase-frequency","module_version":1,"params":{"case_sensitive":false,"min_occurrences":3,"min_records":2,"n":3},"scope":{"blocks":["paragraph","blockquote","list_item"],"collections":[]}}
+    , try canonicalInstanceIn(a, &pack.rules[0], &.{}));
+    try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
+        \\"params":{"classes":["todo_markers","lorem_ipsum","template_tokens","bracket_placeholders"],"literals":[],"min_records":1}
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, pack.canonical,
+        \\"params":{"classes":["todo_markers","template_tokens"],"literals":["AA","ZZ"],"min_records":1}
+    ) != null);
+    const near = try parse(a, try packWith(a,
+        \\{"id":"n","module":"text.near-duplicate-passages","module_version":1}
+    ), &diag);
+    try std.testing.expect(std.mem.indexOf(u8, near.canonical,
+        \\"params":{"case_sensitive":false,"min_similarity":70,"min_words":12,"shingle_words":4}
+    ) != null);
+    try expectRejected(try packWith(a,
+        \\{"id":"n","module":"text.near-duplicate-passages","module_version":1,"params":{"shingle_words":6,"min_words":5}}
+    ), "$.rules[0].params.min_words", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"n","module":"text.near-duplicate-passages","module_version":1,"params":{"min_similarity":0}}
+    ), "$.rules[0].params.min_similarity", .out_of_range);
+    const links = try parse(a, try packWith(a,
+        \\{"id":"l","module":"text.link-inventory","module_version":1,"params":{"kinds":["image","link"]}},
+        \\{"id":"f","module":"structure.formatting-composition","module_version":1,"params":{"features":["inline.link","block.table"]}}
+    ), &diag);
+    try std.testing.expect(std.mem.indexOf(u8, links.canonical,
+        \\"params":{"kinds":["link","image"],"min_occurrences":1}
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, links.canonical,
+        \\"params":{"features":["block.table","inline.link"]}
+    ) != null);
+    try expectRejected(try packWith(a,
+        \\{"id":"l","module":"text.link-inventory","module_version":1,"params":{"kinds":[]}}
+    ), "$.rules[0].params.kinds", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"f","module":"structure.formatting-composition","module_version":1,"params":{"features":["inline.bold"]}}
+    ), "$.rules[0].params.features[0]", .invalid_value);
+    try expectRejected(try packWith(a,
+        \\{"id":"p","module":"text.phrase-frequency","module_version":1,"params":{"n":9}}
+    ), "$.rules[0].params.n", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"p","module":"text.placeholder-literals","module_version":1,"params":{"classes":[]}}
+    ), "$.rules[0].params.classes", .out_of_range);
+    try expectRejected(try packWith(a,
+        \\{"id":"p","module":"text.placeholder-literals","module_version":1,"params":{"classes":["todo_markers","todo_markers"]}}
+    ), "$.rules[0].params.classes", .duplicate_entry);
+    try expectRejected(try packWith(a,
+        \\{"id":"p","module":"text.placeholder-literals","module_version":1,"params":{"classes":["regex"]}}
+    ), "$.rules[0].params.classes[0]", .invalid_value);
 }
 
 fn packV3(a: std.mem.Allocator, continuity: []const u8) ![]const u8 {

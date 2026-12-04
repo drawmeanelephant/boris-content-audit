@@ -45,7 +45,17 @@
     "max_listed_inputs": 1000,
     "max_listed_populations": 50000,
     "max_listed_divergences": 500,
-    "max_alignment_cells": 4000000
+    "max_alignment_cells": 4000000,
+    "max_words_per_source": 250000,
+    "max_distinct_phrases": 1000000,
+    "max_phrase_bytes": 256,
+    "max_placeholder_bytes": 128,
+    "max_passage_words": 2000,
+    "near_sketch_size": 32,
+    "max_bucket_texts": 64,
+    "max_candidate_pairs": 1000000,
+    "max_compared_pairs": 200000,
+    "max_listed_matches": 128
   },
   "rules": [
     {
@@ -59,7 +69,8 @@
       "candidate_count": 2,
       "findings_truncated": false,
       "excluded_sources": 0,
-      "stale_exclusions": []
+      "stale_exclusions": [],
+      "limits_reached": []
     },
     {
       "id": "cross-record-verse",
@@ -72,7 +83,8 @@
       "candidate_count": 2,
       "findings_truncated": false,
       "excluded_sources": 0,
-      "stale_exclusions": []
+      "stale_exclusions": [],
+      "limits_reached": []
     },
     {
       "id": "containment-vocabulary",
@@ -85,7 +97,8 @@
       "candidate_count": 4,
       "findings_truncated": false,
       "excluded_sources": 0,
-      "stale_exclusions": []
+      "stale_exclusions": [],
+      "limits_reached": []
     },
     {
       "id": "dash-distribution",
@@ -98,7 +111,8 @@
       "candidate_count": 3,
       "findings_truncated": false,
       "excluded_sources": 0,
-      "stale_exclusions": []
+      "stale_exclusions": [],
+      "limits_reached": []
     }
   ],
   "summary": {
@@ -396,7 +410,7 @@
     "rule_pack_digest": "sha256:a5bfa110e80f35314b98f6c15a8c775bf7683d3e9c3ae6a2f34517f5649dd8e4",
     "engine": {
       "release_id": "boris-content-audit/0.2.0",
-      "findings_revision": 5,
+      "findings_revision": 8,
       "inspection_semantics": 1,
       "modules": [
         {"module": "text.exact-duplicate-passages", "version": 1},
@@ -404,7 +418,12 @@
         {"module": "text.literal-inventory", "version": 1},
         {"module": "text.punctuation-inventory", "version": 1},
         {"module": "population.companion-copies", "version": 1},
-        {"module": "structure.section-fingerprints", "version": 1}
+        {"module": "structure.section-fingerprints", "version": 1},
+        {"module": "text.phrase-frequency", "version": 1},
+        {"module": "text.placeholder-literals", "version": 1},
+        {"module": "text.near-duplicate-passages", "version": 1},
+        {"module": "text.link-inventory", "version": 1},
+        {"module": "structure.formatting-composition", "version": 1}
       ]
     }
   }

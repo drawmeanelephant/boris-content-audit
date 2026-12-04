@@ -77,6 +77,23 @@ Emphasis markers stay in the mask. Each module decides how to treat them.
 | More than 20,000 blocks | Inspection stops at the bound. Issue `block_limit`. |
 | More than 4,096 headings | Later headings do not open sections. Issue `section_limit`. |
 
+### Unicode
+
+The engine compares UTF-8 bytes. It applies no Unicode normalization:
+
+| Distinction | Treatment |
+| --- | --- |
+| Precomposed and decomposed forms (`é` U+00E9 and `e` + U+0301) | Different text. NFC, NFD, NFKC, and NFKD are never applied. |
+| Compatibility forms (fullwidth letters, ligatures, superscripts) | Different text. |
+| Case | `case_sensitive: false` folds ASCII letters only. `É` and `é` stay different. |
+| Quotes and apostrophes (`'` and U+2019, `"` and U+201C/U+201D) | Different characters. After a sentence terminator, segmentation accepts `'`, U+2019, `"`, and U+201D as closers. |
+| Whitespace | Sentence keys collapse runs of space, tab, `\r`, and `\n`. Other Unicode spaces (U+00A0, U+2009) are text. |
+| Invisible characters (U+200B, U+FEFF inside a body) | Text. A leading BOM is rejected by the catalog. |
+
+So two passages that look the same but differ in normalization form are
+not grouped, and their findings show the exact bytes. A site that wants
+them grouped normalizes its sources first.
+
 Block classification and inline masking are both linear in the source size.
 Every inline search either consumes its match or stops at the next opener of
 its own kind.

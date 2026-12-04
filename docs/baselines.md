@@ -109,7 +109,9 @@ documents and the tool release, so repeat runs are byte-identical.
   "findings": [ {"class": "evidence_changed", "rule_id": "aphorism-endings", "previous_rule_id": "aphorism-generic-endings",
                  "subject": {"kind": "sentence", "text": "…"},
                  "finding_id": "sha256:…", "previous_finding_id": "sha256:…",
-                 "evidence_digest": "sha256:…", "previous_evidence_digest": "sha256:…", "continuity": null} ]
+                 "evidence_digest": "sha256:…", "previous_evidence_digest": "sha256:…", "continuity": null,
+                 "composition": {"measurements": [{"name": "occurrences", "previous": 3, "current": 4, "delta": 1}],
+                                 "distribution": []}} ]
 }
 ```
 
@@ -120,6 +122,32 @@ documents and the tool release, so repeat runs are byte-identical.
 | `continuity` | Every declaration in the pack, sorted by id, with `matched` false when the previous document has no rule with its `from_instance_digest`. An unmatched declaration has no effect. |
 | `summary` | The count of each class, in the order above. |
 | `findings` | Current findings in `findings.v1.json` order, then previous findings that matched nothing, in their order. A key for a side that has no finding is `null`. |
+| `findings[].composition` | `evidence_changed` entries only, otherwise `null`: see [Revision composition](#revision-composition). |
+
+`findings[].composition` was added without a schema change; readers ignore
+keys they do not know.
+
+## Revision composition
+
+A revision-composition comparison answers "how did what this rule measures
+move between two revisions?" for every finding observed in both. It uses
+only the two explicit documents: the previous `findings.v1.json` (from the
+earlier revision, given with `--previous-findings`) and the current run.
+The engine never reads version-control history, so the comparison stays
+read-only and offline, and the caller chooses the revisions.
+
+For each `evidence_changed` entry, `composition` lists:
+
+| Key | Content |
+| --- | --- |
+| `measurements` | Every measurement whose value differs, in the current finding's order, then measurements that only the previous finding has. Each row has `name`, `previous`, `current`, and `delta` (`current − previous`, with a missing side counted as 0 and written `null`). |
+| `distribution` | Every collection row of an inventory, phrase, or formatting finding whose `occurrences`, `records`, or `inspected_bytes` differ, in the current row order, then rows that only the previous finding has. Each of the three values is a `{previous, current, delta}` object. |
+
+So a formatting-composition or punctuation finding shows which collection
+gained or lost occurrences and how much prose it measured, and a repetition
+finding shows how many occurrences and records it gained or lost. Rows that
+did not move are left out; a rule that observed exactly the same thing is
+`unchanged` and has no composition.
 
 The pinned example is
 [`fixtures/compat/golden/baseline/baseline.v1.json`](../fixtures/compat/golden/baseline/baseline.v1.json):

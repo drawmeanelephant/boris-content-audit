@@ -96,6 +96,19 @@ Only body blocks are inspected. Frontmatter is never an audit target in v1.
 | --- | --- | --- |
 | `literals` | required | 1–256 unique strings, each 1–128 bytes, no control characters, no leading or trailing space. With `case_sensitive: false`, two literals that differ only in ASCII case are duplicates. |
 | `case_sensitive` | `false` | boolean (ASCII case folding only) |
+
+### `text.link-inventory` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `kinds` | all six | 1–6 unique names from `link`, `image`, `autolink`, `wiki_link`, `reference_link`, `reference_definition` |
+| `min_occurrences` | `1` | 1–1000000 |
+
+### `structure.formatting-composition` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `features` | all | 1 or more unique names from `block.paragraph`, `block.heading`, `block.blockquote`, `block.list_item`, `block.table`, `block.code`, `block.html`, `block.comment`, `inline.emphasis`, `inline.strong`, `inline.strikethrough`, `inline.code_span`, `inline.link`, `inline.image`, `inline.autolink`, `inline.wiki_link`, `inline.reference_link`, `inline.html`, `inline.hard_break` |
 | `whole_word` | `true` | boolean |
 | `min_occurrences` | `1` | 1–1000000 |
 
@@ -115,6 +128,34 @@ Only body blocks are inspected. Frontmatter is never an audit target in v1.
 | `titles` | `true` | boolean |
 
 This module reads headings only, so its `scope` must not set `blocks`.
+
+### `text.phrase-frequency` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `n` | `3` | 2–8 words per phrase |
+| `min_occurrences` | `3` | 2–1000000 |
+| `min_records` | `2` | 1–100000 |
+| `case_sensitive` | `false` | boolean (ASCII case folding only) |
+
+### `text.placeholder-literals` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `classes` | all four | 0–4 unique names from `todo_markers`, `lorem_ipsum`, `template_tokens`, `bracket_placeholders` |
+| `literals` | `[]` | 0–256 unique case-sensitive strings, with the same grammar as `text.literal-inventory` literals |
+| `min_records` | `1` | 1–100000 |
+
+At least one class or literal is required.
+
+### `text.near-duplicate-passages` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `min_words` | `12` | `shingle_words`–2000 |
+| `shingle_words` | `4` | 2–8 |
+| `min_similarity` | `70` | 1–100 (percent) |
+| `case_sensitive` | `false` | boolean (ASCII case folding only) |
 `population.companion-copies` needs population declarations, so it is
 specified with [schema 2](rule-pack-v2.md#populationcompanion-copies-version-1).
 

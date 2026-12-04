@@ -29,6 +29,7 @@ const modules = @import("modules.zig");
 const findings_v1 = @import("findings.zig");
 const baseline_mod = @import("baseline.zig");
 const run_cost = @import("run_cost.zig");
+const indexes_mod = @import("indexes.zig");
 const scan_conformance = @import("scan_conformance.zig");
 const build_info = @import("build_info");
 
@@ -507,8 +508,13 @@ const Stage = struct {
 /// over shared indexes, and publish `findings.v1.json` through the same
 /// owned-stage machinery as poetry reports. Blocking intent never changes
 /// the exit status; consumers enforce it.
-fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, out_dir: []const u8, out_abs: []const u8, content_abs: []const u8, root_abs: []const u8) u8 {
-    var rec: run_cost.Recorder = if (options.run_cost) .init(io, gpa) else .{};
+fn runGeneric(io: std.Io, run_gpa: std.mem.Allocator, options: *const cli.Options, out_dir: []const u8, out_abs: []const u8, content_abs: []const u8, root_abs: []const u8) u8 {
+    // With --run-cost every allocation is counted per phase; otherwise the
+    // run allocator is used as is.
+    var counter: run_cost.Counter = .{ .child = run_gpa };
+    const gpa = if (options.run_cost) counter.allocator() else run_gpa;
+    var rec: run_cost.Recorder = if (options.run_cost) .init(io, run_gpa) else .{};
+    if (options.run_cost) rec.counter = &counter;
     const rules_path = options.rules_path.?;
     var mark = rec.begin();
     const bytes = output.readAuxInputAlloc(io, std.Io.Dir.cwd(), rules_path, gpa, rulepack.max_pack_bytes) catch |err| {
@@ -650,7 +656,7 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
             .rules = pack.rules.len,
             .findings = total,
             .previous_findings = if (previous) |p| p.findings.len else null,
-        }) catch {
+        }, indexes_mod.uses(run_gpa, pack.rules, &result.indexes) catch &.{}) catch {
             diag("boris-content-audit: out of memory building {s}\n", .{run_cost.file_name});
             return @backingInt(ExitCode.io_error);
         };
