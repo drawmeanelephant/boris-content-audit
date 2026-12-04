@@ -35,98 +35,7 @@ pub const EmitOptions = struct {
     invocation: []const u8,
 };
 
-/// Minimal pretty JSON writer: two-space indentation, with an optional
-/// compact (single-line) mode for small leaf objects such as occurrences.
-const Json = struct {
-    gpa: std.mem.Allocator,
-    buf: std.ArrayList(u8) = .empty,
-    depth: usize = 0,
-    first: bool = true,
-    after_key: bool = false,
-    compact_from: usize = std.math.maxInt(usize),
-
-    fn pre(self: *Json) !void {
-        if (self.after_key) {
-            self.after_key = false;
-            return;
-        }
-        if (self.depth > 0) {
-            if (self.depth > self.compact_from) {
-                if (!self.first) try self.buf.appendSlice(self.gpa, ", ");
-            } else {
-                if (!self.first) try self.buf.append(self.gpa, ',');
-                try self.newline();
-            }
-        }
-        self.first = false;
-    }
-
-    fn newline(self: *Json) !void {
-        try self.buf.append(self.gpa, '\n');
-        try self.buf.appendNTimes(self.gpa, ' ', self.depth * 2);
-    }
-
-    fn open(self: *Json, c: u8) !void {
-        try self.pre();
-        try self.buf.append(self.gpa, c);
-        self.depth += 1;
-        self.first = true;
-    }
-
-    fn openCompact(self: *Json, c: u8) !void {
-        try self.open(c);
-        if (self.compact_from == std.math.maxInt(usize)) self.compact_from = self.depth - 1;
-    }
-
-    fn close(self: *Json, c: u8) !void {
-        self.depth -= 1;
-        if (self.depth == self.compact_from) {
-            self.compact_from = std.math.maxInt(usize);
-        } else if (!self.first and self.depth < self.compact_from) {
-            try self.newline();
-        }
-        try self.buf.append(self.gpa, c);
-        self.first = false;
-    }
-
-    fn key(self: *Json, k: []const u8) !void {
-        try self.pre();
-        try util.appendJsonString(&self.buf, self.gpa, k);
-        try self.buf.appendSlice(self.gpa, ": ");
-        self.after_key = true;
-    }
-
-    fn str(self: *Json, s: []const u8) !void {
-        try self.pre();
-        try util.appendJsonString(&self.buf, self.gpa, s);
-    }
-
-    fn optStr(self: *Json, s: ?[]const u8) !void {
-        if (s) |v| return self.str(v);
-        try self.pre();
-        try self.buf.appendSlice(self.gpa, "null");
-    }
-
-    fn num(self: *Json, n: u64) !void {
-        try self.pre();
-        try self.buf.print(self.gpa, "{d}", .{n});
-    }
-
-    fn boolean(self: *Json, b: bool) !void {
-        try self.pre();
-        try self.buf.appendSlice(self.gpa, if (b) "true" else "false");
-    }
-
-    fn field(self: *Json, k: []const u8, v: anytype) !void {
-        try self.key(k);
-        switch (@typeInfo(@TypeOf(v))) {
-            .bool => try self.boolean(v),
-            .int, .comptime_int => try self.num(v),
-            .optional => try self.optStr(v),
-            else => try self.str(v),
-        }
-    }
-};
+const Json = @import("json_writer.zig").Writer;
 
 fn digest(gpa: std.mem.Allocator, data: []const u8) ![]const u8 {
     return std.fmt.allocPrint(gpa, "sha256:{s}", .{try util.sha256Hex(gpa, data)});
@@ -154,7 +63,7 @@ fn corpusDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8
 /// Hash of every catalog entry's path, status, malformed reason, record id,
 /// and collection, plus the refused entries and truncation flags: which
 /// sources exist and what identity they have, independent of their bytes.
-fn catalogDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8 {
+pub fn catalogDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     try buf.print(gpa, "{d}\n{}\n{}\n", .{ cat.discovered, cat.discovery_truncated, cat.corpus_truncated });
     for (cat.entries) |e| try buf.print(gpa, "{s}\x00{s}\x00{s}\x00{s}\x00{s}\n", .{ e.path, @tagName(e.status), if (e.malformed) |m| m.jsonName() else "", e.id orelse "\x00", e.collection });
@@ -163,7 +72,7 @@ fn catalogDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u
 }
 
 /// Hash of every read entry's path and content SHA-256, in path order.
-fn contentDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8 {
+pub fn contentDigest(gpa: std.mem.Allocator, cat: *const catalog.Catalog) ![]const u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     for (cat.entries) |e| {
         if (e.status == .unreadable or e.status == .corpus_limit) continue;
@@ -265,7 +174,25 @@ fn exceptionKey(gpa: std.mem.Allocator, rule: usize, finding_id: []const u8) ![]
     return std.fmt.allocPrint(gpa, "{d}\n{s}", .{ rule, finding_id });
 }
 
-pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack, result: *const modules.Result, opts: EmitOptions) ![]u8 {
+/// A finding's identity and its position-free evidence digest.
+pub const Identity = struct { id: []const u8, evidence: []const u8 };
+
+/// Identities per rule, per finding, in result order. Computed once and
+/// shared by `findings.v1.json` and the baseline comparison.
+pub fn identify(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack, result: *const modules.Result) ![]const []const Identity {
+    const out = try gpa.alloc([]const Identity, pack.rules.len);
+    for (pack.rules, result.rules, out) |*rule, r, *rule_ids| {
+        const list = try gpa.alloc(Identity, r.findings.len);
+        for (r.findings, list) |*f, *ident| ident.* = .{
+            .id = try findingId(gpa, rule, f),
+            .evidence = try digest(gpa, try canonicalEvidence(gpa, cat, &result.indexes, f)),
+        };
+        rule_ids.* = list;
+    }
+    return out;
+}
+
+pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack, result: *const modules.Result, ids: []const []const Identity, opts: EmitOptions) ![]u8 {
     var j: Json = .{ .gpa = gpa };
     try j.open('{');
     try j.field("format", format_id);
@@ -321,18 +248,14 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     for (pack.exceptions, 0..) |ex, i| try exception_of.put(gpa, try exceptionKey(gpa, ex.rule, ex.finding_id), i);
     const matched = try gpa.alloc(bool, pack.exceptions.len);
     @memset(matched, false);
-    var ids: std.ArrayList([]const []const u8) = .empty;
     var excepted: u64 = 0;
-    for (pack.rules, result.rules, 0..) |*rule, r, ri| {
-        const rule_ids = try gpa.alloc([]const u8, r.findings.len);
-        for (r.findings, rule_ids) |*f, *id| {
-            id.* = try findingId(gpa, rule, f);
-            if (exception_of.get(try exceptionKey(gpa, ri, id.*))) |ei| {
+    for (ids, 0..) |rule_ids, ri| {
+        for (rule_ids) |ident| {
+            if (exception_of.get(try exceptionKey(gpa, ri, ident.id))) |ei| {
                 matched[ei] = true;
                 excepted += 1;
             }
         }
-        try ids.append(gpa, rule_ids);
     }
 
     var total: u64 = 0;
@@ -374,10 +297,10 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
 
     try j.key("findings");
     try j.open('[');
-    for (pack.rules, result.rules, ids.items, 0..) |*rule, r, rule_ids, ri| {
-        for (r.findings, rule_ids) |*f, id| {
-            const ex: ?*const rulepack.Exception = if (exception_of.get(try exceptionKey(gpa, ri, id))) |ei| &pack.exceptions[ei] else null;
-            try emitFinding(&j, cat, &result.indexes, rule, f, id, ex);
+    for (pack.rules, result.rules, ids, 0..) |*rule, r, rule_ids, ri| {
+        for (r.findings, rule_ids) |*f, ident| {
+            const ex: ?*const rulepack.Exception = if (exception_of.get(try exceptionKey(gpa, ri, ident.id))) |ei| &pack.exceptions[ei] else null;
+            try emitFinding(&j, cat, &result.indexes, rule, f, ident, ex);
         }
     }
     try j.close(']');
@@ -469,9 +392,9 @@ fn emitInputs(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes
     try j.close('}');
 }
 
-fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, rule: *const rulepack.Rule, f: *const modules.Finding, id: []const u8, exception: ?*const rulepack.Exception) !void {
+fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, rule: *const rulepack.Rule, f: *const modules.Finding, ident: Identity, exception: ?*const rulepack.Exception) !void {
     try j.open('{');
-    try j.field("finding_id", id);
+    try j.field("finding_id", ident.id);
     try j.field("rule_id", rule.id);
     try j.field("module", rule.module().name());
     try j.field("module_version", rule.module().version());
@@ -528,7 +451,7 @@ fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexe
         try j.field("reason", ex.reason);
         try j.close('}');
     } else try j.optStr(null);
-    try j.field("evidence_digest", try digest(j.gpa, try canonicalEvidence(j.gpa, cat, idx, f)));
+    try j.field("evidence_digest", ident.evidence);
     try j.close('}');
 }
 
@@ -725,36 +648,4 @@ fn emitPopulations(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.In
     }
     try j.close(']');
     try j.close('}');
-}
-
-test "json writer layout is stable" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var j: Json = .{ .gpa = arena.allocator() };
-    try j.open('{');
-    try j.field("a", @as(u64, 1));
-    try j.key("b");
-    try j.open('[');
-    try j.openCompact('{');
-    try j.field("x", "y");
-    try j.key("z");
-    try j.open('[');
-    try j.close(']');
-    try j.close('}');
-    try j.close(']');
-    try j.key("e");
-    try j.open('[');
-    try j.close(']');
-    try j.field("n", @as(?[]const u8, null));
-    try j.close('}');
-    try std.testing.expectEqualStrings(
-        \\{
-        \\  "a": 1,
-        \\  "b": [
-        \\    {"x": "y", "z": []}
-        \\  ],
-        \\  "e": [],
-        \\  "n": null
-        \\}
-    , j.buf.items);
 }

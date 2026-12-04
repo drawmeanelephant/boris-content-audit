@@ -102,6 +102,7 @@ boris-content-audit --mode=generic --rules=FILE --root=DIR --content-root=conten
 | `--out=DIR` | Output directory (required). Tool-owned, atomic, never inside the content root. A symlink in any existing `--root` or `--out` path component is refused with exit 3; on macOS `/tmp` and `/var` are symlinks, so use a relative path or `/private/tmp/...`. |
 | `--policy=FILE` | Optional versioned JSON policy defining editorial expectations. |
 | `--previous-report=FILE` | Optional earlier schema-v1 `report.json` for delta comparison. |
+| `--previous-findings=FILE` | Generic mode: an earlier `findings.v1.json` (revision 5 or later, same content root and pack id) to compare with; also writes `baseline.v1.json`. Same read bounds as `--previous-report` (regular file, no symlink component, at most 64 MiB). |
 | `--collection=NAME` | Repeatable scope: records physically in the named collection, plus poetry mapped to selected source collections (see “Collection scoping” below). |
 | `--format=json\|markdown\|md\|html\|all` | Report formats to emit (default `all`). Every `--flag=value` option also accepts `--flag value`. |
 | `-q`, `--quiet` | Suppress the summary line. |
@@ -586,13 +587,15 @@ boris-content-audit --mode=generic \
 ```
 
 Generic mode accepts only `--rules`, `--root`, `--content-root`, `--out`,
-`--revision`, and `-q`/`--quiet`. Any poetry-only flag (`--policy`,
+`--revision`, `--previous-findings`, and `-q`/`--quiet`. Any poetry-only flag (`--policy`,
 `--previous-report`, `--collection`, `--format`, `--fail-on`, `--textile`,
 `--cooklang`) is a usage error (exit 2), so a generic run is never a poetry
 run with ignored arguments. The output directory holds exactly the ownership
-marker and `findings.v1.json`, published through the same owned-stage
+marker and `findings.v1.json` (plus `baseline.v1.json` with
+`--previous-findings`), published through the same owned-stage
 machinery. Exit codes: 0 after a successful run, whatever the findings; 2
-usage; 3 I/O or ownership; 4 for a missing, unreadable, or rejected rule pack.
+usage; 3 I/O or ownership; 4 for a missing, unreadable, or rejected rule pack
+or previous findings document.
 A rejected pack prints one exact diagnostic such as
 `$.rules[2].params.min_words: out_of_range: expected integer in 1..64, found 65`.
 Rules may declare `blocking` intent. The engine records it in every finding
@@ -606,6 +609,7 @@ consumer decides whether to enforce it.
 | [docs/populations.md](docs/populations.md) | Physical occurrences, logical populations, evidence, and expected-copy comparison |
 | [docs/source-inspection.md](docs/source-inspection.md) | Source catalog, Markdown blocks, content mask, malformed input |
 | [docs/generic-audit.md](docs/generic-audit.md) | Index planning, module semantics, `findings.v1.json`, bounds |
+| [docs/baselines.md](docs/baselines.md) | `--previous-findings`, `baseline.v1.json`, factual comparison classes |
 
 [`fixtures/generic/filed-sample.rules.json`](fixtures/generic/filed-sample.rules.json)
 is a sample pack built from the Filed prototype discoveries. Filed owns its
@@ -629,7 +633,8 @@ The tool:
 - refuses replacing a non-empty unmarked output directory, and treats the
   public ownership marker as necessary but not sufficient: a non-empty output,
   stage, or backup may contain only the exact report artifacts this tool can
-  emit (`report.json`, `report.v2.json`, `REPORT.md`, `findings.v1.json`), all
+  emit (`report.json`, `report.v2.json`, `REPORT.md`, `findings.v1.json`,
+  `baseline.v1.json`), all
   as regular files or the expected `site/` directory, so either mode can
   replace the other's output;
 - stages output in a sibling temporary directory, publishes atomically, and

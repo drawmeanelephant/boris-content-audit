@@ -700,3 +700,118 @@ test "compat: generic pathological and truncated inputs hit explicit bounds" {
     try std.testing.expectEqualStrings("x/unclosed.md", issues[1].object.get("path").?.string);
     try std.testing.expectEqualStrings("unclosed_comment", issues[1].object.get("issues").?.array.items[0].string);
 }
+
+// ---------------------------------------------------------------------------
+// Baselines (baseline.v1.json)
+// ---------------------------------------------------------------------------
+
+const baseline_root = "fixtures/baseline";
+const baseline_pack = baseline_root ++ "/current.rules.json";
+/// The previous run: the sample pack over fixtures/generic, as pinned.
+const baseline_previous = golden_dir ++ "/generic/findings.v1.json";
+
+fn entryWhere(doc: std.json.Value, class: []const u8, subject_prefix: []const u8) ?std.json.ObjectMap {
+    for (doc.object.get("findings").?.array.items) |e| {
+        if (util.eql(e.object.get("class").?.string, class) and
+            std.mem.startsWith(u8, e.object.get("subject").?.object.get("text").?.string, subject_prefix)) return e.object;
+    }
+    return null;
+}
+
+test "compat: baseline golden classifies every finding factually" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+
+    const out1 = try scratch.path(a, "baseline-1");
+    const out2 = try scratch.path(a, "baseline-2");
+    const prev = "--previous-findings=" ++ baseline_previous;
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, out1, &.{prev}));
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, out2, &.{prev}));
+    try expectGoldenArtifacts(io, a, "baseline", out1, &.{"baseline.v1.json"});
+    const bytes = try readAt(io, a, out1, "baseline.v1.json");
+    try std.testing.expectEqualStrings(bytes, try readAt(io, a, out2, "baseline.v1.json"));
+    try expectEntries(io, a, out1, &.{ util.output_owner_marker, "findings.v1.json", "baseline.v1.json" });
+
+    // findings.v1.json does not depend on the previous input.
+    const plain = try scratch.path(a, "baseline-plain");
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, baseline_root, baseline_pack, plain, &.{}));
+    try std.testing.expectEqualStrings(try readAt(io, a, plain, "findings.v1.json"), try readAt(io, a, out1, "findings.v1.json"));
+    try expectEntries(io, a, plain, &.{ util.output_owner_marker, "findings.v1.json" });
+
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    const statuses = doc.object.get("rules").?.array.items;
+    const want_status = [_][2][]const u8{
+        .{ "renamed", "aphorism-endings" },                .{ "same", "cross-record-verse" },
+        .{ "instance_changed", "containment-vocabulary" }, .{ "added", "aphorism-outlines" },
+        .{ "removed", "" },
+    };
+    try std.testing.expectEqual(want_status.len, statuses.len);
+    for (want_status, statuses) |w, s| {
+        try std.testing.expectEqualStrings(w[0], s.object.get("status").?.string);
+        if (w[1].len > 0) try std.testing.expectEqualStrings(w[1], s.object.get("rule_id").?.string);
+    }
+    try std.testing.expectEqualStrings("dash-distribution", statuses[4].object.get("previous_rule_id").?.string);
+
+    // A rename keeps findings comparable; a moved passage is unchanged.
+    try std.testing.expect(entryWhere(doc, "unchanged", "Relief remained outside scope.") != null);
+    try std.testing.expect(entryWhere(doc, "unchanged", "Binding by the word") != null);
+    const ritual = entryWhere(doc, "evidence_changed", "The system kept the ritual").?;
+    try std.testing.expectEqualStrings(ritual.get("finding_id").?.string, ritual.get("previous_finding_id").?.string);
+    try std.testing.expect(entryWhere(doc, "introduced", "Silence entered the record") != null);
+    try std.testing.expect(entryWhere(doc, "no_longer_observed", "A record was signed in the night") != null);
+    // Changed and removed instances are not reported as resolved or new.
+    try std.testing.expect(entryWhere(doc, "rule_instance_changed", "contained") != null);
+    try std.testing.expect(entryWhere(doc, "excluded_by_rulepack", "\u{2014}") != null);
+    try std.testing.expect(entryWhere(doc, "rule_added", "#") != null);
+    const summary = doc.object.get("summary").?.object;
+    try std.testing.expectEqual(@as(i64, 0), summary.get("beyond_finding_cap").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), summary.get("excluded_by_rulepack").?.integer);
+    const changed = doc.object.get("changed").?.object;
+    try std.testing.expect(changed.get("rule_pack").?.bool and changed.get("catalog").?.bool and changed.get("content").?.bool);
+    try std.testing.expect(!changed.get("engine").?.bool);
+}
+
+test "compat: previous findings are bounded inputs with exact contract refusals" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = Scratch.init();
+    defer scratch.deinit(io);
+    const out = try scratch.path(a, "out");
+    const dir = try scratch.path(a, "inputs");
+
+    // Usage (2): poetry mode refuses the generic-only flag.
+    try std.testing.expectEqual(@as(u8, 2), try run(io, a, cases_dir ++ "/poetry", out, &.{"--previous-findings=" ++ baseline_previous}));
+
+    // Contract (4): absent, a symlink, a poetry report, another pack id,
+    // another content root, a pre-revision-5 document.
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/absent.json", .{dir})}));
+    try writeAt(io, a, dir, "real.json", try readAt(io, a, golden_dir ++ "/generic", "findings.v1.json"));
+    try std.Io.Dir.cwd().symLink(io, "real.json", try std.fmt.allocPrint(a, "{s}/link.json", .{dir}), .{});
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/link.json", .{dir})}));
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/real.json", .{dir})}));
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{"--previous-findings=" ++ golden_dir ++ "/poetry/report.json"}));
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_root ++ "/filed-sample-reviewed.rules.json", out, &.{"--previous-findings=" ++ baseline_previous}));
+    const findings_bytes = try readAt(io, a, golden_dir ++ "/generic", "findings.v1.json");
+    try writeAt(io, a, dir, "other-root.json", try replaceOnce(a, findings_bytes, "\"content_root\": \"content\"", "\"content_root\": \"site\""));
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/other-root.json", .{dir})}));
+    try writeAt(io, a, dir, "rev4.json", try replaceOnce(a, findings_bytes, "\"findings_revision\": 5", "\"findings_revision\": 4"));
+    try std.testing.expectEqual(@as(u8, 4), try runGeneric(io, a, generic_root, generic_pack, out, &.{try std.fmt.allocPrint(a, "--previous-findings={s}/rev4.json", .{dir})}));
+
+    // The previous findings may be the ones this run replaces; an unchanged
+    // corpus compares as entirely unchanged.
+    const prev_in_out = try std.fmt.allocPrint(a, "--previous-findings={s}/findings.v1.json", .{out});
+    try std.testing.expectEqual(@as(u8, 0), try runGeneric(io, a, generic_root, generic_pack, out, &.{prev_in_out}));
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try readAt(io, a, out, "baseline.v1.json"), .{});
+    const summary = doc.object.get("summary").?.object;
+    var it = summary.iterator();
+    while (it.next()) |kv| {
+        if (!util.eql(kv.key_ptr.*, "unchanged")) try std.testing.expectEqual(@as(i64, 0), kv.value_ptr.integer);
+    }
+    try std.testing.expectEqual(@as(i64, 11), summary.get("unchanged").?.integer);
+}

@@ -138,7 +138,8 @@ Findings are ordered like repetition findings.
 ## `findings.v1.json`
 
 The output directory holds exactly the ownership marker and
-`findings.v1.json`. The document depends only on the rule pack, the audited
+`findings.v1.json`, plus `baseline.v1.json` when `--previous-findings` is
+given (see [baselines.md](baselines.md)). The document depends only on the rule pack, the audited
 paths and bytes, the explicit `--content-root` and `--revision` values, and
 the tool release. It contains no timestamps, host paths, or environment
 values, so repeat runs over unchanged input are byte-identical. Keys appear in

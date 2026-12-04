@@ -27,6 +27,7 @@ const rulepack = @import("rulepack.zig");
 const catalog = @import("catalog.zig");
 const modules = @import("modules.zig");
 const findings_v1 = @import("findings.zig");
+const baseline_mod = @import("baseline.zig");
 const build_info = @import("build_info");
 
 const ExitCode = enum(u8) {
@@ -522,6 +523,28 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
         },
     };
 
+    // The previous findings are read and checked before the audit runs, so
+    // an incompatible input never costs a corpus read, and before publish,
+    // so --previous-findings may name the findings this run replaces.
+    var previous: ?baseline_mod.Previous = null;
+    if (options.previous_findings_path) |p| {
+        const prev_bytes = output.readAuxInputAlloc(io, std.Io.Dir.cwd(), p, gpa, baseline_mod.max_previous_bytes) catch |err| {
+            diag("boris-content-audit: could not read previous findings '{s}': {s}\n", .{ p, @errorName(err) });
+            return @backingInt(if (err == error.OutOfMemory) ExitCode.io_error else ExitCode.contract);
+        };
+        var prev_diag: baseline_mod.Diagnostic = .{};
+        previous = baseline_mod.parsePrevious(gpa, prev_bytes, .{ .content_root = options.content_root, .pack_id = pack.pack_id }, &prev_diag) catch |err| switch (err) {
+            error.OutOfMemory => {
+                diag("boris-content-audit: out of memory reading previous findings\n", .{});
+                return @backingInt(ExitCode.io_error);
+            },
+            error.IncompatiblePrevious => {
+                diag("boris-content-audit: incompatible previous findings '{s}': {s}\n", .{ p, prev_diag.render(gpa) catch prev_diag.path });
+                return @backingInt(ExitCode.contract);
+            },
+        };
+    }
+
     var root_dir = util.openDirNoFollow(io, std.Io.Dir.cwd(), root_abs, .{}) catch {
         diag("boris-content-audit: cannot open --root '{s}'\n", .{options.root_dir});
         return @backingInt(ExitCode.io_error);
@@ -539,9 +562,13 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
         diag("boris-content-audit: audit failed: {s}\n", .{@errorName(err)});
         return @backingInt(ExitCode.io_error);
     };
+    const ids = findings_v1.identify(gpa, &cat, &pack, &result) catch {
+        diag("boris-content-audit: out of memory identifying findings\n", .{});
+        return @backingInt(ExitCode.io_error);
+    };
     const findings_json = emit: {
-        const invocation = buildGenericRepro(gpa, options) catch break :emit null;
-        break :emit findings_v1.emit(gpa, &cat, &pack, &result, .{
+        const invocation = buildGenericRepro(gpa, options, false) catch break :emit null;
+        break :emit findings_v1.emit(gpa, &cat, &pack, &result, ids, .{
             .content_root = options.content_root,
             .source_revision = options.source_revision,
             .invocation = invocation,
@@ -550,11 +577,29 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
         diag("boris-content-audit: out of memory building {s}\n", .{findings_v1.file_name});
         return @backingInt(ExitCode.io_error);
     };
+    var comparison: ?baseline_mod.Comparison = null;
+    const baseline_json: ?[]const u8 = if (previous) |*prev| emit: {
+        comparison = baseline_mod.compare(gpa, &pack, &result, ids, prev) catch break :emit null;
+        break :emit baseline_mod.emit(gpa, &pack, &result, prev, &comparison.?, .{
+            .catalog_digest = findings_v1.catalogDigest(gpa, &cat) catch break :emit null,
+            .content_digest = findings_v1.contentDigest(gpa, &cat) catch break :emit null,
+            .revision = options.source_revision,
+            .invocation = buildGenericRepro(gpa, options, true) catch break :emit null,
+        }) catch null;
+    } orelse {
+        diag("boris-content-audit: out of memory building {s}\n", .{baseline_mod.file_name});
+        return @backingInt(ExitCode.io_error);
+    } else null;
 
     var stage = Stage.open(io, gpa, out_abs) orelse return @backingInt(ExitCode.io_error);
     defer stage.close(io);
     output.writeBytes(io, stage.dir, findings_v1.file_name, findings_json) catch |err| {
         diag("boris-content-audit: {s} write failed: {s}\n", .{ findings_v1.file_name, @errorName(err) });
+        stage.discard(io);
+        return @backingInt(ExitCode.io_error);
+    };
+    if (baseline_json) |bytes_out| output.writeBytes(io, stage.dir, baseline_mod.file_name, bytes_out) catch |err| {
+        diag("boris-content-audit: {s} write failed: {s}\n", .{ baseline_mod.file_name, @errorName(err) });
         stage.discard(io);
         return @backingInt(ExitCode.io_error);
     };
@@ -570,17 +615,26 @@ fn runGeneric(io: std.Io, gpa: std.mem.Allocator, options: *const cli.Options, o
             if (rule.blocking) blocking += r.findings.len;
         }
         diag("boris-content-audit: wrote {s}/{s} · {d} of {d} sources inspected, {d} rules, {d} findings ({d} with blocking intent), exit 0\n", .{ out_abs, findings_v1.file_name, inspected, cat.entries.len, pack.rules.len, total, blocking });
+        if (comparison) |c| diag("boris-content-audit: wrote {s}/{s} · {d} introduced, {d} unchanged, {d} evidence changed, {d} no longer observed, {d} not comparable\n", .{
+            out_abs,                                                                                                                                    baseline_mod.file_name,
+            c.counts.get(.introduced),                                                                                                                  c.counts.get(.unchanged),
+            c.counts.get(.evidence_changed),                                                                                                            c.counts.get(.no_longer_observed),
+            c.entries.len - c.counts.get(.introduced) - c.counts.get(.unchanged) - c.counts.get(.evidence_changed) - c.counts.get(.no_longer_observed),
+        });
     }
     return @backingInt(ExitCode.success);
 }
 
 /// Host-independent reproduction command for findings.v1.json, built with
 /// the same placeholder and quoting rules as the poetry REPORT.md command.
-fn buildGenericRepro(gpa: std.mem.Allocator, options: *const cli.Options) ![]u8 {
+/// `with_previous` names the previous findings: only baseline.v1.json
+/// depends on them, so findings.v1.json bytes do not.
+fn buildGenericRepro(gpa: std.mem.Allocator, options: *const cli.Options, with_previous: bool) ![]u8 {
     var repro: std.ArrayList(u8) = .empty;
     try repro.appendSlice(gpa, "boris-content-audit --mode=generic --root=<project-root> --content-root=");
     try appendShellQuotedDisplayValue(&repro, gpa, options.content_root);
     try repro.appendSlice(gpa, " --rules=<rule-pack> --out=<output-dir>");
+    if (with_previous) try repro.appendSlice(gpa, " --previous-findings=<previous-findings>");
     if (options.source_revision) |r| {
         try repro.appendSlice(gpa, " --revision=");
         try appendShellQuotedDisplayValue(&repro, gpa, r);
@@ -728,6 +782,8 @@ test {
     _ = @import("modules.zig");
     _ = @import("findings.zig");
     _ = @import("populations.zig");
+    _ = @import("json_writer.zig");
+    _ = @import("baseline.zig");
 }
 
 fn tmpPath(a: std.mem.Allocator, tmp: std.testing.TmpDir, suffix: []const u8) ![]u8 {
