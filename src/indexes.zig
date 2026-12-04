@@ -42,6 +42,7 @@ pub fn moduleRequires(module: rulepack.ModuleId) []const IndexKind {
         .repeated_sentences => &.{.sentences},
         .literal_inventory, .punctuation_inventory => &.{.content_mask},
         .companion_copies => &.{.populations},
+        .section_fingerprints => &.{.blocks},
     };
 }
 
@@ -308,6 +309,7 @@ fn ruleFor(module: rulepack.ModuleId) rulepack.Rule {
         .literal_inventory => .{ .literal_inventory = .{ .literals = &.{"x"} } },
         .punctuation_inventory => .{ .punctuation_inventory = .{ .characters = &.{";"} } },
         .companion_copies => .{ .companion_copies = .{ .populations = &.{} } },
+        .section_fingerprints => .{ .section_fingerprints = .{} },
     } };
 }
 
@@ -317,6 +319,7 @@ test "planner builds only what selected modules need, closed under dependencies"
     try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask }), plan(&.{ ruleFor(.literal_inventory), ruleFor(.punctuation_inventory) }, false));
     try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .sentences }), plan(&.{ ruleFor(.repeated_sentences), ruleFor(.repeated_sentences) }, false));
     try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .populations }), plan(&.{ruleFor(.companion_copies)}, false));
+    try std.testing.expectEqual(Plan.initMany(&.{.blocks}), plan(&.{ruleFor(.section_fingerprints)}, false));
     try std.testing.expectEqual(Plan.initMany(&.{ .blocks, .content_mask, .populations }), plan(&.{ruleFor(.punctuation_inventory)}, true));
 }
 

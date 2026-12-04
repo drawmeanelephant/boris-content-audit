@@ -17,6 +17,9 @@ const populations = @import("populations.zig");
 /// Occurrence locations kept per finding. Counts stay exact; the kept list
 /// is the first `max_occurrences_per_finding` in path/offset order.
 pub const max_occurrences_per_finding: usize = 500;
+/// Outline headings fingerprinted per record. A record with more headings
+/// in the selected levels is not fingerprinted.
+pub const max_outline_headings: usize = 256;
 /// Findings kept per rule, after the module's deterministic ordering.
 pub const max_findings_per_rule: usize = 5_000;
 
@@ -34,7 +37,7 @@ pub const Occurrence = struct {
     column: u32,
 };
 
-pub const SubjectKind = enum { passage, sentence, literal, character, population };
+pub const SubjectKind = enum { passage, sentence, literal, character, population, outline };
 
 pub const Measurement = struct { name: []const u8, value: u64 };
 
@@ -122,6 +125,7 @@ pub fn runRule(ctx: *const Context, rule: *const rulepack.Rule) !RuleResult {
         .literal_inventory => |p| literalInventory(ctx, &rule.scope, p),
         .punctuation_inventory => |p| punctuationInventory(ctx, &rule.scope, p),
         .companion_copies => |p| companionCopies(ctx, &rule.scope, p),
+        .section_fingerprints => |p| sectionFingerprints(ctx, &rule.scope, p),
     };
 }
 
@@ -465,6 +469,52 @@ fn punctuationInventory(ctx: *const Context, scope: *const rulepack.Scope, p: ru
 }
 
 // ---------------------------------------------------------------------------
+// Document structure
+// ---------------------------------------------------------------------------
+
+/// Group records by their outline: the headings at the selected levels, in
+/// order, one line each (`## Title`, or `##` without titles). Titles drop a
+/// trailing `{#anchor}`. A record's occurrence spans its first to its last
+/// outline heading.
+fn sectionFingerprints(ctx: *const Context, scope: *const rulepack.Scope, p: rulepack.SectionFingerprints) !RuleResult {
+    var groups: Groups = .{};
+    var outline: std.ArrayList(u8) = .empty;
+    var headings: std.ArrayList(u32) = .empty;
+    for (ctx.idx.sources, 0..) |src, si| {
+        const insp = src.inspection orelse continue;
+        if (ctx.excluded.len > 0 and ctx.excluded[si]) continue;
+        if (!scope.includesCollection(ctx.cat.entries[si].collection)) continue;
+        outline.clearRetainingCapacity();
+        headings.clearRetainingCapacity();
+        for (insp.blocks, 0..) |blk, bi| {
+            if (blk.kind != .heading or blk.section == inspect.no_section) continue;
+            const sec = insp.sections[blk.section];
+            if (sec.level < p.min_level or sec.level > p.max_level) continue;
+            if (headings.items.len > 0) try outline.append(ctx.gpa, '\n');
+            try outline.appendNTimes(ctx.gpa, '#', sec.level);
+            if (p.titles) {
+                try outline.append(ctx.gpa, ' ');
+                try outline.appendSlice(ctx.gpa, populations.normalizeTitle(sec.title));
+            }
+            try headings.append(ctx.gpa, @intCast(bi));
+        }
+        if (headings.items.len == 0 or headings.items.len > max_outline_headings) continue;
+        const first = insp.blocks[headings.items[0]].span;
+        const last = insp.blocks[headings.items[headings.items.len - 1]].span;
+        try groups.add(ctx, try ctx.gpa.dupe(u8, outline.items), @intCast(headings.items.len), .{
+            .source = @intCast(si),
+            .block = headings.items[0],
+            .start = first.start,
+            .end = last.end,
+            .line_start = first.line_start,
+            .line_end = last.line_end,
+            .column = columnOf(ctx.cat.entries[si].bytes, first.start),
+        });
+    }
+    return groups.finish(ctx, .outline, "headings", 2, p.min_records);
+}
+
+// ---------------------------------------------------------------------------
 // Populations
 // ---------------------------------------------------------------------------
 
@@ -766,4 +816,32 @@ test "scope filters collections and block kinds" {
     }
     try std.testing.expect(saw_code);
     try std.testing.expectEqual(@as(usize, 0), result.rules[1].findings.len);
+}
+
+test "section fingerprints group records by heading outline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try testCatalog(a, &.{
+        .{ .path = "mascots/a.md", .data = "# A\n\n## Image\n\nx\n\n## Aphorisms {#aph-2}\n\ny\n\n### A\n\n## Haiku Log\n" },
+        .{ .path = "mascots/b.md", .data = "# B\n\n## Image\n\n## Aphorisms\n\n## Haiku Log\n" },
+        .{ .path = "mascots/c.md", .data = "# C\n\n## Image\n\n## Biography\n\n## Haiku Log\n" },
+        .{ .path = "posts/d.md", .data = "No headings.\n" },
+    });
+    const pack = try testPack(a,
+        \\{"id":"titled","module":"structure.section-fingerprints","module_version":1},
+        \\{"id":"shape","module":"structure.section-fingerprints","module_version":1,"params":{"titles":false,"min_records":3}}
+    );
+    const result = try run(a, &cat, &pack);
+    try std.testing.expectEqual(@as(u32, 0), result.indexes.builds.get(.content_mask));
+    const titled = result.rules[0].findings;
+    try std.testing.expectEqual(@as(usize, 1), titled.len);
+    try std.testing.expectEqualStrings("## Image\n## Aphorisms\n## Haiku Log", titled[0].subject);
+    try std.testing.expectEqual(@as(u64, 2), titled[0].record_count);
+    try std.testing.expectEqual(@as(u32, 3), titled[0].occurrences[0].line_start);
+    try std.testing.expectEqual(@as(u32, 13), titled[0].occurrences[0].line_end);
+    const shape = result.rules[1].findings;
+    try std.testing.expectEqual(@as(usize, 1), shape.len);
+    try std.testing.expectEqualStrings("##\n##\n##", shape[0].subject);
+    try std.testing.expectEqual(@as(u64, 3), shape[0].record_count);
 }

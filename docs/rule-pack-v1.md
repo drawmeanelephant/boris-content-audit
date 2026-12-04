@@ -104,6 +104,19 @@ Only body blocks are inspected. Frontmatter is never an audit target in v1.
 | --- | --- | --- |
 | `characters` | required | 1–64 unique strings, each exactly one Unicode scalar value that is not an ASCII letter, digit, space, or control character. |
 
+### `structure.section-fingerprints` (version 1)
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `min_level` | `2` | 1–6 |
+| `max_level` | `2` | `min_level`–6 |
+| `min_records` | `2` | 2–100000 |
+| `titles` | `true` | boolean |
+
+This module reads headings only, so its `scope` must not set `blocks`.
+`population.companion-copies` needs population declarations, so it is
+specified with [schema 2](rule-pack-v2.md#populationcompanion-copies-version-1).
+
 Module semantics and the findings contract are in
 [generic-audit.md](generic-audit.md).
 

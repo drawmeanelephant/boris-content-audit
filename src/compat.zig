@@ -514,6 +514,17 @@ test "compat: populations golden, explicit grouping, divergences, and ambiguity"
         }
     }
     try std.testing.expect(refrain_reviewed);
+
+    // Repeated section organization is evidence, keyed by the outline.
+    var outlines: usize = 0;
+    for (findings) |f| {
+        if (!util.eql(f.object.get("rule_id").?.string, "host-outlines")) continue;
+        outlines += 1;
+        try std.testing.expectEqualStrings("## Related Limericks", f.object.get("subject").?.object.get("text").?.string);
+        try std.testing.expectEqualStrings("outline", f.object.get("subject").?.object.get("kind").?.string);
+        try std.testing.expectEqual(@as(i64, 2), f.object.get("measurements").?.object.get("records").?.integer);
+    }
+    try std.testing.expectEqual(@as(usize, 1), outlines);
 }
 
 test "compat: generic mode exit classes and flag isolation" {

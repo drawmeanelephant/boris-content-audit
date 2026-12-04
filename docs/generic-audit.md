@@ -28,6 +28,7 @@ when they read an index.
 | `text.literal-inventory` | `content_mask` |
 | `text.punctuation-inventory` | `content_mask` |
 | `population.companion-copies` | `populations` |
+| `structure.section-fingerprints` | `blocks` |
 
 For example, a pack that has only inventory rules never segments sentences.
 
@@ -107,6 +108,32 @@ the `embedded` side (`null` for a side that has no block).
 
 Measurements: `members`, `standalone_blocks`, `exact`, `formatting_differs`,
 `text_differs`, `missing_from_embedded`, `extra_in_embedded`.
+
+### `structure.section-fingerprints` v1
+
+| Param | Default | Range |
+| --- | --- | --- |
+| `min_level` | `2` | 1–6 |
+| `max_level` | `2` | `min_level`–6 |
+| `min_records` | `2` | 2–100000 |
+| `titles` | `true` | boolean |
+
+A record's outline is its headings with a level from `min_level` to
+`max_level`, in document order, one line each: the level's `#` markers, then
+a space and the title when `titles` is true. A trailing `{#anchor}` is
+removed from the title. A finding is a group of in-scope records with equal
+outlines, in at least `min_records` records. Each record has one occurrence,
+from its first outline heading to its last. Records without outline headings,
+or with more than 256, are not fingerprinted. `scope.blocks` is rejected for
+this module, because it reads headings only.
+
+The default (level 2, with titles) reports repeated section organization,
+for example mascots that share `## Image`, `## Biography`, `## Aphorisms`,
+`## Haiku Log`, and `## Limerick Log`. With `titles: false`, the subject is a
+structure shape such as `#\n##\n##`.
+
+Measurements: `occurrences`, `records`, `collections`, `headings`, `bytes`.
+Findings are ordered like repetition findings.
 
 ## `findings.v1.json`
 
@@ -204,7 +231,7 @@ Every occurrence ends with its memberships:
 | `rules[].candidate_count` | Findings that met the rule's thresholds before the per-rule cap. `findings_truncated` is true when the cap removed some. |
 | `finding_id` | SHA-256 over `rule_instance_digest`, the subject kind, and the subject text. It is stable when the rule is renamed or its severity or blocking intent changes, and when unrelated sources change. |
 | `blocking_intent` | The rule's `blocking` flag. It is data for consumers. The engine exit status ignores it. |
-| `subject` | `passage`, `sentence`, `literal`, `character`, or `population`, with the normalized text that the finding groups or counts. |
+| `subject` | `passage`, `sentence`, `literal`, `character`, `population`, or `outline`, with the normalized text that the finding groups or counts. |
 | `measurements` | Module-specific integers in a fixed order (see [Modules](#modules)). |
 | `distribution` | Inventory modules only: one row per in-scope collection, sorted by name. Each row has `collection`, `occurrences`, `records`, `inspected_bytes`, and `per_million_bytes`. |
 | `occurrences[]` | Exact locations in the original file: content-root-relative `path`, `record_id` (explicit or path-derived id, or `null`), `collection`, the block kind, the heading `section` path, the byte span `[byte_start, byte_end)`, the 1-based inclusive line range, and the 1-based byte `column` of `byte_start`. |
@@ -231,6 +258,7 @@ requires a new file name and schema version (`findings.v2.json`).
 | 1 | The initial document. |
 | 2 | `rules[].excluded_sources`, `rules[].stale_exclusions`, `summary.excepted_findings`, `summary.unmatched_exceptions`, `findings[].exception`, top-level `exceptions`. |
 | 3 | `occurrences[].memberships`, top-level `populations`, the `bounds` keys `max_listed_populations`, `max_listed_divergences`, and `max_alignment_cells`, and the `population.companion-copies` finding keys `population`, `divergence_count`, `divergences_listed`, and `divergences` (after `measurements`, where inventory findings have `distribution`). |
+| 4 | The `structure.section-fingerprints` module and the `outline` subject kind. No existing key changed. |
 
 Strings use the same JSON escaping as poetry reports: valid UTF-8 is kept,
 control bytes are escaped, and invalid bytes in paths use surrogate escapes.
