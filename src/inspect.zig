@@ -410,7 +410,7 @@ const Builder = struct {
     }
 };
 
-fn lineNumberAt(bytes: []const u8, offset: usize) u32 {
+pub fn lineNumberAt(bytes: []const u8, offset: usize) u32 {
     return @intCast(std.mem.count(u8, bytes[0..offset], "\n") + 1);
 }
 
