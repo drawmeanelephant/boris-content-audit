@@ -489,13 +489,39 @@ document depends on it. Without the flag the run reads no clock.
 | --- | --- |
 | `volume` | Catalog entries, inspected sources, source bytes read, rules, current findings, and previous findings (`null` without `--previous-findings`). |
 | `total` | From the start of generic mode to the manifest, on the monotonic (`wall_ns`) and process CPU (`cpu_ns`) clocks, the bytes requested from the run allocator (`alloc_bytes`), and the process's peak resident set (`peak_rss_bytes`, `null` where the platform does not report it). Publishing the output is not included. |
-| `phases` | In execution order: `input` (`rule_pack`, `previous_findings`), `catalog` (`load`), `index` (one per built index), `rule` (one per rule id), and `emit` (`findings.v1.json`, which includes identity and evidence digests, and `baseline.v1.json`). Each phase has its durations, the bytes it requested from the run allocator, and the peak resident set when it ended. The run allocator is an arena, so `alloc_bytes` is also what the phase retained. |
+| `phases` | In execution order: `input` (`rule_pack`, `previous_findings`), `catalog` (`load`), `index` (one per built index), `rule` (one per rule id), and `emit` (`findings.v1.json`, which includes identity and evidence digests, and `baseline.v1.json`). Each phase has its durations, the bytes it requested from the run allocator, and the peak resident set when it ended. |
 | `modules` | Rule phases summed per module, in first-rule order: the rules that ran it, and their durations and allocated bytes. |
 | `indexes` | Every built index in build order: `builds` (corpus-wide constructions, always 1) and `consumers` (rules that read it directly or through an index built from it). Rules that share an index share one construction. |
 
 `modules` and `indexes`, and the `alloc_bytes` and `peak_rss_bytes` keys,
 were added without a schema change; readers ignore keys they do not know.
-Byte counting wraps the run allocator only when `--run-cost` is given.
+Byte counting wraps the run arena and the findings buffer allocator only
+when `--run-cost` is given. The buffer releases old storage as it grows,
+so cumulative requests are not a measure of live memory.
+
+### Reference memory check
+
+The ReleaseSafe audit must stay at or below **384 MiB peak RSS** on the
+Filed `af5233a` content tree with the six population sample rules followed
+by the five mechanism sample rules. This workload has 2,614 sources
+(7,409,960 bytes) and produces 11,385 findings. The ceiling applies to this
+workload, not to arbitrary packs or corpora.
+
+From the repository root on macOS or Linux, use Python 3 and a local
+Filed checkout containing that revision:
+
+```sh
+zig build -Doptimize=ReleaseSafe
+reference=$(mktemp -d)
+git -C /path/to/filed.fyi archive af5233a content | tar -x -C "$reference"
+python3 fixtures/generic/check_memory.py zig-out/bin/boris-content-audit "$reference"
+```
+
+The check runs the CLI in a fresh process, measures peak RSS through
+publication, and verifies the SHA-256 of the complete findings document
+against the output from `b71ebd3`. It runs separately from `zig build test`
+because the Filed corpus is not bundled. On macOS with Zig 0.17.1, the
+original binary peaked at 491.6 MiB and the updated binary at 340.1 MiB.
 
 ## Bounds
 
