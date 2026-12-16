@@ -617,6 +617,7 @@ consumer decides whether to enforce it.
 | [docs/generic-audit.md](docs/generic-audit.md) | Index planning, module semantics, `findings.v1.json`, bounds |
 | [docs/scan-conformance.md](docs/scan-conformance.md) | Optional `--scan-model` conformance with `boris scan`, known differences |
 | [docs/baselines.md](docs/baselines.md) | `--previous-findings`, `baseline.v1.json`, factual comparison classes |
+| [Standalone review worklists](docs/consumer.md) | Export grouped evidence, open source spans, and hand off review state without Capture Vector |
 
 [`fixtures/generic/filed-sample.rules.json`](fixtures/generic/filed-sample.rules.json)
 is a sample pack built from the Filed prototype discoveries. Filed owns its
