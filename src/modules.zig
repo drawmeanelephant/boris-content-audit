@@ -1064,32 +1064,43 @@ fn nearDuplicatePassages(ctx: *const Context, scope: *const rulepack.Scope, p: r
         if (in_scope and src.words_truncated) truncated_sources += 1;
     }
 
-    // Candidate generation: texts sharing a sketch hash meet in a bucket.
-    var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+    // Sort by hash then text index to preserve pair admission order at the
+    // cap without a hash table and a separate allocation per sketch hash.
+    const Member = struct {
+        hash: u64,
+        text: u32,
+
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return if (a.hash != b.hash) a.hash < b.hash else a.text < b.text;
+        }
+    };
+    var count: usize = 0;
+    for (texts.items) |t| count += @min(t.shingles.len, near_sketch_size);
+    const sketch = try gpa.alloc(Member, count);
+    var next: usize = 0;
     for (texts.items, 0..) |t, ti| {
         for (t.shingles[0..@min(t.shingles.len, near_sketch_size)]) |h| {
-            const gop = try buckets.getOrPut(gpa, h);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.append(gpa, @intCast(ti));
+            sketch[next] = .{ .hash = h, .text = @intCast(ti) };
+            next += 1;
         }
     }
-    const bucket_keys = try gpa.alloc(u64, buckets.count());
-    var bk = buckets.keyIterator();
-    var nb: usize = 0;
-    while (bk.next()) |key| : (nb += 1) bucket_keys[nb] = key.*;
-    std.mem.sort(u64, bucket_keys, {}, std.sort.asc(u64));
+    std.mem.sortUnstable(Member, sketch, {}, Member.less);
     var pairs: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     var skipped_buckets: u64 = 0;
     var dropped_pairs: u64 = 0;
-    for (bucket_keys) |key| {
-        const members = buckets.get(key).?.items;
+    var start: usize = 0;
+    while (start < sketch.len) {
+        var end = start + 1;
+        while (end < sketch.len and sketch[end].hash == sketch[start].hash) end += 1;
+        const members = sketch[start..end];
+        start = end;
         if (members.len < 2) continue;
         if (members.len > max_bucket_texts) {
             skipped_buckets += 1;
             continue;
         }
         for (members, 0..) |a, ai| for (members[ai + 1 ..]) |b| {
-            const pk = (@as(u64, a) << 32) | b;
+            const pk = (@as(u64, a.text) << 32) | b.text;
             if (pairs.getPtr(pk)) |c| {
                 c.* += 1;
             } else if (pairs.count() == max_candidate_pairs) {

@@ -213,8 +213,9 @@ pub fn identify(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *cons
     return out;
 }
 
-pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack, result: *const modules.Result, ids: []const []const Identity, opts: EmitOptions) ![]u8 {
-    var j: Json = .{ .gpa = gpa };
+pub fn emit(gpa: std.mem.Allocator, buffer_allocator: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const rulepack.Pack, result: *const modules.Result, ids: []const []const Identity, opts: EmitOptions) ![]u8 {
+    var j: Json = .{ .gpa = buffer_allocator };
+    errdefer j.buf.deinit(buffer_allocator);
     try j.open('{');
     try j.field("format", format_id);
     try j.field("schema_version", schema_version);
@@ -238,7 +239,7 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     try j.field("digest", pack.digest);
     try j.close('}');
 
-    try emitInputs(&j, cat, &result.indexes);
+    try emitInputs(gpa, &j, cat, &result.indexes);
 
     try j.key("indexes");
     try j.openCompact('[');
@@ -340,7 +341,7 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
     for (pack.rules, result.rules, ids, 0..) |*rule, r, rule_ids, ri| {
         for (r.findings, rule_ids) |*f, ident| {
             const ex: ?*const rulepack.Exception = if (exception_of.get(try exceptionKey(gpa, ri, ident.id))) |ei| &pack.exceptions[ei] else null;
-            try emitFinding(&j, cat, &result.indexes, rule, f, ident, ex);
+            try emitFinding(gpa, &j, cat, &result.indexes, rule, f, ident, ex);
         }
     }
     try j.close(']');
@@ -356,11 +357,11 @@ pub fn emit(gpa: std.mem.Allocator, cat: *const catalog.Catalog, pack: *const ru
         try j.close('}');
     }
     try j.close(']');
-    try emitPopulations(&j, cat, &result.indexes, pack);
-    try emitProvenance(&j, cat, pack);
+    try emitPopulations(gpa, &j, cat, &result.indexes, pack);
+    try emitProvenance(gpa, &j, cat, pack);
     try j.close('}');
-    try j.buf.append(gpa, '\n');
-    return j.buf.toOwnedSlice(gpa);
+    try j.buf.append(buffer_allocator, '\n');
+    return j.buf.toOwnedSlice(buffer_allocator);
 }
 
 /// Every bound that removed evidence from a rule's result: findings past
@@ -376,7 +377,7 @@ pub fn limitsReached(gpa: std.mem.Allocator, r: modules.RuleResult) ![]const mod
     return out.items;
 }
 
-fn emitInputs(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes) !void {
+fn emitInputs(gpa: std.mem.Allocator, j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes) !void {
     var inspected: u64 = 0;
     var not_inspected: u64 = 0;
     var with_issues: u64 = 0;
@@ -393,7 +394,7 @@ fn emitInputs(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes
     try j.field("inspected", inspected);
     try j.field("discovery_truncated", cat.discovery_truncated);
     try j.field("corpus_truncated", cat.corpus_truncated);
-    try j.field("corpus_digest", try corpusDigest(j.gpa, cat));
+    try j.field("corpus_digest", try corpusDigest(gpa, cat));
 
     try j.field("not_inspected_count", not_inspected);
     try j.key("not_inspected");
@@ -445,7 +446,7 @@ fn emitInputs(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes
     try j.close('}');
 }
 
-fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, rule: *const rulepack.Rule, f: *const modules.Finding, ident: Identity, exception: ?*const rulepack.Exception) !void {
+fn emitFinding(gpa: std.mem.Allocator, j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, rule: *const rulepack.Rule, f: *const modules.Finding, ident: Identity, exception: ?*const rulepack.Exception) !void {
     try j.open('{');
     try j.field("finding_id", ident.id);
     try j.field("rule_id", rule.id);
@@ -477,7 +478,7 @@ fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexe
         }
         try j.close(']');
     }
-    if (f.population) |pi| try emitComparison(j, cat, idx, &idx.populations.list[pi]);
+    if (f.population) |pi| try emitComparison(gpa, j, cat, idx, &idx.populations.list[pi]);
     if (f.subject_kind == .passage_pair) {
         try j.field("match_count", f.match_count);
         try j.field("matches_listed", @as(u64, f.matches.len));
@@ -487,7 +488,7 @@ fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexe
             try j.openCompact('{');
             try j.field("side", sideName(m.side));
             try j.field("words", @as(u64, m.words));
-            try emitLocation(j, cat, idx, m.span);
+            try emitLocation(gpa, j, cat, idx, m.span);
             try j.close('}');
         }
         try j.close(']');
@@ -498,10 +499,10 @@ fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexe
     try j.open('[');
     for (f.occurrences) |o| {
         try j.openCompact('{');
-        try emitLocation(j, cat, idx, o);
+        try emitLocation(gpa, j, cat, idx, o);
         try j.key("memberships");
         try j.open('[');
-        for (try idx.populations.membershipsOf(j.gpa, o.source, o.block)) |ref| {
+        for (try idx.populations.membershipsOf(gpa, o.source, o.block)) |ref| {
             try j.open('{');
             try j.field("population_id", idx.populations.list[ref.population].id);
             try j.field("role", @tagName(ref.role));
@@ -524,11 +525,11 @@ fn emitFinding(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexe
 
 /// Deterministic provenance: what was read (catalog, content), which rule
 /// pack measured it, and which engine semantics produced the document.
-fn emitProvenance(j: *Json, cat: *const catalog.Catalog, pack: *const rulepack.Pack) !void {
+fn emitProvenance(gpa: std.mem.Allocator, j: *Json, cat: *const catalog.Catalog, pack: *const rulepack.Pack) !void {
     try j.key("provenance");
     try j.open('{');
-    try j.field("catalog_digest", try catalogDigest(j.gpa, cat));
-    try j.field("content_digest", try contentDigest(j.gpa, cat));
+    try j.field("catalog_digest", try catalogDigest(gpa, cat));
+    try j.field("content_digest", try contentDigest(gpa, cat));
     try j.field("rule_pack_digest", pack.digest);
     try j.key("engine");
     try j.open('{');
@@ -549,7 +550,7 @@ fn emitProvenance(j: *Json, cat: *const catalog.Catalog, pack: *const rulepack.P
 }
 
 /// The location fields every occurrence and divergence side shares.
-fn emitLocation(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, o: modules.Occurrence) !void {
+fn emitLocation(gpa: std.mem.Allocator, j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, o: modules.Occurrence) !void {
     const entry = &cat.entries[o.source];
     const insp = &idx.sources[o.source].inspection.?;
     const blk = insp.blocks[o.block];
@@ -559,7 +560,7 @@ fn emitLocation(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Index
     try j.field("block", blk.kind.jsonName());
     try j.key("section");
     try j.open('[');
-    for (try insp.sectionPath(j.gpa, blk.section)) |title| try j.str(title);
+    for (try insp.sectionPath(gpa, blk.section)) |title| try j.str(title);
     try j.close(']');
     try j.field("byte_start", o.start);
     try j.field("byte_end", o.end);
@@ -582,11 +583,11 @@ fn memberSource(pop: *const populations.Population, role: populations.Role) ?u32
     return null;
 }
 
-fn emitSide(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, k: []const u8, source: ?u32, block: ?u32) !void {
+fn emitSide(gpa: std.mem.Allocator, j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, k: []const u8, source: ?u32, block: ?u32) !void {
     try j.key(k);
     if (block) |b| {
         try j.openCompact('{');
-        try emitLocation(j, cat, idx, blockOccurrence(cat, idx, source.?, b));
+        try emitLocation(gpa, j, cat, idx, blockOccurrence(cat, idx, source.?, b));
         try j.close('}');
     } else try j.optStr(null);
 }
@@ -600,7 +601,7 @@ fn emitStatus(j: *Json, pop: *const populations.Population) !void {
 
 /// Population findings: the association status, then every non-exact
 /// block with its location in the standalone record and in the host.
-fn emitComparison(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, pop: *const populations.Population) !void {
+fn emitComparison(gpa: std.mem.Allocator, j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, pop: *const populations.Population) !void {
     try j.key("population");
     try j.openCompact('{');
     try emitStatus(j, pop);
@@ -615,8 +616,8 @@ fn emitComparison(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Ind
     for (divs[0..@min(divs.len, max_listed_divergences)]) |d| {
         try j.open('{');
         try j.field("kind", @tagName(d.kind));
-        try emitSide(j, cat, idx, "standalone", standalone, d.standalone);
-        try emitSide(j, cat, idx, "embedded", host, d.embedded);
+        try emitSide(gpa, j, cat, idx, "standalone", standalone, d.standalone);
+        try emitSide(gpa, j, cat, idx, "embedded", host, d.embedded);
         try j.close('}');
     }
     try j.close(']');
@@ -624,7 +625,7 @@ fn emitComparison(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Ind
 
 /// The logical population map: per-declaration totals, then every
 /// population with its evidence, members, and copy measurements.
-fn emitPopulations(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, pack: *const rulepack.Pack) !void {
+fn emitPopulations(gpa: std.mem.Allocator, j: *Json, cat: *const catalog.Catalog, idx: *const indexes.Indexes, pack: *const rulepack.Pack) !void {
     const pops = &idx.populations;
     try j.key("populations");
     try j.open('{');
@@ -701,7 +702,7 @@ fn emitPopulations(j: *Json, cat: *const catalog.Catalog, idx: *const indexes.In
                 const last = insp.blocks[m.blocks[m.blocks.len - 1]].span;
                 try j.key("section");
                 try j.open('[');
-                for (try insp.sectionPath(j.gpa, insp.blocks[m.blocks[0]].section)) |title| try j.str(title);
+                for (try insp.sectionPath(gpa, insp.blocks[m.blocks[0]].section)) |title| try j.str(title);
                 try j.close(']');
                 try j.field("byte_start", first.start);
                 try j.field("byte_end", last.end);

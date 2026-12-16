@@ -603,9 +603,12 @@ fn runGeneric(io: std.Io, run_gpa: std.mem.Allocator, options: *const cli.Option
         diag("boris-content-audit: out of memory identifying findings\n", .{});
         return @backingInt(ExitCode.io_error);
     };
+    // The run arena retains obsolete buffers as the document grows.
+    var buffer_counter: run_cost.Counter = .{ .child = std.heap.page_allocator };
+    const buffer_allocator = if (options.run_cost) buffer_counter.allocator() else std.heap.page_allocator;
     const findings_json = emit: {
         const invocation = buildGenericRepro(gpa, options, false) catch break :emit null;
-        break :emit findings_v1.emit(gpa, &cat, &pack, &result, ids, .{
+        break :emit findings_v1.emit(gpa, buffer_allocator, &cat, &pack, &result, ids, .{
             .content_root = options.content_root,
             .source_revision = options.source_revision,
             .invocation = invocation,
@@ -614,6 +617,8 @@ fn runGeneric(io: std.Io, run_gpa: std.mem.Allocator, options: *const cli.Option
         diag("boris-content-audit: out of memory building {s}\n", .{findings_v1.file_name});
         return @backingInt(ExitCode.io_error);
     };
+    defer buffer_allocator.free(findings_json);
+    counter.requested += buffer_counter.requested;
     rec.end(mark, "emit", findings_v1.file_name) catch {};
     mark = rec.begin();
     var comparison: ?baseline_mod.Comparison = null;
