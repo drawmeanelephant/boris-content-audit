@@ -3,9 +3,8 @@
 //! It wraps the existing loader pieces without changing their semantics:
 //! `audit.discoverFiles` (symlink refusal, reserved trees, page family, the
 //! output-dir skip, sorted order), the `max_discovered_files` prefix,
-//! `audit.PageReader` (no-follow, bounded reads), `identity.canonicalEntityId`
-//! with explicit-`id` override, and `frontmatter.parse` with the same
-//! malformed classification the poetry audit reports (`audit.malformedReasonOf`).
+//! `audit.PageReader` (no-follow, bounded reads), and `audit.PageBytes.classify`
+//! (canonical identity, frontmatter and malformed precedence).
 //! A test pins that classification against `audit.run`.
 //!
 //! The catalog additionally keeps each source's original bytes and body
@@ -92,7 +91,17 @@ pub fn load(io: std.Io, gpa: std.mem.Allocator, root_dir: std.Io.Dir, options: O
             continue;
         }
         retained += read.bytes.len;
-        try classify(gpa, entry, read, options.page_family);
+        const page = try read.classify(gpa, rel, options.page_family);
+        entry.bytes = read.bytes;
+        entry.id = page.id;
+        entry.malformed = page.malformed;
+        if (page.parsed) |p| {
+            entry.body_offset = p.body_offset;
+            entry.parent = p.parent;
+            entry.relations = p.relations;
+        } else {
+            entry.status = .malformed;
+        }
     }
     return .{
         .entries = entries,
@@ -101,30 +110,6 @@ pub fn load(io: std.Io, gpa: std.mem.Allocator, root_dir: std.Io.Dir, options: O
         .discovery_truncated = discovery.pages.len > files.len,
         .corpus_truncated = corpus_truncated,
     };
-}
-
-/// Mirrors `audit.appendRecord`'s identity and malformed precedence:
-/// invalid path first, then oversized, then the frontmatter verdict.
-fn classify(gpa: std.mem.Allocator, entry: *Entry, read: audit.PageBytes, family: identity.PageFamily) !void {
-    entry.bytes = read.bytes;
-    const derived = identity.canonicalEntityId(gpa, entry.path, family) catch |err| blk: {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        entry.malformed = .invalid_path;
-        break :blk null;
-    };
-    if (read.oversized and entry.malformed == null) entry.malformed = .oversized;
-    switch (try frontmatter.parse(gpa, read.bytes)) {
-        .ok => |p| {
-            entry.id = p.id orelse derived;
-            entry.body_offset = p.body_offset;
-            entry.parent = p.parent;
-            entry.relations = p.relations;
-        },
-        .err => |issue| {
-            if (entry.malformed == null) entry.malformed = audit.malformedReasonOf(issue);
-            entry.status = .malformed;
-        },
-    }
 }
 
 // ---------------------------------------------------------------------------

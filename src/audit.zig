@@ -33,6 +33,7 @@ const identity = @import("identity.zig");
 const frontmatter = @import("frontmatter.zig");
 const policy_mod = @import("policy.zig");
 const verse = @import("verse.zig");
+const inspect = @import("inspect.zig");
 
 pub const RecordKind = enum {
     source,
@@ -480,7 +481,56 @@ pub const RunOptions = struct {
     quiet: bool = false,
 };
 
-pub const PageBytes = struct { bytes: []u8, oversized: bool };
+pub const PageBytes = struct {
+    bytes: []u8,
+    oversized: bool,
+
+    const Classification = struct {
+        id: ?[]const u8 = null,
+        malformed: ?MalformedReason = null,
+        parsed: ?frontmatter.Parsed = null,
+    };
+
+    /// A bad path outranks size and parse errors, but does not hide
+    /// accepted metadata (including an explicit id) from either audit.
+    pub fn classify(self: PageBytes, gpa: std.mem.Allocator, path: []const u8, family: identity.PageFamily) !Classification {
+        var result: Classification = .{};
+        const derived = identity.canonicalEntityId(gpa, path, family) catch |err| blk: {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            result.malformed = .invalid_path;
+            break :blk null;
+        };
+        if (self.oversized and result.malformed == null) result.malformed = .oversized;
+        switch (try frontmatter.parse(gpa, self.bytes)) {
+            .ok => |p| {
+                result.id = p.id orelse derived;
+                result.parsed = p;
+            },
+            .err => |issue| {
+                if (result.malformed == null) result.malformed = malformedReasonOf(issue);
+            },
+        }
+        return result;
+    }
+};
+
+test "bad paths retain accepted explicit ids but outrank frontmatter rejections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const path = "Bad Dir/page.md";
+    const bytes = try gpa.dupe(u8, "---\r\nid: haikus/HAI-0042\r\n---\r\nverse");
+    const page: PageBytes = .{ .bytes = bytes, .oversized = false };
+    const accepted = try page.classify(gpa, path, .markdown);
+    try std.testing.expectEqual(MalformedReason.invalid_path, accepted.malformed.?);
+    try std.testing.expectEqualStrings("haikus/HAI-0042", accepted.id.?);
+    try std.testing.expectEqual(4, inspect.lineNumberAt(bytes, accepted.parsed.?.body_offset));
+
+    const broken: PageBytes = .{ .bytes = bytes[0..5], .oversized = false };
+    const rejected = try broken.classify(gpa, path, .markdown);
+    try std.testing.expectEqual(MalformedReason.invalid_path, rejected.malformed.?);
+    try std.testing.expect(rejected.parsed == null and rejected.id == null);
+}
 
 /// Read a source file with a bounded `max_source_bytes + 1` allocation: an
 /// arbitrarily large file is never loaded into memory before it is classified
@@ -637,7 +687,7 @@ pub fn run(
             });
             continue;
         };
-        try appendRecord(io, gpa, &audit, &records, rel, read.bytes, read.oversized, options.page_family);
+        try appendRecord(gpa, &audit, &records, rel, read, options.page_family);
     }
 
     audit.records = try records.toOwnedSlice(gpa);
@@ -645,93 +695,67 @@ pub fn run(
     return audit;
 }
 
-fn lineNumberAtOffset(bytes: []const u8, offset: usize) usize {
-    var line: usize = 1;
-    const end = @min(offset, bytes.len);
-    for (bytes[0..end]) |c| {
-        if (c == '\n') line += 1;
-    }
-    return line;
-}
-
 fn appendRecord(
-    io: std.Io,
     gpa: std.mem.Allocator,
     audit: *Audit,
     records: *std.ArrayList(Record),
     rel: []const u8,
-    bytes: []const u8,
-    oversized: bool,
+    read: PageBytes,
     page_family: identity.PageFamily,
 ) !void {
-    _ = io;
+    const page = try read.classify(gpa, rel, page_family);
     const collection = collectionOfPath(rel);
     var rec: Record = .{
         .collection = collection,
         .source_path = rel,
+        .id = page.id,
+        .malformed_reason = page.malformed,
     };
 
-    const derived_id = identity.canonicalEntityId(gpa, rel, page_family) catch |err| blk: {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        rec.malformed_reason = .invalid_path;
-        break :blk null;
-    };
-
-    if (oversized and rec.malformed_reason == null) {
-        rec.malformed_reason = .oversized;
-    }
-
-    const parsed_fm = frontmatter.parse(gpa, bytes) catch return error.OutOfMemory;
-    switch (parsed_fm) {
-        .ok => |p| {
-            rec.title = p.title;
-            rec.parent = p.parent;
-            rec.status = p.status;
-            rec.tags = p.tags;
-            rec.relations = p.relations;
-            rec.unknown_keys = p.unknown_keys;
-            rec.id = if (p.id) |explicit_id| explicit_id else derived_id;
-            // Verse analysis for poetry-collection records.
-            if (audit.policy.poetryTypeOfCollection(collection)) |ptype| {
-                rec.kind = .poetry;
-                rec.poetry_type = ptype;
-                if (rec.malformed_reason == null) {
-                    if (!verse.isRegisteredShape(ptype)) {
-                        // Unsupported shape policy (docs/poetry-shapes.md): an
-                        // unregistered type is never analyzed as paragraph
-                        // units, never grants substantive coverage, and is
-                        // classified as an unsupported/malformed shape.
-                        rec.unsupported_shape = true;
-                        rec.verse = null;
-                        try addException(audit, gpa, .{
-                            .kind = "unregistered_poetry_shape",
-                            .severity = .structural,
-                            .record_id = rel,
-                            .origin_path = rel,
-                            .detail = try std.fmt.allocPrint(gpa, "poetry type '{s}' has no registered shape; its verse is not analyzed and it is classified as an unsupported shape", .{ptype}),
-                        });
-                    } else {
-                        const shape = verse.shapeForType(ptype);
-                        rec.verse = try verse.analyzeAt(gpa, bytes[p.body_offset..], shape, audit.policy.placeholder, p.title, lineNumberAtOffset(bytes, p.body_offset));
-                    }
+    if (page.parsed) |p| {
+        rec.title = p.title;
+        rec.parent = p.parent;
+        rec.status = p.status;
+        rec.tags = p.tags;
+        rec.relations = p.relations;
+        rec.unknown_keys = p.unknown_keys;
+        // Verse analysis for poetry-collection records.
+        if (audit.policy.poetryTypeOfCollection(collection)) |ptype| {
+            rec.kind = .poetry;
+            rec.poetry_type = ptype;
+            if (rec.malformed_reason == null) {
+                if (!verse.isRegisteredShape(ptype)) {
+                    // Unsupported shape policy (docs/poetry-shapes.md): an
+                    // unregistered type is never analyzed as paragraph
+                    // units, never grants substantive coverage, and is
+                    // classified as an unsupported/malformed shape.
+                    rec.unsupported_shape = true;
+                    rec.verse = null;
+                    try addException(audit, gpa, .{
+                        .kind = "unregistered_poetry_shape",
+                        .severity = .structural,
+                        .record_id = rel,
+                        .origin_path = rel,
+                        .detail = try std.fmt.allocPrint(gpa, "poetry type '{s}' has no registered shape; its verse is not analyzed and it is classified as an unsupported shape", .{ptype}),
+                    });
+                } else {
+                    const shape = verse.shapeForType(ptype);
+                    rec.verse = try verse.analyzeAt(gpa, read.bytes[p.body_offset..], shape, audit.policy.placeholder, p.title, inspect.lineNumberAt(read.bytes, p.body_offset));
                 }
-            } else if (audit.policy.isEligibleSourceCollection(collection)) {
-                rec.kind = .source;
             }
-            // Legacy fields are reportable but never canonical.
-            for (p.unknown_keys) |k| {
-                try addException(audit, gpa, .{
-                    .kind = "legacy_field",
-                    .severity = .info,
-                    .record_id = rel,
-                    .origin_path = rel,
-                    .detail = try std.fmt.allocPrint(gpa, "unknown/legacy frontmatter key '{s}' reported, not used as truth", .{k}),
-                });
-            }
-        },
-        .err => |issue| {
-            if (rec.malformed_reason == null) rec.malformed_reason = malformedReasonOf(issue);
-        },
+        } else if (audit.policy.isEligibleSourceCollection(collection)) {
+            rec.kind = .source;
+        }
+        // Legacy fields are reportable but never canonical.
+        for (p.unknown_keys) |k| {
+            try addException(audit, gpa, .{
+                .kind = "legacy_field",
+                .severity = .info,
+                .record_id = rel,
+                .origin_path = rel,
+                .detail = try std.fmt.allocPrint(gpa, "unknown/legacy frontmatter key '{s}' reported, not used as truth", .{k}),
+            });
+        }
     }
 
     try records.append(gpa, rec);
